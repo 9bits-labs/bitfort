@@ -105,7 +105,7 @@ Notes:
 - `BITFORT_IDENTITY` without `BITFORT_SIGN_IDENTITY` is a **read-only identity**, from the
   environment or from an identity file. It decrypts and authenticates a vault, so `run`, `get`,
   `list`, `export`, `scan`, `status` and `verify` work. Every command that writes refuses it
-  (`keystore::find_identity` returns `Error::ReadOnlyIdentity`) before it changes a file, and it
+  (`LocalKey::into_identity` returns `Error::ReadOnlyIdentity`) before it changes a file, and it
   never falls through to the keyring: that would write as a different member than the one the
   environment names. It cannot write a vault that readers accept, because every vault carries a
   member's signature (§4.4, invariant 7) and the signing key is not there.
@@ -529,8 +529,8 @@ unavailable in a shallow clone or outside a repository; the chain lives in `chai
   and so is a runner with no identity variables and no reachable OS keyring; there `status` and
   `verify` show the keyring error, not the advice to run `keygen`, because `keygen` stores into
   that keyring. So is a machine whose configured identity source does not load (a malformed key,
-  half a pair, an unreadable identity file); `status` and `verify` show that source's error, for
-  the same reason.
+  `BITFORT_SIGN_IDENTITY` without `BITFORT_IDENTITY`, an unreadable identity file); `status` and
+  `verify` show that source's error, for the same reason.
   `--strict` adds two meanings. **Anti-rollback must be enforceable here**, so it also fails
   outside a git repository and in a shallow clone. And **a configured identity source must
   load**: in CI one that does not is a broken secret, and the gate would pass a vault it never

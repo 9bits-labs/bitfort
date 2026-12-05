@@ -38,6 +38,11 @@ impl DecryptionKey {
         self.0.to_public().to_string()
     }
 
+    /// Secret encryption key string (`AGE-SECRET-KEY-1...`), the value of `BITFORT_IDENTITY`.
+    pub fn enc_secret(&self) -> Zeroizing<String> {
+        Zeroizing::new(self.0.to_string().expose_secret().to_string())
+    }
+
     pub(crate) fn age_identity(&self) -> &age::x25519::Identity {
         &self.0
     }
@@ -113,11 +118,6 @@ impl Identity {
         }
     }
 
-    /// The `age` recipient used to encrypt vaults to this identity.
-    pub fn recipient(&self) -> age::x25519::Recipient {
-        self.enc.0.to_public()
-    }
-
     /// Public encryption key as an `age1...` string (goes in the roster).
     pub fn enc_pubkey(&self) -> String {
         self.enc.enc_pubkey()
@@ -148,7 +148,7 @@ impl Identity {
 
     /// Secret encryption key string (`AGE-SECRET-KEY-1...`). Persist only to the keyring.
     pub fn enc_secret(&self) -> Zeroizing<String> {
-        Zeroizing::new(self.enc.0.to_string().expose_secret().to_string())
+        self.enc.enc_secret()
     }
 
     /// Secret signing key as base64. Persist only to the keyring.
@@ -162,6 +162,12 @@ impl Identity {
     /// Sign a message with the Ed25519 signing key.
     pub fn sign(&self, msg: &[u8]) -> ed25519_dalek::Signature {
         self.sign.sign(msg)
+    }
+
+    /// Keep the decryption half and drop the signing key, which zeroizes on drop: what is left
+    /// reads and cannot write.
+    pub fn into_decryption_key(self) -> DecryptionKey {
+        self.enc
     }
 }
 
@@ -209,6 +215,15 @@ mod tests {
             anchor_of(&a.enc_pubkey(), &a.sign_pubkey()),
             anchor_of(&a.enc_pubkey(), &b.sign_pubkey())
         );
+    }
+
+    #[test]
+    fn the_decryption_half_keeps_the_encryption_key() {
+        let id = Identity::generate().unwrap();
+        let (pubkey, secret) = (id.enc_pubkey(), id.enc_secret());
+        let key = id.into_decryption_key();
+        assert_eq!(key.enc_pubkey(), pubkey);
+        assert_eq!(key.enc_secret().as_str(), secret.as_str());
     }
 
     #[test]

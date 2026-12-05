@@ -132,8 +132,11 @@ watch "get (identity file)" 0 "" get A
 
 # The decryption key alone: a read-only identity.
 unset BITFORT_IDENTITY_FILE
-BITFORT_IDENTITY=$(sed -n 's/^BITFORT_IDENTITY=//p' "$work/id.key")
-export BITFORT_IDENTITY
+set -a
+# shellcheck source=/dev/null
+. "$work/id.key"
+set +a
+unset BITFORT_SIGN_IDENTITY
 watch "get (read-only)" 0 "" get A
 
 [ "$failed" -eq 0 ] || exit 1

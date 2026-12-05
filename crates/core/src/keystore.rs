@@ -31,24 +31,49 @@ pub const KEYRING_SERVICE: &str = "bitfort";
 const IDENTITY_ACCOUNT: &str = "identity";
 
 /// The local key a source supplied: a full identity, or only its decryption half.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value per process, on the stack; a box would put the keys in a heap block \
+              that a move out of it frees"
+)]
 pub enum LocalKey {
-    /// Boxed: an [`Identity`] is eight times the size of a [`DecryptionKey`].
-    Full(Box<Identity>),
+    Full(Identity),
     /// `BITFORT_IDENTITY` with no `BITFORT_SIGN_IDENTITY`, from the environment or an identity
     /// file. It reads, and a write refuses it with [`Error::ReadOnlyIdentity`].
     ReadOnly(DecryptionKey),
 }
 
+impl LocalKey {
+    /// The key from its secret strings: without the signing key it is read-only.
+    fn from_secrets(enc: &str, sign: Option<&str>) -> Result<Self> {
+        match sign {
+            Some(sign) => Identity::from_secret_strings(enc, sign).map(Self::Full),
+            None => DecryptionKey::from_secret_string(enc).map(Self::ReadOnly),
+        }
+    }
+
+    /// The full identity a write needs. A read-only key is [`Error::ReadOnlyIdentity`], not
+    /// "none": a caller that took the keyring instead would write as a different member than
+    /// the one the environment names.
+    pub fn into_identity(self) -> Result<Identity> {
+        match self {
+            Self::Full(identity) => Ok(identity),
+            Self::ReadOnly(_) => Err(Error::ReadOnlyIdentity),
+        }
+    }
+}
+
 impl AsRef<DecryptionKey> for LocalKey {
     fn as_ref(&self) -> &DecryptionKey {
         match self {
-            Self::Full(identity) => (**identity).as_ref(),
+            Self::Full(identity) => identity.as_ref(),
             Self::ReadOnly(key) => key,
         }
     }
 }
 
-/// Load the local key for a read, trying each source in precedence order. `Ok(None)` means no
+/// Load the local key, trying each source in precedence order. A write takes the identity
+/// with [`LocalKey::into_identity`]. `Ok(None)` means no
 /// identity is configured anywhere, and every other failure is an `Err`, so a caller can tell
 /// the case where generating an identity or advising `keygen` fits from a source that does not
 /// load. A misconfigured env source (e.g. `BITFORT_IDENTITY` set but malformed, or
@@ -61,20 +86,7 @@ pub fn find_key() -> Result<Option<LocalKey>> {
     match keyring_get(IDENTITY_ACCOUNT)? {
         None => Ok(None),
         // Wrap the returned blob so the plaintext secrets it holds are zeroized on drop.
-        Some(blob) => {
-            build_identity(&Zeroizing::new(blob)).map(|id| Some(LocalKey::Full(id.into())))
-        }
-    }
-}
-
-/// Load the local identity for a write: [`find_key`], with a read-only key refused rather than
-/// passed over. Taking the keyring instead would write as a different member than the one the
-/// environment names, so it is an error, not "none".
-pub fn find_identity() -> Result<Option<Identity>> {
-    match find_key()? {
-        Some(LocalKey::Full(identity)) => Ok(Some(*identity)),
-        Some(LocalKey::ReadOnly(_)) => Err(Error::ReadOnlyIdentity),
-        None => Ok(None),
+        Some(blob) => build_identity(&Zeroizing::new(blob)).map(|id| Some(LocalKey::Full(id))),
     }
 }
 
@@ -100,12 +112,11 @@ fn key_from_env(var: impl Fn(&str) -> Option<OsString>) -> Result<Option<LocalKe
             .map_err(|_| Error::InvalidKey(format!("{var} is set but not valid UTF-8")))
     };
     match (var(ENV_ENC), var(ENV_SIGN)) {
-        (Some(enc), Some(sign)) => {
-            let (enc, sign) = (secret(enc, ENV_ENC)?, secret(sign, ENV_SIGN)?);
-            Identity::from_secret_strings(&enc, &sign).map(|id| Some(LocalKey::Full(id.into())))
+        (Some(enc), sign) => {
+            let enc = secret(enc, ENV_ENC)?;
+            let sign = sign.map(|sign| secret(sign, ENV_SIGN)).transpose()?;
+            LocalKey::from_secrets(&enc, sign.as_deref().map(String::as_str)).map(Some)
         }
-        (Some(enc), None) => DecryptionKey::from_secret_string(&secret(enc, ENV_ENC)?)
-            .map(|key| Some(LocalKey::ReadOnly(key))),
         (None, Some(_)) => Err(Error::InvalidKey(format!(
             "{ENV_ENC} must be set when {ENV_SIGN} is set"
         ))),
@@ -163,12 +174,7 @@ pub fn load_identity_file(path: &Path) -> Result<LocalKey> {
 /// place.
 fn identity_from_text(contents: &str, origin: &str) -> Result<LocalKey> {
     parse_identity_file(contents)
-        .and_then(|(enc, sign)| match sign {
-            Some(sign) => {
-                Identity::from_secret_strings(&enc, &sign).map(|id| LocalKey::Full(id.into()))
-            }
-            None => DecryptionKey::from_secret_string(&enc).map(LocalKey::ReadOnly),
-        })
+        .and_then(|(enc, sign)| LocalKey::from_secrets(&enc, sign.as_deref().map(String::as_str)))
         .map_err(|e| match e {
             Error::InvalidKey(m) => Error::InvalidKey(format!("{origin}: {m}")),
             e => e,
@@ -205,12 +211,9 @@ pub fn store_identity(identity: &Identity) -> Result<()> {
 /// a blob without the signing key is damaged, not a read-only key.
 fn build_identity(blob: &str) -> Result<Identity> {
     let origin = keyring_origin();
-    match identity_from_text(blob, &origin)? {
-        LocalKey::Full(identity) => Ok(*identity),
-        LocalKey::ReadOnly(_) => Err(Error::InvalidKey(format!(
-            "{origin}: {ENV_SIGN} is missing"
-        ))),
-    }
+    identity_from_text(blob, &origin)?
+        .into_identity()
+        .map_err(|_| Error::InvalidKey(format!("{origin}: {ENV_SIGN} is missing")))
 }
 
 /// Where a key error from the keyring item was read. It names the item: no bitfort command
@@ -308,12 +311,27 @@ mod tests {
         assert_eq!(sign.unwrap().as_str(), id.sign_secret().as_str());
     }
 
-    /// The full identity a source gave, for a test that expects one.
-    fn full(key: LocalKey) -> Identity {
+    /// The read-only key a source gave, for a test that expects one.
+    fn read_only(key: LocalKey) -> DecryptionKey {
         match key {
-            LocalKey::Full(identity) => *identity,
-            LocalKey::ReadOnly(_) => panic!("expected a full identity, got a read-only key"),
+            LocalKey::ReadOnly(key) => key,
+            LocalKey::Full(_) => panic!("expected a read-only key, got a full identity"),
         }
+    }
+
+    /// A write takes the identity out of the key, and a read-only key refuses it.
+    #[test]
+    fn only_a_full_key_gives_an_identity() {
+        let id = Identity::generate().unwrap();
+        let (enc, sign) = (id.enc_secret(), id.sign_secret());
+        let full = LocalKey::from_secrets(&enc, Some(&sign)).unwrap();
+        assert_eq!(full.into_identity().unwrap().anchor(), id.anchor());
+        let err = LocalKey::from_secrets(&enc, None).unwrap().into_identity();
+        assert!(
+            matches!(err, Err(Error::ReadOnlyIdentity)),
+            "{:?}",
+            err.err()
+        );
     }
 
     /// A missing key starts with where the text was read, the same as a bad line and a
@@ -387,10 +405,8 @@ mod tests {
             &[(ENV_ENC, enc.as_str())][..],
             &[(ENV_ENC, enc.as_str()), file],
         ] {
-            match key_from_env(lookup(vars)).unwrap().unwrap() {
-                LocalKey::ReadOnly(key) => assert_eq!(key.enc_pubkey(), id.enc_pubkey()),
-                LocalKey::Full(_) => panic!("a lone {ENV_ENC} loaded as a full identity"),
-            }
+            let key = read_only(key_from_env(lookup(vars)).unwrap().unwrap());
+            assert_eq!(key.enc_pubkey(), id.enc_pubkey());
         }
     }
 
@@ -399,7 +415,11 @@ mod tests {
         let id = Identity::generate().unwrap();
         let (enc, sign) = (id.enc_secret(), id.sign_secret());
         let vars = [(ENV_ENC, enc.as_str()), (ENV_SIGN, sign.as_str())];
-        let found = full(key_from_env(lookup(&vars)).unwrap().unwrap());
+        let found = key_from_env(lookup(&vars))
+            .unwrap()
+            .unwrap()
+            .into_identity()
+            .unwrap();
         assert_eq!(found.anchor(), id.anchor());
         assert!(key_from_env(lookup(&[])).unwrap().is_none());
     }
@@ -416,10 +436,7 @@ mod tests {
         assert_eq!(empty_vars(lookup(&empty)), IDENTITY_VARS);
 
         let no_sign = [(ENV_ENC, enc.as_str()), (ENV_SIGN, "")];
-        assert!(matches!(
-            key_from_env(lookup(&no_sign)).unwrap(),
-            Some(LocalKey::ReadOnly(_))
-        ));
+        read_only(key_from_env(lookup(&no_sign)).unwrap().unwrap());
         assert_eq!(empty_vars(lookup(&no_sign)), [ENV_SIGN]);
 
         let no_enc = [(ENV_ENC, ""), (ENV_SIGN, sign.as_str())];
@@ -489,7 +506,10 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = full(load_identity_file(file.path()).unwrap());
+        let loaded = load_identity_file(file.path())
+            .unwrap()
+            .into_identity()
+            .unwrap();
         assert_eq!(loaded.enc_pubkey(), id.enc_pubkey());
         assert_eq!(loaded.anchor(), id.anchor());
     }
@@ -502,10 +522,8 @@ mod tests {
         let id = Identity::generate().unwrap();
         let mut file = tempfile::NamedTempFile::new().unwrap();
         write!(file, "# agent\n{ENV_ENC}={}\n", id.enc_secret().as_str()).unwrap();
-        match load_identity_file(file.path()).unwrap() {
-            LocalKey::ReadOnly(key) => assert_eq!(key.enc_pubkey(), id.enc_pubkey()),
-            LocalKey::Full(_) => panic!("a file without {ENV_SIGN} loaded as a full identity"),
-        }
+        let key = read_only(load_identity_file(file.path()).unwrap());
+        assert_eq!(key.enc_pubkey(), id.enc_pubkey());
     }
 
     /// A file that cannot be read names itself. The OS error says only "No such file or
@@ -584,7 +602,7 @@ mod tests {
     #[test]
     #[ignore]
     fn keyring_roundtrip() {
-        // The keyring alone: `find_identity` would take an identity from the environment.
+        // The keyring alone: `find_key` would take an identity from the environment.
         let stored = || build_identity(&keyring_get(IDENTITY_ACCOUNT).unwrap().unwrap());
         let id = Identity::generate().unwrap();
         store_identity(&id).unwrap();

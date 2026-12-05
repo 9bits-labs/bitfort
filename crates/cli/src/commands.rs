@@ -1234,9 +1234,8 @@ pub fn member_add(
 /// §7.2). The agent holds a key to this environment only, and `member rm <name>` revokes it
 /// like any other member. Write path.
 ///
-/// By default only `BITFORT_IDENTITY` is printed, and the signing key is dropped with the
-/// identity, so the agent reads and no one can write a vault as it. `read_write` prints the
-/// signing key too.
+/// By default only `BITFORT_IDENTITY` is printed, and the signing key is dropped before it, so
+/// the agent reads and no one can write a vault as it. `read_write` prints the signing key too.
 ///
 /// What is printed is the only copy of the key, so the guard of `identity new` applies: no
 /// terminal without `--force`. The guard runs before the key exists and before the roster
@@ -1273,15 +1272,19 @@ pub fn member_add_agent(
     let newcomer = Invite::from_identity(&agent, name);
     let version = admit(&opened, &identity, &verified, &newcomer, Role::Member)?;
 
+    // Without `--read-write`, the signing key is dropped here, before anything is printed.
+    let agent = if read_write {
+        LocalKey::Full(agent)
+    } else {
+        LocalKey::ReadOnly(agent.into_decryption_key())
+    };
     let revoke = format!("bitfort --env {env} member rm {quoted}");
-    print_agent_identity(ui, &agent, name, env, version, &revoke, read_write).with_context(
-        || {
-            format!(
-                "agent '{name}' is now a member of '{env}', but its key was not printed\nremove \
+    print_agent_identity(ui, &agent, name, env, version, &revoke).with_context(|| {
+        format!(
+            "agent '{name}' is now a member of '{env}', but its key was not printed\nremove \
              it with: {revoke}"
-            )
-        },
-    )?;
+        )
+    })?;
     // To stderr, so that none of it lands in the key file that stdout is redirected to.
     eprintln!("Added agent {name} as member to '{env}' (roster v{version}).");
     eprintln!("Commit the change and open a PR so reviewers see the signed roster bump.");
@@ -1294,32 +1297,33 @@ pub fn member_add_agent(
 
 /// The output of `member add --agent`: an identity file, which a read-only agent's lacks
 /// `BITFORT_SIGN_IDENTITY`, or one JSON object under `--json`, whose `read_only` says which.
-/// The signing key is exported only when it is printed, so a read-only run makes no copy of it.
 fn print_agent_identity(
     ui: &Ui,
-    agent: &Identity,
+    agent: &LocalKey,
     name: &str,
     env: &str,
     version: u64,
     revoke: &str,
-    read_write: bool,
 ) -> Result<()> {
-    let enc = agent.enc_secret();
-    let sign = read_write.then(|| agent.sign_secret());
+    let enc = agent.as_ref().enc_secret();
+    let sign = match agent {
+        LocalKey::Full(identity) => Some(identity.sign_secret()),
+        LocalKey::ReadOnly(_) => None,
+    };
     if ui.json() {
         let mut out = json!({
             (keystore::ENV_ENC): enc.as_str(),
             "name": name,
             "env": env,
             "roster_version": version,
-            "read_only": !read_write,
+            "read_only": sign.is_none(),
         });
         if let Some(sign) = &sign {
             out[keystore::ENV_SIGN] = json!(sign.as_str());
         }
         return ui.emit_json(&out);
     }
-    let access = if read_write {
+    let access = if sign.is_some() {
         "reads and writes"
     } else {
         "reads only"
@@ -1330,10 +1334,10 @@ fn print_agent_identity(
     ))?;
     ui.line(&format!("# Revoke it with: {revoke}"))?;
     ui.line(&format!("{}={}", keystore::ENV_ENC, enc.as_str()))?;
-    match &sign {
-        Some(sign) => ui.line(&format!("{}={}", keystore::ENV_SIGN, sign.as_str())),
-        None => Ok(()),
+    if let Some(sign) = &sign {
+        ui.line(&format!("{}={}", keystore::ENV_SIGN, sign.as_str()))?;
     }
+    Ok(())
 }
 
 /// The part of `member add` that both of its forms share: refuse a newcomer that would make the
@@ -1501,11 +1505,13 @@ pub fn member_list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<(
     // Mark the local identity, when one is available, without failing the listing if not. Only
     // the two listings that mark it call this, not the piped one: a keyring read can raise a
     // macOS prompt.
+    // By encryption key, which a read-only key has too. `admit` refuses a second member with
+    // the same one, so it names one row.
     let find_me = || {
-        keystore::find_identity()
+        keystore::find_key()
             .ok()
             .flatten()
-            .map(|id| id.sign_pubkey())
+            .map(|key| key.as_ref().enc_pubkey())
     };
 
     if ui.json() {
@@ -1518,7 +1524,7 @@ pub fn member_list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<(
                     "name": m.name,
                     "role": format!("{:?}", m.role).to_lowercase(),
                     "fingerprint": bitfort_core::fingerprint_of(&m.enc_pubkey),
-                    "you": me.as_ref().is_some_and(|k| *k == m.sign_pubkey),
+                    "you": me.as_ref().is_some_and(|k| *k == m.enc_pubkey),
                 })
             })
             .collect();
@@ -1562,7 +1568,7 @@ pub fn member_list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<(
 
     let me = find_me();
     for m in &roster.members {
-        let is_me = me.as_ref().is_some_and(|k| *k == m.sign_pubkey);
+        let is_me = me.as_ref().is_some_and(|k| *k == m.enc_pubkey);
         // The table goes to a real terminal, where nothing strips an escape byte, so the
         // sanitizer is what keeps an older roster's name from repainting the screen.
         let safe = bitfort_core::roster::display_name(&m.name);
@@ -2481,34 +2487,31 @@ fn discover(start: Option<&Path>) -> Result<bitfort_core::Project> {
     })
 }
 
-/// Load the identity for a write path, adding a hint about the headless path when none is
-/// configured (docs/SPEC.md §3.1). Only then: a configured source that fails reports its own
-/// error, and `keygen` would fail on that source too. A read-only key is refused here.
-fn load_identity() -> Result<Identity> {
-    find_identity_hinted()?.ok_or_else(no_identity)
-}
-
-/// Load the key for a read path: [`load_identity`], with a read-only key accepted.
+/// Load the key for a read path, adding a hint about the headless path when none is configured
+/// (docs/SPEC.md §3.1). Only then: a configured source that fails reports its own error, and
+/// `keygen` would fail on that source too.
 fn load_key() -> Result<LocalKey> {
-    keyring_hinted(keystore::find_key())?.ok_or_else(no_identity)
+    find_key_hinted()?.ok_or_else(|| {
+        Failure::hinted(
+            format!(
+                "no identity available\nA local key is needed here; in CI/headless {}.",
+                set_env_advice(&keystore::empty_identity_vars())
+            ),
+            "bitfort keygen",
+        )
+    })
 }
 
-/// The error for a path that needs a key when no source is configured.
-fn no_identity() -> anyhow::Error {
-    Failure::hinted(
-        format!(
-            "no identity available\nA local key is needed here; in CI/headless {}.",
-            set_env_advice(&keystore::empty_identity_vars())
-        ),
-        "bitfort keygen",
-    )
+/// Load the identity for a write path: [`load_key`], with a read-only key refused.
+fn load_identity() -> Result<Identity> {
+    Ok(load_key()?.into_identity()?)
 }
 
 /// Adopt the existing identity if one is configured, else generate and store a new one.
-/// The flag says whether it was generated.
+/// The flag says whether it was generated. A read-only key is refused, not replaced.
 fn acquire_identity() -> Result<(Identity, bool)> {
-    match find_identity_hinted()? {
-        Some(id) => Ok((id, false)),
+    match find_key_hinted()? {
+        Some(key) => Ok((key.into_identity()?, false)),
         None => {
             let id = Identity::generate()?;
             keystore::store_identity(&id)?;
@@ -2517,18 +2520,12 @@ fn acquire_identity() -> Result<(Identity, bool)> {
     }
 }
 
-/// [`keystore::find_identity`], with a keyring backend failure (e.g. no Secret Service on a
-/// headless box) surfaced with the headless-path hint rather than a raw error (docs/SPEC.md
-/// §3.1). Any other error comes from a configured source and names it, so it passes as is.
+/// [`keystore::find_key`], with a keyring backend failure (e.g. no Secret Service on a headless
+/// box) surfaced with the headless-path hint rather than a raw error (docs/SPEC.md §3.1). Any
+/// other error comes from a configured source and names it, so it passes as is.
 /// [`VaultState::classify_identity`] sorts the same errors for the vault line.
-fn find_identity_hinted() -> Result<Option<Identity>> {
-    keyring_hinted(keystore::find_identity())
-}
-
-/// `found`, with a keyring backend failure given the headless-path hint (see
-/// [`find_identity_hinted`]).
-fn keyring_hinted<T>(found: bitfort_core::Result<T>) -> Result<T> {
-    found.map_err(|e| match e {
+fn find_key_hinted() -> Result<Option<LocalKey>> {
+    keystore::find_key().map_err(|e| match e {
         bitfort_core::Error::Keyring(_) => anyhow!(
             "{e}\nNo usable identity source: {}.",
             no_keyring_advice(&keystore::empty_identity_vars())

@@ -18,8 +18,21 @@ fn status_reports_posture_on_a_fresh_project() {
         .stdout(predicate::str::contains("anchor"))
         .stdout(predicate::str::contains("roster"))
         .stdout(predicate::str::contains("vault"))
-        // The open CLI has no paid tier, so there is no license line to report.
-        .stdout(predicate::str::contains("license").not());
+        // The open CLI has no paid tier, so there is no license line to report. The label is a
+        // line's first word, or its second after a one-character glyph. The bare word can be one
+        // of the six anchor words: "license" is in the BIP-39 list.
+        .stdout(predicate::function(|out: &str| {
+            !out.lines().any(|line| {
+                let mut words = line.split_whitespace();
+                let first = words.next();
+                let label = if first.is_some_and(|w| w.chars().count() == 1) {
+                    words.next()
+                } else {
+                    first
+                };
+                label == Some("license")
+            })
+        }));
 }
 
 #[test]

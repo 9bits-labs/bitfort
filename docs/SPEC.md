@@ -296,6 +296,14 @@ sibling file means a vault without one is not representable.
   file, so counting only `X25519` would let an `ssh-ed25519` stanza smuggle in a reader. The
   check is skipped only for a payload naming a version this environment has no record of, where
   there is no member count to compare against.
+- **A listed member's seat is checked from the other side.** When the current roster lists the
+  reading identity and the ciphertext has no stanza it can open, the vault is refused as not
+  addressed to that member. It is not reported as a missing seat, which `status` and `verify`
+  call healthy: the roster says the seat exists, so the file was replaced (anyone can encrypt to
+  a roster's public keys) or it predates the member's admission. A missing seat is reported
+  only for an identity the roster does not list. A merge reads its common ancestor the same way
+  and only degrades on this state, since an ancestor written before the member joined is
+  history.
 - `roster_version` names the roster the payload was written for, and the two directions of drift
   are not treated alike:
   - **Vault behind `keys.json`** is refused everywhere except `bitfort rotate`. Two states look

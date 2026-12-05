@@ -276,12 +276,13 @@ fn merge_base(
 
     match Vault::decrypt(&armored, identity, &verified.roster, &verified.chain, env) {
         Ok(vault) => Ok(MergeBase::Found(Box::new(vault))),
-        // Two readable-but-unusable ancestors, and both say something about the past rather
-        // than about this merge. `NotARecipient`: written before this identity had a seat
-        // here. `VaultContent`: an authentic writer put a name in it that today's rules
-        // reject, which an old enough vault can carry. Neither is evidence of tampering, so
-        // neither may stop the merge - the caller degrades instead.
-        Err(e @ (Error::NotARecipient | Error::VaultContent(_))) => {
+        // Readable-but-unusable ancestors, and each says something about the past rather than
+        // about this merge. `NotARecipient` and `NotAddressed`: written before this identity
+        // had a seat here; the second when the current roster lists it. `VaultContent`: an
+        // authentic writer put a name in it that today's rules reject, which an old enough
+        // vault can carry. None is evidence of tampering, so none may stop the merge - the
+        // caller degrades instead.
+        Err(e @ (Error::NotARecipient | Error::NotAddressed(_) | Error::VaultContent(_))) => {
             Ok(MergeBase::Unusable(e.to_string()))
         }
         // Everything else - a bad signature, a signer outside the roster, another project or
@@ -1826,5 +1827,37 @@ mod tests {
         let path = dir.path().join("missing-subdir").join("payload");
         assert!(write_atomic(&path, b"data").is_err());
         assert!(!path.exists());
+    }
+
+    /// An ancestor written before bob joined is not addressed to him, and the roster now lists
+    /// him. That is history, not tampering: the merge degrades instead of stopping.
+    #[test]
+    fn an_ancestor_written_before_this_member_joined_is_unusable_not_refused() {
+        let alice = Identity::generate().unwrap();
+        let bob = Identity::generate().unwrap();
+        let mut before = Roster::new_v1(
+            "proj-1",
+            "development",
+            vec![member(&alice, "alice", Role::Maintainer)],
+        );
+        before.sign(&alice, "alice").unwrap();
+        let armored = Vault::new("development").encrypt(&before, &alice).unwrap();
+
+        let mut now = before.clone();
+        now.members.push(member(&bob, "bob", Role::Member));
+        let verified = Verified {
+            roster: now,
+            chain: Chain::new(),
+            guard: RollbackGuard::NoRepository,
+        };
+        let base = merge_base(
+            Some(armored.into_bytes()),
+            &bob,
+            &verified,
+            "development",
+            "vault.enc",
+        )
+        .unwrap();
+        assert!(matches!(base, MergeBase::Unusable(_)), "{base:?}");
     }
 }

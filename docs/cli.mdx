@@ -158,6 +158,10 @@ broken secret. An empty
 variable counts as unset, so a CI job that gets empty secrets, such as a pull request from a
 fork, has no identity and passes.
 
+An identity the roster does not list holds no seat, so its vault is reported as locked and
+`verify` passes. An identity the roster lists must be able to open the vault: if it cannot,
+the file was replaced or predates that member, and `verify` fails.
+
 ### `bitfort anchor`
 
 Print the trust anchor as hex and as a six-word phrase, to publish outside the repository.

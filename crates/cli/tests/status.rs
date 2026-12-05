@@ -144,6 +144,19 @@ fn status_names_the_real_cause_when_identity_cannot_decrypt() {
         .stdout(predicate::str::contains("no local identity").not());
 }
 
+/// A missing seat is not a failure: `verify` passes for an identity the roster does not list.
+/// A listed member whose vault was replaced fails it instead (tamper_matrix.rs).
+#[test]
+fn verify_passes_for_an_identity_with_no_seat() {
+    let f = init_project();
+    let stranger = bitfort_core::Identity::generate().unwrap();
+    bf(f.dir.path(), &stranger)
+        .arg("verify")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("holds no seat here"));
+}
+
 #[test]
 fn status_names_a_failing_identity_source() {
     // Regression: a configured identity source that fails is not "no local identity", and

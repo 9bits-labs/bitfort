@@ -286,6 +286,12 @@ impl Roster {
         self.members.iter().find(|m| m.sign_pubkey == sign_pubkey)
     }
 
+    /// The member holding this encryption public key, if any: the one whose seat the vault is
+    /// addressed to.
+    pub fn member_by_enc_pubkey(&self, enc_pubkey: &str) -> Option<&Member> {
+        self.members.iter().find(|m| m.enc_pubkey == enc_pubkey)
+    }
+
     /// Parse every member's `enc_pubkey` into an `age` recipient, for encrypting the
     /// vault to the whole roster. A single malformed key fails the batch rather than
     /// silently dropping a recipient (which would lock that member out).
@@ -567,6 +573,27 @@ mod tests {
             Some("bob")
         );
         assert!(r.member_by_sign_pubkey(&stranger.sign_pubkey()).is_none());
+    }
+
+    #[test]
+    fn member_by_enc_pubkey_finds_and_misses() {
+        let alice = Identity::generate().unwrap();
+        let bob = Identity::generate().unwrap();
+        let stranger = Identity::generate().unwrap();
+        let r = Roster::new_v1(
+            "proj-1",
+            "development",
+            vec![
+                member(&alice, "alice", Role::Maintainer),
+                member(&bob, "bob", Role::Member),
+            ],
+        );
+        assert_eq!(
+            r.member_by_enc_pubkey(&bob.enc_pubkey())
+                .map(|m| m.name.as_str()),
+            Some("bob")
+        );
+        assert!(r.member_by_enc_pubkey(&stranger.enc_pubkey()).is_none());
     }
 
     #[test]

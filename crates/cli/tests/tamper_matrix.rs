@@ -313,6 +313,16 @@ fn tampers() -> Vec<Tamper> {
             },
         },
         Tamper {
+            // Addressed to none of this roster's members, so no member key opens it. The
+            // roster lists the reader, so this is a replaced file, not a missing seat.
+            name: "vault.enc from another project, addressed to its members",
+            hits: RosterAndVault,
+            apply: |dir, _| {
+                let other = init_project();
+                fs::copy(vault_path(other.dir.path(), ENV), vault_path(dir, ENV)).unwrap();
+            },
+        },
+        Tamper {
             name: "vault.enc from another environment",
             hits: RosterAndVault,
             apply: |dir, _| {

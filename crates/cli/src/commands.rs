@@ -1075,11 +1075,7 @@ fn admit(
     // And on the *encryption* key. Only the signing key was checked, so one decryption key
     // could hold two seats under different names - and `member rm` of one seat then left the
     // vault readable by the other, silently failing to revoke.
-    if let Some(existing) = current
-        .members
-        .iter()
-        .find(|m| m.enc_pubkey == newcomer.enc_pubkey)
-    {
+    if let Some(existing) = current.member_by_enc_pubkey(&newcomer.enc_pubkey) {
         bail!(
             "that encryption key is already in '{env}' as '{}'\nAdding it twice would make \
              `member rm` unable to revoke it.",
@@ -1580,6 +1576,10 @@ enum VaultState {
     /// than the roster it was written for has members - somebody with a seat wrote a file
     /// somebody without one can open.
     WrongAudience(String),
+    /// The roster lists this identity, but the file is not addressed to it: replaced, or
+    /// written before this member was added. Not [`VaultState::Locked`], which would call it
+    /// healthy.
+    NotAddressed(String),
     /// The file is missing or damaged - not a key problem.
     Unreadable(String),
     /// No identity source is configured.
@@ -1636,6 +1636,7 @@ impl VaultState {
             // Authentic author, wrong audience. Kept apart from `Unauthentic` because the two
             // call for different actions: distrust the values, against remove the extra key.
             Err(bitfort_core::Error::VaultAudience(why)) => Self::WrongAudience(why),
+            Err(bitfort_core::Error::NotAddressed(why)) => Self::NotAddressed(why),
             // Only a missing seat is benign. A missing or damaged file is a failure, and
             // reporting it as a key problem would blame the wrong thing.
             Err(bitfort_core::Error::NotARecipient) => Self::Locked,
@@ -1667,6 +1668,7 @@ impl VaultState {
             self,
             Self::Unauthentic(_)
                 | Self::WrongAudience(_)
+                | Self::NotAddressed(_)
                 | Self::Unreadable(_)
                 | Self::ProcessControl(_)
                 | Self::Drifted(Drift::Behind { .. } | Drift::Ahead { .. })
@@ -1730,6 +1732,7 @@ impl VaultState {
             ),
             Self::Unauthentic(why) => (Level::Fail, why.clone()),
             Self::WrongAudience(why) => (Level::Fail, why.clone()),
+            Self::NotAddressed(why) => (Level::Fail, why.clone()),
             Self::Unreadable(why) => (Level::Fail, format!("unreadable - {why}")),
             Self::NoIdentity => (
                 Level::Warn,
@@ -1766,6 +1769,9 @@ impl VaultState {
             ),
             Self::WrongAudience(_) => Some(
                 "the vault is encrypted to a key its roster does not list - somebody with a seat addressed it to somebody without one; treat every value in it as compromised and rotate the credentials",
+            ),
+            Self::NotAddressed(_) => Some(
+                "the roster lists you, but the vault is not addressed to you - if it was replaced, restore it from git history; if it predates your admission, a member who can open it runs `bitfort rotate`",
             ),
             Self::ProcessControl(_) => Some(
                 "the vault holds a variable that controls how a process runs - `bitfort run` and `bitfort export` refuse it; remove it with `bitfort unset`",
@@ -1820,6 +1826,9 @@ impl VaultState {
             }
             Self::WrongAudience(why) => {
                 json!({ "unlocked": false, "reason": "wrong-audience", "error": why })
+            }
+            Self::NotAddressed(why) => {
+                json!({ "unlocked": false, "reason": "not-addressed", "error": why })
             }
             Self::Unreadable(why) => {
                 json!({ "unlocked": false, "reason": "unreadable", "error": why })

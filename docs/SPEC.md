@@ -241,7 +241,21 @@ can provide.
   wedge the project). A checked-out roster with a lower version is rejected as a downgrade with an
   explicit error naming the higher version it saw. This is the one check that can be unavailable:
   outside a repository, or in a shallow clone, BitFort reports that it is not enforced, and
-  `verify --strict` fails.
+  `verify --strict` fails. The history read is the commits as they were made. Every git call
+  turns replace refs off and passes git no `GIT_*` variable but an allowlist (commit author and
+  committer, and lazy-fetch authentication), since one variable after another
+  (`GIT_REPLACE_REF_BASE`, `GIT_GRAFT_FILE`, `GIT_SHALLOW_FILE`, `GIT_NO_LAZY_FETCH`,
+  `GIT_REFERENCE_BACKEND`, ...) hid a committed version from a process whose environment an
+  attacker could set. The history is read at the path git tracks, built from the project root
+  and fixed names, never through a symlink: a pushed commit that put the old roster behind a
+  link (or renamed `keys.json` by case on a case-insensitive disk) sent the lookup to a path
+  whose history held only that old version. The revisions come from plumbing
+  (`git rev-list`), not `git log`, which
+  reads the user's `log.*` settings: with `log.follow`, pushed commits that rename a decoy onto
+  the roster ended the history at the rename. A revision whose roster git reports missing
+  counts as a deletion, or a submodule entry, only when that revision's tree does not hold a
+  blob there; a roster blob the tree names and the clone cannot read (a partial clone that
+  cannot fetch it) is an error, not a lower ceiling.
 - **`env` must match** the directory the roster lives in (`environments/<env>/keys.json`); a
   mismatch is rejected (prevents copying a dev roster over prod). **`project_id` must match**
   `config.toml`.

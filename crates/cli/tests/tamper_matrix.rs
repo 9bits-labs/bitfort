@@ -227,6 +227,32 @@ fn tampers() -> Vec<Tamper> {
             },
         },
         Tamper {
+            // The same, behind a directory symlink: history must be read at the path git
+            // tracks, where it holds every version, not where the link leads, where it holds v1.
+            name: "the environment from an older commit, behind a symlink",
+            hits: Roster,
+            apply: |dir, _| {
+                let env_dir = project(dir).env_dir(ENV);
+                fs::remove_dir_all(&env_dir).unwrap();
+                restore_v1(dir, &env_dir);
+                let old = env_dir.with_file_name(format!("{ENV}-old"));
+                fs::rename(&env_dir, &old).unwrap();
+                std::os::unix::fs::symlink(format!("{ENV}-old"), &env_dir).unwrap();
+            },
+        },
+        Tamper {
+            name: "keys.json from an older commit, behind a symlink",
+            hits: Roster,
+            apply: |dir, _| {
+                let env_dir = project(dir).env_dir(ENV);
+                fs::remove_dir_all(&env_dir).unwrap();
+                restore_v1(dir, &env_dir);
+                let roster = project(dir).roster_path(ENV);
+                fs::rename(&roster, roster.with_file_name("old.json")).unwrap();
+                std::os::unix::fs::symlink("old.json", &roster).unwrap();
+            },
+        },
+        Tamper {
             name: "keys.json amended and signed by a non-member",
             hits: Roster,
             apply: |dir, _| {
@@ -468,6 +494,37 @@ fn every_command_refuses_every_tamper_it_reads() {
         "{} cell(s) failed:\n\n{}",
         failures.len(),
         failures.join("\n\n")
+    );
+}
+
+/// On a case-insensitive disk, `KEYS.json` opens as `keys.json`. The history must still be read
+/// at the name bitfort asks for, where it holds v2, not at the name on disk, which has none.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_roster_renamed_by_case_is_still_checked_against_its_history() {
+    let base = base();
+    let copy = copy_project(base.clean.dir.path());
+    let env_dir = project(copy.path()).env_dir(ENV);
+    fs::remove_dir_all(&env_dir).unwrap();
+    restore_v1(copy.path(), &env_dir);
+    let roster = project(copy.path()).roster_path(ENV);
+    fs::rename(&roster, roster.with_file_name("KEYS.json")).unwrap();
+    if !roster.exists() {
+        return; // a case-sensitive disk: `keys.json` is simply gone
+    }
+    let out = bf(copy.path(), &base.clean.id)
+        .arg("verify")
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "{}",
+        describe("verify", "case rename", "accepted it", &out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("downgrade rejected"),
+        "{}",
+        describe("verify", "case rename", "wrong refusal", &out)
     );
 }
 

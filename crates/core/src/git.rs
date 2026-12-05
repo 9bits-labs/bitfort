@@ -25,35 +25,49 @@ use std::process::{Command, Output, Stdio};
 
 use crate::error::{Error, Result};
 
-/// Environment variables that redirect git's repository discovery or configuration. They are
-/// cleared on every invocation so `-C <repo_dir>` is authoritative; otherwise an attacker who
-/// can set one of them (a shell profile, an earlier CI step, a hostile `.envrc`) could point
-/// the anti-rollback lookup at a decoy repo and hide a downgrade, or inject `core.hooksPath`
-/// to run code from the commit-for-me path.
-const REDIRECT_VARS: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_NAMESPACE",
-    // Where git finds the helper programs it runs, and the hooks a fresh `git init` copies
-    // into `.git/hooks`. Both end in code this process would execute.
-    "GIT_EXEC_PATH",
-    "GIT_TEMPLATE_DIR",
-    // Stripping the count is what disables the whole numbered mechanism: git ignores
-    // `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` without it. The two unnumbered names below
-    // are belt and braces, in case that ever stops being true.
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_KEY",
-    "GIT_CONFIG_VALUE",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    // The one git reads as a whole `-c` list rather than as a single setting, so it reaches
-    // `core.hooksPath` the same way the numbered `GIT_CONFIG_*` trio does.
-    "GIT_CONFIG_PARAMETERS",
+/// The only `GIT_*` variables git sees from this process. Every other one is cleared, so that
+/// `-C <repo_dir>` and the commits as they were made are authoritative: an attacker who can set
+/// a variable (a shell profile, an earlier CI step, a hostile `.envrc`) must not be able to
+/// point the anti-rollback lookup at a decoy, hide a committed roster version, or inject
+/// `core.hooksPath` to run code from the commit-for-me path.
+///
+/// An allowlist, because a list of what to clear went out of date with each git release. Each
+/// of these was found to do one of the above: `GIT_DIR` and `GIT_COMMON_DIR` (a decoy repository,
+/// or no repository), the `GIT_CONFIG_*` family (any setting), `GIT_REPLACE_REF_BASE` and
+/// `GIT_GRAFT_FILE` (a commit replaced or cut out of history), `GIT_SHALLOW_FILE` (a full clone
+/// read as shallow), `GIT_NO_LAZY_FETCH` (an old roster reported missing),
+/// `GIT_REFERENCE_BACKEND` (HEAD read from another directory) and
+/// `GIT_TEST_ASSUME_DIFFERENT_OWNER` (the repository read as absent). `GIT_INDEX_FILE` is cleared
+/// too and set again on purpose for one call: [`staged`] reads the index a pre-commit hook was
+/// given.
+const KEPT_GIT_VARS: &[&str] = &[
+    // Who the commit the `init` wizard makes for the user is by, and when.
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+    // How a partial clone authenticates when it fetches an old roster on demand. These run a
+    // program, which the same attacker can already do through `PATH`.
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH_VARIANT",
+    "GIT_ASKPASS",
+    "GIT_TERMINAL_PROMPT",
+    // How that fetch reaches the remote through a proxy or a private CA. Objects are addressed
+    // by their content, so a transport can only make the fetch fail. `GIT_SSL_NO_VERIFY` is not
+    // kept: it would send the credentials to whoever answers.
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+    "GIT_SSL_CERT",
+    "GIT_SSL_KEY",
+    "GIT_PROXY_COMMAND",
+    "GIT_HTTP_PROXY_AUTHMETHOD",
+    // Read less configuration, or shape only a repository `git init` creates.
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_DEFAULT_HASH",
+    "GIT_DEFAULT_REF_FORMAT",
 ];
 
 /// Whether Git can serve as the anti-rollback witness here. See the module docs.
@@ -68,13 +82,20 @@ pub enum RepoState {
     Full,
 }
 
-/// Start a `git -C <repo_dir>` command with discovery-redirecting env vars stripped.
+/// Start a `git -C <repo_dir>` command with every `GIT_*` variable but [`KEPT_GIT_VARS`]
+/// cleared and replace refs off.
 fn git_command(repo_dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_dir);
-    for var in REDIRECT_VARS {
-        cmd.env_remove(var);
+    for (name, _) in std::env::vars_os() {
+        let kept = name.to_str().is_some_and(|n| KEPT_GIT_VARS.contains(&n));
+        if name.as_encoded_bytes().starts_with(b"GIT_") && !kept {
+            cmd.env_remove(&name);
+        }
     }
+    // `refs/replace/*` swaps one commit for another in everything git shows, and a replace
+    // ref can be fetched. The commits as they were made are the witness.
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
     cmd
 }
 
@@ -295,27 +316,75 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
 /// - `./<rel_path>`. Git reads a leading `:` in a pathspec as magic. A repository whose path
 ///   starts with `:` would otherwise match nothing, exit 0, and report an empty history.
 pub fn committed_blobs(repo_dir: &Path, rel_path: &str) -> Result<Vec<Vec<u8>>> {
+    // Plumbing: `git log` reads the user's `log.*` settings, and `log.follow`, a common one,
+    // ends the history at a rename - pushed commits that renamed a decoy onto the roster hid
+    // every version before it.
     let pathspec = format!("./{rel_path}");
     let stdout = git_checked(
         repo_dir,
-        &["log", "--full-history", "--format=%H", "--", &pathspec],
-        "git log",
+        &["rev-list", "--full-history", "HEAD", "--", &pathspec],
+        "git rev-list",
     )?;
-
-    let specs: Vec<String> = String::from_utf8_lossy(&stdout)
+    let revisions: Vec<&str> = std::str::from_utf8(&stdout)
+        .map_err(|_| Error::Git("git rev-list wrote something other than commit ids".into()))?
         .lines()
-        .map(|hash| format!("{hash}:{rel_path}"))
+        .collect();
+    let specs: Vec<String> = revisions
+        .iter()
+        .map(|rev| format!("{rev}:{rel_path}"))
         .collect();
 
-    // A revision where the path has no blob is normal history: `git log -- <path>` also lists
-    // the commit that *deleted* the roster (a `git rm`, rename, or directory restructure).
-    // Skip those rather than failing, or one historical deletion would wedge every write path.
     let mut blobs = Vec::new();
+    let mut missing = Vec::new();
+    let mut answered = revisions.iter();
     cat_file_each(repo_dir, &specs, |blob| {
-        blobs.extend(blob);
+        let rev = answered.next();
+        match blob {
+            Some(blob) => blobs.push(blob),
+            None => missing.extend(rev),
+        }
         Ok(())
     })?;
+
+    // A revision where the path has no blob is normal history: the list also holds the commit
+    // that *deleted* the roster (a `git rm`, rename, or directory restructure), and one that put
+    // a submodule there. Skip those rather than failing: they stay in history for good, and
+    // failing would wedge every command. But git also reports a blob missing when the tree names
+    // a blob this clone does not have - a partial clone that could not fetch it - and skipping
+    // that lowered the ceiling with no error. The tree entry tells them apart.
+    for rev in missing {
+        if tree_entry_type(repo_dir, rev, rel_path)?.as_deref() == Some("blob") {
+            return Err(Error::Git(format!(
+                "the roster committed at {rev} is not available in this clone, so the \
+                 anti-rollback ceiling cannot be computed; fetch it (a partial clone needs its \
+                 remote) or clone the repository in full"
+            )));
+        }
+    }
     Ok(blobs)
+}
+
+/// The type of the entry `rev`'s tree holds at `rel_path` (`blob`, `tree`, or `commit` for a
+/// submodule), or `None` when it holds nothing there. Reads trees only, so it works where the
+/// blob is not available.
+fn tree_entry_type(repo_dir: &Path, rev: &str, rel_path: &str) -> Result<Option<String>> {
+    let pathspec = format!("./{rel_path}");
+    let out = git_checked(
+        repo_dir,
+        &["ls-tree", "-z", rev, "--", &pathspec],
+        "git ls-tree",
+    )?;
+    // Each record is `<mode> <type> <id>\t<path>`. The pathspec can match other names, so only
+    // an exact path counts.
+    Ok(out
+        .split(|b| *b == 0)
+        .filter_map(|record| {
+            let tab = record.iter().position(|b| *b == b'\t')?;
+            let (meta, path) = (&record[..tab], &record[tab + 1..]);
+            let kind = std::str::from_utf8(meta).ok()?.split(' ').nth(1)?;
+            (path == rel_path.as_bytes()).then(|| kind.to_string())
+        })
+        .next())
 }
 
 /// The three unmerged index entries for `rel_path` - stage 1 the common ancestor, stage 2
@@ -645,6 +714,84 @@ mod tests {
         fs::write(dir.path().join(ROSTER), "{\"roster_version\": 1}").unwrap();
 
         assert_eq!(versions(dir.path()), vec![2, 3, 1]);
+    }
+
+    fn rev(dir: &Path, spec: &str) -> String {
+        String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["rev-parse", spec])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string()
+    }
+
+    /// `git replace` refs live in `.git`, but they are not history: the ceiling reads the
+    /// commits as they were made.
+    #[test]
+    fn replace_refs_cannot_hide_a_revision() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        commit_version(repo.path(), 1);
+        let first = rev(repo.path(), "HEAD");
+        commit_version(repo.path(), 99);
+        let raised = rev(repo.path(), "HEAD");
+        commit_version(repo.path(), 1);
+        run_git(repo.path(), &["replace", &raised, &first]);
+        assert_eq!(versions(repo.path()).into_iter().max(), Some(99));
+    }
+
+    /// A revision whose tree names the roster but whose blob this repository does not have is
+    /// not a deletion. Reading it as one lowered the ceiling with no error. (A partial clone
+    /// that cannot reach its remote makes `cat-file` fail outright, which was already an
+    /// error.)
+    #[test]
+    fn a_roster_in_history_that_cannot_be_read_is_an_error() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        commit_version(repo.path(), 99);
+        commit_version(repo.path(), 1);
+        let blob = rev(repo.path(), &format!("HEAD~1:{ROSTER}"));
+        let object = repo
+            .path()
+            .join(".git/objects")
+            .join(&blob[..2])
+            .join(&blob[2..]);
+        fs::remove_file(object).unwrap();
+
+        let err = committed_blobs(repo.path(), ROSTER)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not available"), "{err}");
+    }
+
+    /// A commit that put a submodule entry at the roster path has no blob there to read. It is
+    /// not a roster, and it must not stop every later command: it stays in history for good.
+    #[test]
+    fn a_submodule_entry_at_the_roster_path_is_skipped() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        commit_version(repo.path(), 7);
+        // A submodule commit this repository does not have, as with any real submodule.
+        let some_commit = "0123456789abcdef0123456789abcdef01234567";
+        run_git(repo.path(), &["rm", "-q", "--cached", ROSTER]);
+        run_git(
+            repo.path(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{some_commit},{ROSTER}"),
+            ],
+        );
+        run_git(repo.path(), &["commit", "-q", "-m", "gitlink"]);
+        commit_version(repo.path(), 8);
+        assert_eq!(versions(repo.path()), vec![8, 7]);
     }
 
     #[test]

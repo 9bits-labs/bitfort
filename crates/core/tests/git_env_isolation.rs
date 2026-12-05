@@ -67,6 +67,122 @@ fn redirecting_env_vars_cannot_disable_the_witness() {
     gitdir_cannot_redirect_the_lookup();
     git_common_dir_cannot_disable_the_witness();
     git_config_cannot_inject_configuration();
+    replace_ref_base_cannot_hide_a_revision();
+    graft_file_cannot_hide_a_revision();
+    shallow_file_cannot_turn_off_the_witness();
+    no_lazy_fetch_cannot_hide_a_revision();
+    reference_backend_cannot_hide_a_revision();
+    no_git_variable_outside_the_allowlist_reaches_git();
+    kept_git_variables_still_reach_git();
+    log_follow_in_global_config_cannot_hide_a_revision();
+}
+
+/// The commit id `spec` names in `dir`.
+fn rev(dir: &Path, spec: &str) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", spec])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git rev-parse {spec} failed");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A repository whose roster went v1, v99, then back to v1: the rollback the ceiling exists to
+/// catch. Returns the ids of the three commits.
+fn rolled_back(dir: &Path) -> [String; 3] {
+    run_git(dir, &["init", "-q"]);
+    commit_version(dir, 1);
+    let first = rev(dir, "HEAD");
+    commit_version(dir, 99);
+    let raised = rev(dir, "HEAD");
+    commit_version(dir, 1);
+    [first, raised, rev(dir, "HEAD")]
+}
+
+/// `vars` set while the ceiling is read in `dir`.
+fn highest_with(dir: &Path, vars: &[(&str, String)]) -> u64 {
+    for (var, value) in vars {
+        std::env::set_var(var, value);
+    }
+    let got = highest(dir);
+    for (var, _) in vars {
+        std::env::remove_var(var);
+    }
+    got
+}
+
+fn replace_ref_base_cannot_hide_a_revision() {
+    // Git replaces an object with whatever a ref named after its id points to, under the ref
+    // base this names. A pushed branch named after the v99 commit, pointing at v1, hid v99.
+    let repo = tempfile::tempdir().unwrap();
+    let [first, raised, _] = rolled_back(repo.path());
+    run_git(
+        repo.path(),
+        &[
+            "update-ref",
+            &format!("refs/remotes/origin/{raised}"),
+            &first,
+        ],
+    );
+    let got = highest_with(
+        repo.path(),
+        &[("GIT_REPLACE_REF_BASE", "refs/remotes/origin/".into())],
+    );
+    assert_eq!(
+        got, 99,
+        "GIT_REPLACE_REF_BASE hid a committed roster version"
+    );
+}
+
+fn graft_file_cannot_hide_a_revision() {
+    // A graft gives the last commit v1 as its parent, so history skips v99.
+    let repo = tempfile::tempdir().unwrap();
+    let [first, _, last] = rolled_back(repo.path());
+    let grafts = repo.path().join("grafts");
+    fs::write(&grafts, format!("{last} {first}\n")).unwrap();
+    let got = highest_with(
+        repo.path(),
+        &[("GIT_GRAFT_FILE", grafts.display().to_string())],
+    );
+    assert_eq!(got, 99, "GIT_GRAFT_FILE hid a committed roster version");
+}
+
+fn shallow_file_cannot_turn_off_the_witness() {
+    // Naming the tip as a shallow boundary made a full clone read as shallow, which turns the
+    // ceiling off with only a warning.
+    let repo = tempfile::tempdir().unwrap();
+    let [_, _, last] = rolled_back(repo.path());
+    let shallow = repo.path().join("shallow");
+    fs::write(&shallow, format!("{last}\n")).unwrap();
+    std::env::set_var("GIT_SHALLOW_FILE", &shallow);
+    let state = repo_state(repo.path()).unwrap();
+    std::env::remove_var("GIT_SHALLOW_FILE");
+    assert_eq!(
+        state,
+        RepoState::Full,
+        "GIT_SHALLOW_FILE turned the witness off"
+    );
+}
+
+fn no_lazy_fetch_cannot_hide_a_revision() {
+    // A blobless partial clone has the full history but fetches old blobs on demand. Without
+    // the fetch, git reports the v99 roster as missing, which read as a deletion.
+    let src = tempfile::tempdir().unwrap();
+    rolled_back(src.path());
+    run_git(src.path(), &["config", "uploadpack.allowFilter", "true"]);
+    let clone = tempfile::tempdir().unwrap();
+    let ok = Command::new("git")
+        .args(["clone", "-q", "--filter=blob:none"])
+        .arg(format!("file://{}", src.path().display()))
+        .arg(clone.path())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "partial clone failed");
+    let got = highest_with(clone.path(), &[("GIT_NO_LAZY_FETCH", "1".into())]);
+    assert_eq!(got, 99, "GIT_NO_LAZY_FETCH hid a committed roster version");
 }
 
 fn gitdir_cannot_redirect_the_lookup() {
@@ -170,4 +286,108 @@ fn hooks_path_injection_is_ignored(
     );
     assert_eq!(state, RepoState::Full);
     assert_eq!(got, 8, "{label}: injected git config reached the lookup");
+}
+
+fn reference_backend_cannot_hide_a_revision() {
+    // git 2.54+ reads HEAD and the refs from the directory this names, so a HEAD there that
+    // points at the v1 commit hid the v99 one. Older git ignores the variable.
+    let repo = tempfile::tempdir().unwrap();
+    let [first, _, _] = rolled_back(repo.path());
+    let refs = tempfile::tempdir().unwrap();
+    fs::create_dir_all(refs.path().join("refs/heads")).unwrap();
+    fs::write(refs.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(refs.path().join("refs/heads/main"), format!("{first}\n")).unwrap();
+    let got = highest_with(
+        repo.path(),
+        &[(
+            "GIT_REFERENCE_BACKEND",
+            format!("files://{}", refs.path().display()),
+        )],
+    );
+    assert_eq!(
+        got, 99,
+        "GIT_REFERENCE_BACKEND hid a committed roster version"
+    );
+}
+
+fn no_git_variable_outside_the_allowlist_reaches_git() {
+    // A variable no list named: production git honors it and then treats the repository as
+    // unsafe, which read as "no repository" and turned the ceiling off.
+    let repo = tempfile::tempdir().unwrap();
+    rolled_back(repo.path());
+    std::env::set_var("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+    let state = repo_state(repo.path()).unwrap();
+    std::env::remove_var("GIT_TEST_ASSUME_DIFFERENT_OWNER");
+    assert_eq!(state, RepoState::Full, "a stray GIT_ variable reached git");
+}
+
+fn log_follow_in_global_config_cannot_hide_a_revision() {
+    // `log.follow = true` is a common dotfile setting, and `git log` reads it. With follow, a
+    // rename ends the history at the old name, so these pushed commits hid v2: delete the
+    // roster, add a decoy holding v1, rename the decoy to the roster.
+    let repo = tempfile::tempdir().unwrap();
+    run_git(repo.path(), &["init", "-q"]);
+    commit_version(repo.path(), 1);
+    commit_version(repo.path(), 2);
+    let commit = |message: &str| {
+        run_git(
+            repo.path(),
+            &[
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+        )
+    };
+    run_git(repo.path(), &["rm", "-q", "keys.json"]);
+    commit("delete");
+    fs::write(repo.path().join("decoy.json"), "{\"roster_version\": 1}").unwrap();
+    run_git(repo.path(), &["add", "decoy.json"]);
+    commit("decoy");
+    run_git(repo.path(), &["mv", "decoy.json", "keys.json"]);
+    commit("rename");
+
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join(".gitconfig"), "[log]\n\tfollow = true\n").unwrap();
+    let got = highest_with(
+        repo.path(),
+        &[
+            ("HOME", home.path().display().to_string()),
+            ("XDG_CONFIG_HOME", home.path().display().to_string()),
+        ],
+    );
+    assert_eq!(
+        got, 2,
+        "log.follow in the global config hid a committed roster version"
+    );
+}
+
+fn kept_git_variables_still_reach_git() {
+    // The allowlist keeps what a commit made for the user needs: who it is by.
+    let repo = tempfile::tempdir().unwrap();
+    run_git(repo.path(), &["init", "-q"]);
+    run_git(repo.path(), &["config", "user.email", "config@example.com"]);
+    run_git(repo.path(), &["config", "user.name", "from config"]);
+    fs::write(repo.path().join("keys.json"), "{\"roster_version\": 1}").unwrap();
+    std::env::set_var("GIT_AUTHOR_NAME", "from the environment");
+    let committed = stage_and_commit(repo.path(), &["keys.json"], "init");
+    std::env::remove_var("GIT_AUTHOR_NAME");
+    committed.unwrap();
+
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["log", "-1", "--format=%an"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        "from the environment",
+        "a kept GIT_ variable did not reach git"
+    );
 }

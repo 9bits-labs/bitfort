@@ -296,20 +296,24 @@ fn merge_base(
 }
 
 /// Relativize `target` against the git work-tree `root` (already canonicalized by the
-/// caller), returning the `/`-joined repo-root-relative pathspec that `git log`/`show`/
-/// `commit` all expect. `target` is canonicalized here so a symlinked path or, on Windows,
-/// the `\\?\` verbatim prefix `canonicalize` adds can't defeat `strip_prefix`. Callers are
-/// confirmed inside a repo, so a `target` outside `root` is anomalous and fails closed with
-/// an error rather than silently disabling the git-backed check.
+/// caller), returning the `/`-joined repo-root-relative pathspec that `git rev-list`/
+/// `cat-file`/`commit` all expect. Callers are confirmed inside a repo, so a `target` outside
+/// `root` is anomalous and fails closed with an error rather than silently disabling the
+/// git-backed check.
+///
+/// **Lexical, never through a symlink.** Every `target` is built from the project root, which
+/// `discover` and `init` canonicalized, so it already shares `root`'s form. Git tracks a symlink
+/// as its own path, and the history that matters is the history of the path bitfort reads:
+/// resolving the link sent the anti-rollback lookup to wherever it led. A pushed commit that
+/// put the v1 roster at `old.json` and made `keys.json` a link to it - or made the environment
+/// directory a link, or renamed `keys.json` by case on a case-insensitive disk - read a history
+/// holding only v1, and a removed member's roster passed as enforced.
 ///
 /// A component that is not UTF-8 fails the same way. Dropping it would build a pathspec for a
 /// different file, and `git log` over a path nothing was ever committed at returns no
 /// revisions: for the anti-rollback ceiling that reads as version zero, which is the silent
 /// zero invariant 3 forbids.
 fn relativize_under_root(root: &Path, target: &Path) -> Result<String> {
-    let target = target
-        .canonicalize()
-        .unwrap_or_else(|_| target.to_path_buf());
     let rel = target.strip_prefix(root).map_err(|_| {
         Error::Git(format!(
             "{} is not under the git root {}",

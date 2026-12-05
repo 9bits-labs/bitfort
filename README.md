@@ -15,8 +15,9 @@ bitfort run -- npm run dev        # decrypt into the child's environment, and no
 `.bitfort/config.toml` records the project and its pinned trust anchor. Each environment then has
 its own directory under `.bitfort/environments/`, holding a signed roster of public keys
 (`keys.json`), the chain that proves how that roster got there (`chain.json`), and the encrypted
-vault (`vault.enc`). All of it is meant to be committed. A teammate joins by sending an invite
-blob:
+vault (`vault.enc`). All of it is meant to be committed. Every clone keeps a copy of the vault, so
+it is encrypted with [age](https://age-encryption.org) to hybrid post-quantum keys (ML-KEM-768
+plus X25519). A teammate joins by sending an invite blob:
 
 ```bash
 bitfort keygen                    # on their machine: print an invite

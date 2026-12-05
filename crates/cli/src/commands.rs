@@ -202,8 +202,9 @@ pub fn keygen(ui: &Ui, name: Option<String>) -> Result<()> {
         "using your existing local identity"
     };
     ui.status(Level::Ok, "identity", status)?;
+    // The encryption key is 1,959 characters: the fingerprint names it, and the invite below
+    // carries it.
     ui.field("fingerprint", &identity.fingerprint())?;
-    ui.field("enc key", &identity.enc_pubkey())?;
     ui.field("sign key", &identity.sign_pubkey())?;
     ui.blank()?;
     ui.status(

@@ -6,7 +6,7 @@ mod common;
 use std::fs;
 
 use bitfort_core::Identity;
-use common::{bf, init_project};
+use common::{bf, init_project, invite_for};
 use predicates::prelude::*;
 
 #[test]
@@ -315,11 +315,16 @@ fn keygen_is_idempotent_via_env_identity() {
     // and print an invite carrying that identity's public keys.
     let id = Identity::generate().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    bf(dir.path(), &id).arg("keygen").assert().success().stdout(
-        predicate::str::contains("using your existing local identity")
-            .and(predicate::str::contains(id.enc_pubkey()))
-            .and(predicate::str::contains("bfinvite1:")),
-    );
+    let out = bf(dir.path(), &id)
+        .args(["keygen", "--name", "ada"])
+        .assert()
+        .success();
+    let out = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(out.contains("using your existing local identity"), "{out}");
+    assert!(out.contains(&id.fingerprint()), "{out}");
+    assert!(out.contains(&invite_for(&id, "ada")), "{out}");
+    // The 1,959-character encryption key is printed only inside the invite.
+    assert!(!out.contains(&id.enc_pubkey()), "{out}");
 }
 
 #[test]

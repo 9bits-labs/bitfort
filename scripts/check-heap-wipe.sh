@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Invariant 6: no secret stays in freed heap memory. Runs the real `bitfort` binary through each
 # command that handles a secret, and fails if a block it frees still holds a vault value or an
-# age private key (`AGE-SECRET-KEY-1`).
+# age private key (`AGE-SECRET-KEY-PQ-1`).
 #
 # macOS only: `check-heap-wipe.c` interposes `free` and `realloc` through DYLD_INSERT_LIBRARIES,
 # and is built with clang (Xcode command line tools). The keyring is never touched: the identity
@@ -31,7 +31,7 @@ hex() { printf %s "$1" | xxd -p | tr -d '\n'; }
 ours=heapwipe-ours-5e21c0
 theirs=heapwipe-theirs-77ab94
 labels=(ours key theirs)
-markers="$(hex "$ours"),$(hex AGE-SECRET-KEY-1),$(hex "$theirs")"
+markers="$(hex "$ours"),$(hex AGE-SECRET-KEY-PQ-1),$(hex "$theirs")"
 
 failed=0
 # watch <label> <expected exit status> <stdin> <bitfort args...>

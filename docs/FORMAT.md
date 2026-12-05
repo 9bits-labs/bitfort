@@ -33,7 +33,7 @@ it sits on disk, so an implementation may write compact JSON and this one still 
 
 | Thing | Form |
 |---|---|
-| Encryption public key | `age1...`, the age x25519 recipient string |
+| Encryption public key | `age1pq1...`, the age post-quantum recipient string (1,959 characters) |
 | Signing public key | `ed25519:` + standard base64 (with padding) of the 32-byte key |
 | Signature | standard base64 of the 64-byte Ed25519 signature |
 | Display fingerprint | `bf1:` + hex of the first 8 bytes of `SHA-256(enc_pubkey)` |
@@ -107,7 +107,7 @@ A field list, not a byte layout:
   "members": [
     {
       "name": "ada",
-      "enc_pubkey": "age1...",
+      "enc_pubkey": "age1pq1...",
       "sign_pubkey": "ed25519:...",
       "role": "maintainer",
       "added_by": "ada",
@@ -159,20 +159,27 @@ inside the base64, not visible as lines of the file. Decoded, the header reads:
 
 ```
 age-encryption.org/v1
--> X25519 hvls8nY+z9bUnJAHjlrrIKw+cZRx4nZLfweT2C/lP3E
-g1lCG32+GJWqaK/w3wacg+bNXt6u9WNOWltv8BW7QJ8
--> L-grease %P
-Wuw/2RN9ksEg1VdGQCI
---- D/DSL/c86Lr/EGBIgWFY/JAUKclFAm4gCtMN46sJm4w
+-> mlkem768x25519 MZSeSFNiZu9YXyZVNRnUi7Qx1D3xOFiU9VQBWLVtGgc+H7xmJ+D3...
+2PcXUSO09Juu8/hVMhRnYlK7x9VG8uP07LVfG+GDxDg
+-> ^jF[/uF}-grease SSI dSq2 96(6*W ^{Qxv
+WfJ1nWA2dzp6QolQhd5W/42D0KWHDJQf/V1aZbqM
+--- 7S4z2QHV6c3zOgfnJ0wQdIe+aCttX8bu1lZGH0Arq+4
 <binary payload>
 ```
+
+Each member's stanza is `mlkem768x25519`, the age post-quantum recipient type: one argument, the
+1,120-byte X-Wing encapsulation in base64 (1,494 characters, cut short above), and a 32-byte
+body. A writer encrypts to `mlkem768x25519` recipients only. age refuses to mix them with an
+X25519-only recipient in one file.
 
 **Counting recipients.** The file carries one stanza per roster member, plus one grease stanza:
 a randomly tagged decoy age writes into every header, whose tag always ends in `-grease`. A
 reader that counts every `-> ` line sees one recipient too many and refuses a genuine vault.
 Exclude any tag ending in `-grease`, and count every other stanza type rather than only
-`X25519`: age ignores a stanza type it does not know, so counting only `X25519` would miss an
-added `ssh-ed25519` recipient, which is the case this rule exists to catch.
+`mlkem768x25519`: age ignores a stanza type it does not know, so counting only `mlkem768x25519`
+would miss an added `X25519` or `ssh-ed25519` recipient, which is the case this rule exists to
+catch. A reader with no X25519 code skips an `X25519` stanza, and another age implementation
+opens it.
 
 The plaintext inside is the JCS serialization of this field list:
 
@@ -197,8 +204,8 @@ The plaintext inside is the JCS serialization of this field list:
   roster. A payload naming a version neither file holds is checked against `keys.json` and
   refused for drift, so no count is made.
 
-Ciphertext bytes are not reproducible: age uses a fresh ephemeral key per encryption, and the
-grease stanza is random. The signed payload is what a vector can pin.
+Ciphertext bytes are not reproducible: age makes a fresh encapsulation for each recipient, and
+the grease stanza is random. The signed payload is what a vector can pin.
 
 ## Rules a writer enforces
 
@@ -218,11 +225,18 @@ itself:
   removal of one silently fail to revoke the other.
 - An `enc_pubkey` has one encoding, because keys are compared as strings and a second
   encoding of one key would pass the rule above. It is the lowercase bech32 string `age`
-  writes (bech32 also accepts uppercase), of 32 bytes that are a reduced X25519 u-coordinate:
-  below 2^255 - 19, so bit 255 is clear (X25519 ignores that bit and reduces the rest, so any
-  other value is another key's second encoding). It is not a low-order point (0, 1, the two of
-  order 8, or 2^255 - 20), which no real key is. An invite and a roster that verifies both
-  refuse any other value, whoever signed the roster.
+  writes (bech32 also accepts uppercase), with the human-readable part `age1pq` and no length
+  limit, of 1,216 bytes: an ML-KEM-768 encapsulation key (1,184 bytes) and then an X25519
+  u-coordinate (32 bytes).
+  - The ML-KEM-768 key passes the FIPS 203 encapsulation key check: every 12-bit coefficient
+    is below 3329, so it re-encodes to the same bytes.
+  - The X25519 u-coordinate is reduced: below 2^255 - 19, so bit 255 is clear (X25519 ignores
+    that bit and reduces the rest, so any other value is another key's second encoding). It is
+    not a low-order point (0, 1, the two of order 8, or 2^255 - 20), which no real key is.
+
+  An invite and a roster that verifies both refuse any other value, whoever signed the roster.
+  An X25519-only key (`age1...`, which bitfort 0.1.0-rc.1 wrote) is refused with an error that
+  names it.
 - A `sign_pubkey` is the canonical encoding of an Ed25519 point that is not of small order.
   Ed25519 decoders also accept some other encodings, which exist only for small-order points
   and for y below 19, and a small-order key can never sign: every signature check is
@@ -232,48 +246,66 @@ itself:
 ## Invite blob
 
 `bfinvite1:` + standard base64 of `{"name":..,"enc_pubkey":..,"sign_pubkey":..}`, carrying
-public key material only. Decoding checks the name against the roster-name rule; the two public
-keys are validated separately, before anything is written. Encoding applies neither check, so a
-writer validates before it hands a blob to anyone.
+public key material only. With a post-quantum key, a blob is about 2,750 characters; the exact
+length depends on the name. Decoding checks the name against the roster-name rule; the two
+public keys are validated separately, before anything is written. Encoding applies neither
+check, so a writer validates before it hands a blob to anyone.
 
 ## Test vectors
 
 Two fixed identities, A and B. Their secrets are in the `format_vectors` module; only the public
-halves matter here.
+halves matter here. The encryption keys come from Go `age-keygen` 1.4.0, and the vectors pin
+that this implementation derives the same public keys.
 
 | Field | A | B |
 |---|---|---|
-| `enc_pubkey` | `age1wv5cdjkemks5sg7l06dj9ju2h9almvcll2fdud67ejd8mp9pcgpqychk7v` | `age1kn4vdzw53qcqrvls57tjpnds0nfmg820ztnaru04w9e5dmwapv9qfqwya5` |
+| `enc_pubkey` | `<A enc_pubkey>`, below | `<B enc_pubkey>`, below |
 | `sign_pubkey` | `ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI=` | `ed25519:XrfzFm7LaChQRjaOEPk1d8zCmIhrhPMA01oq6oK6uTw=` |
-| fingerprint | `bf1:5ba1231767d596e9` | `bf1:bda3f84a115f39e8` |
-| anchor | `bf1:087bd1e8699b49a9` | `bf1:f19a418502ea45ce` |
+| fingerprint | `bf1:1d64c3431ab76747` | `bf1:e797a51c51c847d2` |
+| anchor | `bf1:b2ef9d3c874d8377` | `bf1:a2c9c16644835c77` |
+
+A post-quantum key is 1,959 characters, so the vectors below write `<A enc_pubkey>` and
+`<B enc_pubkey>` in its place. Put the full string back before you hash or verify: each digest is
+over the full signing bytes, and the byte counts include the full keys.
+
+`<A enc_pubkey>`:
+
+```
+age1pq1suk9azughg2lyzp3jkhdnmp4h23stlfv57c7f9j0sv4wwzpkyhuylznvfe8rt8mrdtytx27p57dfp6uz5xeu5ce65ghsfgw0cf39umv953xvjwsqckw2v49y0gyvgjgz0jtzvjcaqyr2kcp42j9t2quvp340z89kxnp3wsa0w9a8wvp6zaxz8jrnggp7xa40v0rv6tvuf6tjezdskarx3c2xz7era6fecsljep3m3f4zzuawvxc3u8rh4rfsyjaty0za72u2uz3vuj59fd6jdtv9ufdu5q4ezd3jk9h6d7tuk530pd8atye5s52r78j94dzkdvxhp0xvwu5th2fyx46kc40j9je20xxkz6uk7dam8ngfqdwjs8l5zpp0pwrtjqmkefjj82c0zcuegag3kkdlkkvpphqmx4cj4d89sw0gegup9t5yacu2rs7ugket9zhjngg7etuzmt9fdlcrevyqmq9d45za2tkt6rkmf84y32rsgvzgf5cszurs4ecc2quyknsayjzt3w7tr55yvehxp6lkjuvxvce3xwumw6t9emekjfv5npk0vy85sz5ryjnghwhuwm6n8ymv5xt924p0xfrxylryczqr3jukm9y6fu2g6gvf43p9wdy2vu39ryyljj7fs2prdfkj0tu2f34cfqdl3sflmka59fu69f7cvyt0z2uhuy9fwjn6nxefwmkqr0sgnjzwm9nx4g9rpsys04xekgarn30aulzm22xxax9vy04mszdlu2xv6dfw96rrf6nnfu0sf9aazw8s57y78gkv0vx88773xwh94f2xk3tnvwjmg0xer6hfhrqkj44yqu2vg9gz53xyke9wzutuqyd6caq0qc4nd26xcqj9chv87cfxrc4c8vt80z25863wk8hnppy6djfwsuaqg9wmfyxvez9y43ew23kqjdmusazjej7mnflecfske2fghemyc764xh5u9pkl2fyx74jkjd2cn6zyd2m0qpcv8n8w3q7x6k5q7vc6pqgevadgdza5qgquhdm6hfyf42r5w7gvffxqf3a7hcy3yt9qxn7mrymtpy07t0zxlem426wfsqr7ejeu03hl4w5wuhd365r850f7wv9rd9yxvaj359xv0ctfx42x8xxt5dvksvgn5hc5y7455qe0erpwpd3yhkn6fz56h4umxn0vzzrx9fphtdnmv9vkwpr8vkrjx3wgsk5tf9t54cthkzdutrug8p52xlqewrq87fdkgmlq2nxf2u0q2cfw9eqxql327affelkjgy2rxglr864zpecuh40hjqxuzqdgawp0ds37x93y6jp5kxwcsvfc74z9ca78eh92m0vx3yydhw8t4qrmcxmydad54g7spcnkc9asw43dkfyqmhprmh85p56swujjvqvcxny7h944g20mkvm9w8zvjv98lqrxnk26cw294n9sznshmsmynk57g039a7lz96ulchysusq66efkt5f9ml685yqzsfvqppgavwr9dmtjjq03z2jkqh4nkupq4v6franva8qekrhn0sgf9jl5vcr8463fjyfe4f3hvn348fp3fnr0hj4jlqlmncljhvztjgrmj5jrqa3kp2scrkfwymw5usczk76ur7y9pte5g39lrwqs2vrm2zgva7tkxzcv4xkygvpy3y0cwlxdejms9qst27hfyzxu5wwyvvg83kdtny2hg3h6jc9p73fm9pvgzgmucgj6shxeq54xcstq265msl6yjl9trmxdy3krss3xh5gt0f7fzttrg6224n3a6lrget9l9k3gywnngmhq2zd6wfsqlx4lacfm9x9fjhzfz30xhpl0gvl6rav0fyte33phuuku2mxu3tzfyvz3dah23wspz2pxlvg5ptyjn4yfhc6e4wraspkqrt59a0h9sdu4kvuvyuevcmmjxd56k7m8dgwnnvx0
+```
+
+`<B enc_pubkey>`:
+
+```
+age1pq17esqhws8nd45ymuvcvjgvkzpx6vgdfyqx6vxffq4yyl84ft732cnntppstuyeqw4l96xzzftwqfjnmdut7fw53ydygm5dw6u9649ldyf24vustq4hdd578x09yzn2kf4n5lny758jctj2w7w934z8a2gtzdc8t9zj4x024dy3muekv9s0u32d9a74g233fpecypc5gph4c8u8w4hw2dlrgfyt8yzywvjp6avyeg8f9wgcarfy95jldtc0z4yvnsjmwq5yaz5qgjr5tzc9yz4wj9av466vzackqytqfjgyu5avgpddqpk9s9t3rjp2e0e898wgjn5jyyrnzpdngdpdqypnkurj2dv4jjs9audfte2dw3ucelvj8mkxfywpk4c7vy5pya6vsan3q03m2v2zvs0ne4pymxevh6qw0p0jyyry3fpgx3fldef9nhkw07l59ppw7agltv3p793cq56hjk7xcftwk59e543ms7jz76gty3063shu6yepwjqe54fhzkxzrsqvannefajcwf40elrffguvdqm03252en0xazyr356g0qteywerg7nza6ufa7ykqm3jmd7esw2jfjpaxedewpehc5esztnssl75xpf6sgatzdvw28gxylav8cxrqcfk3ej9dmeqg3tv5ctsvtz3jrrqfs9xt22l70crus9wc5a6awna53nqhm8wtqqfzjc4f4drj9kkfzurlvkzqhzy6259x3924urynymw25tzf34dhwcswvegwdm9vj5xu5kfmvmt0huzvvqjcn9x2pej0etkk588l9led2gljfr747qxf68tw42sp2y2uzg4p9z966dcnn8ewvf4ej8zt5l2elfmfz3rw9p55e3trlzsqcm2z65wdr6ewpe7x33vxteszmpwqcdnztmcu4q3vn8fm0rvpjqzty7d74su7chahqf2gryzsqzhjas642tzf2hhw42q80tx7qczzegx73kea65uykpk0vqtg2jvxq7jhpwltyuw7xc34zyz0234w5sp7r9n72td6eqeafryx6zue53czv9veprn20h9zmgsr7xf3uc9x2zlegfg4wukdaev7s5zalfgxz9vyyphh638mfmqld4mjlq0vehej2vljn65394v62usjn6deaa6gusrlx8prls9j07v34mrv4ayzuzm35thecsw6rzyx264qj9les9yjehj9xfvvw2j548qsv077u50prkjjh9zldhsxj7zppdrlqcnj683kc4z62xyveg8ctgu4q6kyx9ckcfgu7l8jnsj9fsyjc99wp3dqgdq2hfzvsr746fjpdpmk09ye4msp5pvfan8adx69eta6d6n4mlwhgktwzjee2ac5re90s2zvv4z6pqttxuttpgwsj2qqhyrkfqdttfaw77es6gn7rxjpytk04y0d95s56hlv3xzc2upag4ct29wla3j6p3x7mj36ds0hscrqkwhqq4nwlttvn6s7n8e5jv8e0nxqk523qm9ztg8dpzdnj4pq6vptnqhdq066t00ssu55mmypksftqcy4j8ac52eyfqsceuxjnptd3ul3pydsa3mnundyltd8agp35aj9anrjnmyfj8d7lexmsk5ml889vk5kt5pt44xmctd9e9jyrp7fh443m0spns3vxepwlsh2deczgtj7pdkky45gg44adf4v0d09dqytzmgwvuwapqv084s7epkpee4fv99g2uuxrzrmzwpp0fpzeuuup8fft4wdyg4y589jlepp0899skzdypg07grnjdcu0se3j97kmplguqrz9237szqf8gv7ruwzfk38vyz6qq5zq7zwwvcjhvzskq7d5qj0zt5upee9umwhlaxhj2mjgz0d6grr7lrxlm8syqxslu9g3yk76axq5jq35g2wqf7rka4j3f990aexmlc96lf5u6wus0dvdqvus3
+```
 
 With `project_id` `00112233445566778899aabbccddeeff`, env `development`, and every timestamp
 `2026-01-02T03:04:05Z`.
 
 ### Roster v1, one maintainer (A)
 
-Signing bytes, 389 bytes, newline after the tag:
+Signing bytes, 2286 bytes, newline after the tag:
 
 ```
 bitfort-roster-v1
-{"env":"development","members":[{"added_at":"2026-01-02T03:04:05Z","added_by":"ada","enc_pubkey":"age1wv5cdjkemks5sg7l06dj9ju2h9almvcll2fdud67ejd8mp9pcgpqychk7v","name":"ada","role":"maintainer","sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="}],"prev_digest":null,"project_id":"00112233445566778899aabbccddeeff","roster_version":1,"schema_version":1}
+{"env":"development","members":[{"added_at":"2026-01-02T03:04:05Z","added_by":"ada","enc_pubkey":"<A enc_pubkey>","name":"ada","role":"maintainer","sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="}],"prev_digest":null,"project_id":"00112233445566778899aabbccddeeff","roster_version":1,"schema_version":1}
 ```
 
-- digest: `daccf26f3f0d1cffb03a11de57cae4b4e8b5ec2ffdde64732d5b23910cf2e706`
-- signature by A: `yu8/piwS4PXeuQ57OZG+mYDi92WI5djxBuhyFoF2Ki98iSpYtweGt5y6An4UZBDJwM7dU3wPIxAtVDWha1hsDQ==`
+- digest: `942b87eff581d52e535fb418af569d04b5a8226d805a72ab22b4b0669c87a674`
+- signature by A: `BuhODcfAWTegS7TsCZffKDN9GhyJJFC3kIUZfNR5MWim5saj2KRicymaCWnErze2OZy8bitmAKHHoU3weylhCQ==`
 
 ### Roster v2, adding B as a member, signed by A
 
-Signing bytes, 680 bytes:
+Signing bytes, 4474 bytes:
 
 ```
 bitfort-roster-v1
-{"env":"development","members":[{"added_at":"2026-01-02T03:04:05Z","added_by":"ada","enc_pubkey":"age1wv5cdjkemks5sg7l06dj9ju2h9almvcll2fdud67ejd8mp9pcgpqychk7v","name":"ada","role":"maintainer","sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="},{"added_at":"2026-01-02T03:04:05Z","added_by":"ada","enc_pubkey":"age1kn4vdzw53qcqrvls57tjpnds0nfmg820ztnaru04w9e5dmwapv9qfqwya5","name":"bob","role":"member","sign_pubkey":"ed25519:XrfzFm7LaChQRjaOEPk1d8zCmIhrhPMA01oq6oK6uTw="}],"prev_digest":"daccf26f3f0d1cffb03a11de57cae4b4e8b5ec2ffdde64732d5b23910cf2e706","project_id":"00112233445566778899aabbccddeeff","roster_version":2,"schema_version":1}
+{"env":"development","members":[{"added_at":"2026-01-02T03:04:05Z","added_by":"ada","enc_pubkey":"<A enc_pubkey>","name":"ada","role":"maintainer","sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="},{"added_at":"2026-01-02T03:04:05Z","added_by":"ada","enc_pubkey":"<B enc_pubkey>","name":"bob","role":"member","sign_pubkey":"ed25519:XrfzFm7LaChQRjaOEPk1d8zCmIhrhPMA01oq6oK6uTw="}],"prev_digest":"942b87eff581d52e535fb418af569d04b5a8226d805a72ab22b4b0669c87a674","project_id":"00112233445566778899aabbccddeeff","roster_version":2,"schema_version":1}
 ```
 
-- digest: `efef046306e124012ef0c79f9ed9f53895087a4d9877c393c90cd24e87594ed1`
-- signature by A: `hznf1ek8mEHbya36rJFJ6Dcgm716YpUgbUEXy2OEiwKzq4WgY7JDIcmnpr04r2lVLocA2fK8iaiEgD66vObeAw==`
+- digest: `2b190727ab811adcb9fcef6b6f12b1b436f9488c7f17f87a4f383c3398f06b48`
+- signature by A: `Hs3bTQ4GNTsljDeMK1RgPiwCrFb7Sx6YQFfYQC0raOymp2Uy3Nz90/IycfkRtQMYKWuN12ce8Ls2vHaDFtbWCg==`
 
 ### Vault payload, two secrets, roster version 1
 
@@ -291,9 +323,14 @@ canonicalization.
 
 ### Invite blob for A
 
+`bfinvite1:` + standard base64 (with padding) of this JSON, with the fields in this order:
+
 ```
-bfinvite1:eyJuYW1lIjoiYWRhIiwiZW5jX3B1YmtleSI6ImFnZTF3djVjZGprZW1rczVzZzdsMDZkajlqdTJoOWFsbXZjbGwyZmR1ZDY3ZWpkOG1wOXBjZ3BxeWNoazd2Iiwic2lnbl9wdWJrZXkiOiJlZDI1NTE5OmpHa3U1UWszL1g0N2g0NncwSE9VWVpXV01RZllMdVFVQk5kOHlNa3hBWUk9In0=
+{"name":"ada","enc_pubkey":"<A enc_pubkey>","sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="}
 ```
+
+- blob length: 2754 characters
+- SHA-256 of the blob: `b6ea8fb79dfe320c75f1d2acc2b589f85be92417f30a5bccd90aa849baf6fc2d`
 
 ### What the vectors do not cover
 

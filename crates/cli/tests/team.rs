@@ -536,23 +536,24 @@ fn member_add_refuses_an_encryption_key_written_another_way() {
 }
 
 #[test]
-fn member_add_refuses_a_low_order_encryption_key() {
-    // 32 zero bytes: `age` parses it, and encrypting to it panicked with exit 101. No real key
-    // is a low-order point.
+fn member_add_refuses_an_x25519_key_from_the_release_candidate() {
+    // An invite that bitfort 0.1.0-rc.1 printed carries an X25519-only key. This binary encrypts
+    // to post-quantum keys only, so it names the key's origin instead of failing to parse it.
+    // The key is the all-zero point, which also panicked `age` 0.11 with exit 101.
     let f = init_git_project();
-    let zero = bitfort_core::Invite {
-        name: "zero".into(),
+    let old = bitfort_core::Invite {
+        name: "old".into(),
         enc_pubkey: "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5cu47z".into(),
         sign_pubkey: Identity::generate().unwrap().sign_pubkey(),
     }
     .encode()
     .unwrap();
     bf(f.dir.path(), &f.id)
-        .args(["member", "add", &zero])
+        .args(["member", "add", &old])
         .assert()
         .code(1)
         .stderr(
-            predicate::str::contains("invite enc_pubkey")
+            predicate::str::contains("invite enc_pubkey: an X25519 key from bitfort 0.1.0-rc.1")
                 .and(predicate::str::contains("panicked").not()),
         );
     let project = Project::discover(f.dir.path()).unwrap();

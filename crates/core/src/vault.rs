@@ -232,7 +232,7 @@ impl Document<'_> {
 }
 
 /// Encrypt `plaintext` to `recipients` as an ASCII-armored `age` document.
-fn armor_encrypt(plaintext: &[u8], recipients: &[age::x25519::Recipient]) -> Result<String> {
+fn armor_encrypt<R: age::Recipient>(plaintext: &[u8], recipients: &[R]) -> Result<String> {
     if recipients.is_empty() {
         return Err(Error::Encrypt("no recipients".into()));
     }
@@ -282,15 +282,18 @@ fn armor_decrypt(armored: &str, key: &DecryptionKey) -> Result<Zeroizing<Vec<u8>
 ///
 /// The header is plain ASCII: one `-> <type> <args>` stanza per recipient, then a `--- <mac>`
 /// line the binary body follows. Counting those stanzas is the only thing the file says about
-/// its audience - an X25519 stanza carries an ephemeral share, not the recipient's public key,
-/// so *which* keys can open it is not recoverable, and `age` exposes no API for either.
+/// its audience - an `mlkem768x25519` stanza carries an encapsulated key, not the recipient's
+/// public key, so *which* keys can open it is not recoverable, and `age` exposes no API for
+/// either.
 ///
 /// Every stanza counts except the "grease": a randomly tagged decoy every age header carries
-/// to keep parsers from ossifying, whose tag always ends in `-grease`. Counting only `X25519`
-/// would miss the attack this exists to catch, because `age` ignores a stanza type it does not
-/// know rather than refusing the file - so a member could add an `ssh-ed25519` recipient, keep
-/// the X25519 count right, and hand the vault to somebody with no seat. No usable type ends in
-/// `-grease`, so nothing readable can hide behind that suffix.
+/// to keep parsers from ossifying, whose tag always ends in `-grease`. Counting only
+/// `mlkem768x25519` would miss the attack this exists to catch, because `age` ignores a stanza
+/// type it does not know rather than refusing the file - so a member could add an `X25519` or
+/// `ssh-ed25519` recipient, keep the post-quantum count right, and hand the vault to somebody
+/// with no seat. This binary has no code for X25519-only keys, so its `age` skips an `X25519`
+/// stanza too; another age implementation opens it. No usable type ends in `-grease`, so
+/// nothing readable can hide behind that suffix.
 fn recipient_count(armored: &str) -> Result<usize> {
     use std::io::BufRead;
 
@@ -629,13 +632,65 @@ mod format_vectors {
     use crate::identity::Identity;
     use crate::roster::{Member, Role, Roster};
 
-    /// Throwaway keys, minted once for this suite and used nowhere else.
+    /// Throwaway keys, minted once for this suite and used nowhere else. The encryption keys
+    /// come from Go `age-keygen` 1.4.0, and `A_PUB` and `B_PUB` are the public keys it printed,
+    /// so the pinned encodings also check that both implementations derive the same key.
     const A_ENC: &str =
-        "AGE-SECRET-KEY-1J6A8M346N442F3XU9FMF29S2XW2CPA2JG87U7XGWTWAFSF9QAFRQS4E3WR";
+        "AGE-SECRET-KEY-PQ-1NL4HWTNZXYX527LXEFGQ9YD6Q9MTKK86DMXDQCP2HXJVVTGZPZWQ48H5T6";
     const A_SIGN: &str = "l65v1wJvkVmayp0xCu1ZJSQK6J2Al4wk8GKYHMt8IG8=";
     const B_ENC: &str =
-        "AGE-SECRET-KEY-135A88F9GNWMLJJEW8PX00WNMHEJ9GF7J3P3S5UKXQ6PM6P56SARS9QQDPR";
+        "AGE-SECRET-KEY-PQ-1RLF7WMKHUJ8NHUMYYEJLM686NWSWCU5NNFD3ZWTL7EQ950ZREQAQS3W69P";
     const B_SIGN: &str = "0VeeF+Y6m4h6tKTKalUScvCgTVLgu2qvdT74QqlEUZU=";
+    const A_PUB: &str = concat!(
+        "age1pq1suk9azughg2lyzp3jkhdnmp4h23stlfv57c7f9j0sv4wwzpkyhuylznvfe8rt8mrdtytx27p57dfp6uz5",
+        "xeu5ce65ghsfgw0cf39umv953xvjwsqckw2v49y0gyvgjgz0jtzvjcaqyr2kcp42j9t2quvp340z89kxnp3wsa0w",
+        "9a8wvp6zaxz8jrnggp7xa40v0rv6tvuf6tjezdskarx3c2xz7era6fecsljep3m3f4zzuawvxc3u8rh4rfsyjaty",
+        "0za72u2uz3vuj59fd6jdtv9ufdu5q4ezd3jk9h6d7tuk530pd8atye5s52r78j94dzkdvxhp0xvwu5th2fyx46kc",
+        "40j9je20xxkz6uk7dam8ngfqdwjs8l5zpp0pwrtjqmkefjj82c0zcuegag3kkdlkkvpphqmx4cj4d89sw0gegup9",
+        "t5yacu2rs7ugket9zhjngg7etuzmt9fdlcrevyqmq9d45za2tkt6rkmf84y32rsgvzgf5cszurs4ecc2quyknsay",
+        "jzt3w7tr55yvehxp6lkjuvxvce3xwumw6t9emekjfv5npk0vy85sz5ryjnghwhuwm6n8ymv5xt924p0xfrxylryc",
+        "zqr3jukm9y6fu2g6gvf43p9wdy2vu39ryyljj7fs2prdfkj0tu2f34cfqdl3sflmka59fu69f7cvyt0z2uhuy9fw",
+        "jn6nxefwmkqr0sgnjzwm9nx4g9rpsys04xekgarn30aulzm22xxax9vy04mszdlu2xv6dfw96rrf6nnfu0sf9aaz",
+        "w8s57y78gkv0vx88773xwh94f2xk3tnvwjmg0xer6hfhrqkj44yqu2vg9gz53xyke9wzutuqyd6caq0qc4nd26xc",
+        "qj9chv87cfxrc4c8vt80z25863wk8hnppy6djfwsuaqg9wmfyxvez9y43ew23kqjdmusazjej7mnflecfske2fgh",
+        "emyc764xh5u9pkl2fyx74jkjd2cn6zyd2m0qpcv8n8w3q7x6k5q7vc6pqgevadgdza5qgquhdm6hfyf42r5w7gvf",
+        "fxqf3a7hcy3yt9qxn7mrymtpy07t0zxlem426wfsqr7ejeu03hl4w5wuhd365r850f7wv9rd9yxvaj359xv0ctfx",
+        "42x8xxt5dvksvgn5hc5y7455qe0erpwpd3yhkn6fz56h4umxn0vzzrx9fphtdnmv9vkwpr8vkrjx3wgsk5tf9t54",
+        "cthkzdutrug8p52xlqewrq87fdkgmlq2nxf2u0q2cfw9eqxql327affelkjgy2rxglr864zpecuh40hjqxuzqdga",
+        "wp0ds37x93y6jp5kxwcsvfc74z9ca78eh92m0vx3yydhw8t4qrmcxmydad54g7spcnkc9asw43dkfyqmhprmh85p",
+        "56swujjvqvcxny7h944g20mkvm9w8zvjv98lqrxnk26cw294n9sznshmsmynk57g039a7lz96ulchysusq66efkt",
+        "5f9ml685yqzsfvqppgavwr9dmtjjq03z2jkqh4nkupq4v6franva8qekrhn0sgf9jl5vcr8463fjyfe4f3hvn348",
+        "fp3fnr0hj4jlqlmncljhvztjgrmj5jrqa3kp2scrkfwymw5usczk76ur7y9pte5g39lrwqs2vrm2zgva7tkxzcv4",
+        "xkygvpy3y0cwlxdejms9qst27hfyzxu5wwyvvg83kdtny2hg3h6jc9p73fm9pvgzgmucgj6shxeq54xcstq265ms",
+        "l6yjl9trmxdy3krss3xh5gt0f7fzttrg6224n3a6lrget9l9k3gywnngmhq2zd6wfsqlx4lacfm9x9fjhzfz30xh",
+        "pl0gvl6rav0fyte33phuuku2mxu3tzfyvz3dah23wspz2pxlvg5ptyjn4yfhc6e4wraspkqrt59a0h9sdu4kvuvy",
+        "uevcmmjxd56k7m8dgwnnvx0",
+    );
+    const B_PUB: &str = concat!(
+        "age1pq17esqhws8nd45ymuvcvjgvkzpx6vgdfyqx6vxffq4yyl84ft732cnntppstuyeqw4l96xzzftwqfjnmdut",
+        "7fw53ydygm5dw6u9649ldyf24vustq4hdd578x09yzn2kf4n5lny758jctj2w7w934z8a2gtzdc8t9zj4x024dy3",
+        "muekv9s0u32d9a74g233fpecypc5gph4c8u8w4hw2dlrgfyt8yzywvjp6avyeg8f9wgcarfy95jldtc0z4yvnsjm",
+        "wq5yaz5qgjr5tzc9yz4wj9av466vzackqytqfjgyu5avgpddqpk9s9t3rjp2e0e898wgjn5jyyrnzpdngdpdqypn",
+        "kurj2dv4jjs9audfte2dw3ucelvj8mkxfywpk4c7vy5pya6vsan3q03m2v2zvs0ne4pymxevh6qw0p0jyyry3fpg",
+        "x3fldef9nhkw07l59ppw7agltv3p793cq56hjk7xcftwk59e543ms7jz76gty3063shu6yepwjqe54fhzkxzrsqv",
+        "annefajcwf40elrffguvdqm03252en0xazyr356g0qteywerg7nza6ufa7ykqm3jmd7esw2jfjpaxedewpehc5es",
+        "ztnssl75xpf6sgatzdvw28gxylav8cxrqcfk3ej9dmeqg3tv5ctsvtz3jrrqfs9xt22l70crus9wc5a6awna53nq",
+        "hm8wtqqfzjc4f4drj9kkfzurlvkzqhzy6259x3924urynymw25tzf34dhwcswvegwdm9vj5xu5kfmvmt0huzvvqj",
+        "cn9x2pej0etkk588l9led2gljfr747qxf68tw42sp2y2uzg4p9z966dcnn8ewvf4ej8zt5l2elfmfz3rw9p55e3t",
+        "rlzsqcm2z65wdr6ewpe7x33vxteszmpwqcdnztmcu4q3vn8fm0rvpjqzty7d74su7chahqf2gryzsqzhjas642tz",
+        "f2hhw42q80tx7qczzegx73kea65uykpk0vqtg2jvxq7jhpwltyuw7xc34zyz0234w5sp7r9n72td6eqeafryx6zu",
+        "e53czv9veprn20h9zmgsr7xf3uc9x2zlegfg4wukdaev7s5zalfgxz9vyyphh638mfmqld4mjlq0vehej2vljn65",
+        "394v62usjn6deaa6gusrlx8prls9j07v34mrv4ayzuzm35thecsw6rzyx264qj9les9yjehj9xfvvw2j548qsv07",
+        "7u50prkjjh9zldhsxj7zppdrlqcnj683kc4z62xyveg8ctgu4q6kyx9ckcfgu7l8jnsj9fsyjc99wp3dqgdq2hfz",
+        "vsr746fjpdpmk09ye4msp5pvfan8adx69eta6d6n4mlwhgktwzjee2ac5re90s2zvv4z6pqttxuttpgwsj2qqhyr",
+        "kfqdttfaw77es6gn7rxjpytk04y0d95s56hlv3xzc2upag4ct29wla3j6p3x7mj36ds0hscrqkwhqq4nwlttvn6s",
+        "7n8e5jv8e0nxqk523qm9ztg8dpzdnj4pq6vptnqhdq066t00ssu55mmypksftqcy4j8ac52eyfqsceuxjnptd3ul",
+        "3pydsa3mnundyltd8agp35aj9anrjnmyfj8d7lexmsk5ml889vk5kt5pt44xmctd9e9jyrp7fh443m0spns3vxep",
+        "wlsh2deczgtj7pdkky45gg44adf4v0d09dqytzmgwvuwapqv084s7epkpee4fv99g2uuxrzrmzwpp0fpzeuuup8f",
+        "ft4wdyg4y589jlepp0899skzdypg07grnjdcu0se3j97kmplguqrz9237szqf8gv7ruwzfk38vyz6qq5zq7zwwvc",
+        "jhvzskq7d5qj0zt5upee9umwhlaxhj2mjgz0d6grr7lrxlm8syqxslu9g3yk76axq5jq35g2wqf7rka4j3f990ae",
+        "xmlc96lf5u6wus0dvdqvus3",
+    );
 
     const PROJECT_ID: &str = "00112233445566778899aabbccddeeff";
     const ENV: &str = "development";
@@ -698,35 +753,57 @@ mod format_vectors {
         doc
     }
 
-    /// The key encodings a second implementation has to reproduce: `age1` for the encryption
-    /// key, `ed25519:` plus standard base64 for the signing key, and `bf1:` plus the first 8
-    /// bytes of a SHA-256 for both the display fingerprint and the trust anchor. The anchor
-    /// hashes `enc_pubkey`, a `|` separator, then `sign_pubkey`.
+    /// `bytes` as text, with `<A enc_pubkey>` and `<B enc_pubkey>` in place of the two
+    /// 1,959-character keys: the form `docs/FORMAT.md` prints. The digests and the SHA-256 pin
+    /// the full bytes.
+    fn named(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes)
+            .replace(A_PUB, "<A enc_pubkey>")
+            .replace(B_PUB, "<B enc_pubkey>")
+    }
+
+    /// The decoded age header of an armored file, up to and including the `---` MAC line.
+    /// The armor wraps the whole age file in base64, so the stanzas are not lines of the file;
+    /// this reads them the way [`recipient_count`] does.
+    fn decoded_header(armored: &str) -> Vec<String> {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(ArmoredReader::new(armored.as_bytes()));
+        let mut lines = Vec::new();
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0, "truncated header");
+            let end = line.starts_with("---");
+            lines.push(line);
+            if end {
+                return lines;
+            }
+        }
+    }
+
+    /// The key encodings a second implementation has to reproduce: `age1pq1` for the
+    /// encryption key, `ed25519:` plus standard base64 for the signing key, and `bf1:` plus the
+    /// first 8 bytes of a SHA-256 for both the display fingerprint and the trust anchor. The
+    /// anchor hashes `enc_pubkey`, a `|` separator, then `sign_pubkey`.
     #[test]
     fn identity_encodings_are_pinned() {
         let (a, b) = identities();
 
-        assert_eq!(
-            a.enc_pubkey(),
-            "age1wv5cdjkemks5sg7l06dj9ju2h9almvcll2fdud67ejd8mp9pcgpqychk7v"
-        );
+        assert_eq!(a.enc_pubkey(), A_PUB);
+        assert_eq!(A_PUB.len(), 1959);
         assert_eq!(
             a.sign_pubkey(),
             "ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="
         );
-        assert_eq!(a.fingerprint(), "bf1:5ba1231767d596e9");
-        assert_eq!(a.anchor(), "bf1:087bd1e8699b49a9");
+        assert_eq!(a.fingerprint(), "bf1:1d64c3431ab76747");
+        assert_eq!(a.anchor(), "bf1:b2ef9d3c874d8377");
 
-        assert_eq!(
-            b.enc_pubkey(),
-            "age1kn4vdzw53qcqrvls57tjpnds0nfmg820ztnaru04w9e5dmwapv9qfqwya5"
-        );
+        assert_eq!(b.enc_pubkey(), B_PUB);
         assert_eq!(
             b.sign_pubkey(),
             "ed25519:XrfzFm7LaChQRjaOEPk1d8zCmIhrhPMA01oq6oK6uTw="
         );
-        assert_eq!(b.fingerprint(), "bf1:bda3f84a115f39e8");
-        assert_eq!(b.anchor(), "bf1:f19a418502ea45ce");
+        assert_eq!(b.fingerprint(), "bf1:e797a51c51c847d2");
+        assert_eq!(b.anchor(), "bf1:a2c9c16644835c77");
     }
 
     /// The roster's signing bytes: the domain tag, a newline, then RFC 8785 JCS over every
@@ -739,24 +816,21 @@ mod format_vectors {
         let expected = concat!(
             "bitfort-roster-v1\n",
             r#"{"env":"development","members":[{"added_at":"2026-01-02T03:04:05Z","#,
-            r#""added_by":"ada","enc_pubkey":"age1wv5cdjkemks5sg7l06dj9ju2h9almvcll2fdud67ejd8mp9pcgpqychk7v","#,
+            r#""added_by":"ada","enc_pubkey":"<A enc_pubkey>","#,
             r#""name":"ada","role":"maintainer","#,
             r#""sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="}],"#,
             r#""prev_digest":null,"project_id":"00112233445566778899aabbccddeeff","#,
             r#""roster_version":1,"schema_version":1}"#,
         );
-        assert_eq!(
-            String::from_utf8(v1.signing_bytes().unwrap()).unwrap(),
-            expected
-        );
-        assert_eq!(v1.signing_bytes().unwrap().len(), 389);
+        assert_eq!(named(&v1.signing_bytes().unwrap()), expected);
+        assert_eq!(v1.signing_bytes().unwrap().len(), 2286);
         assert_eq!(
             v1.digest().unwrap(),
-            "daccf26f3f0d1cffb03a11de57cae4b4e8b5ec2ffdde64732d5b23910cf2e706"
+            "942b87eff581d52e535fb418af569d04b5a8226d805a72ab22b4b0669c87a674"
         );
         assert_eq!(
             v1.signatures[0].signature,
-            "yu8/piwS4PXeuQ57OZG+mYDi92WI5djxBuhyFoF2Ki98iSpYtweGt5y6An4UZBDJwM7dU3wPIxAtVDWha1hsDQ=="
+            "BuhODcfAWTegS7TsCZffKDN9GhyJJFC3kIUZfNR5MWim5saj2KRicymaCWnErze2OZy8bitmAKHHoU3weylhCQ=="
         );
 
         // v2 pins its predecessor by that digest, which is what makes the chain in
@@ -768,29 +842,26 @@ mod format_vectors {
         let v2_expected = concat!(
             "bitfort-roster-v1\n",
             r#"{"env":"development","members":[{"added_at":"2026-01-02T03:04:05Z","#,
-            r#""added_by":"ada","enc_pubkey":"age1wv5cdjkemks5sg7l06dj9ju2h9almvcll2fdud67ejd8mp9pcgpqychk7v","#,
+            r#""added_by":"ada","enc_pubkey":"<A enc_pubkey>","#,
             r#""name":"ada","role":"maintainer","#,
             r#""sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="},"#,
             r#"{"added_at":"2026-01-02T03:04:05Z","added_by":"ada","#,
-            r#""enc_pubkey":"age1kn4vdzw53qcqrvls57tjpnds0nfmg820ztnaru04w9e5dmwapv9qfqwya5","#,
+            r#""enc_pubkey":"<B enc_pubkey>","#,
             r#""name":"bob","role":"member","#,
             r#""sign_pubkey":"ed25519:XrfzFm7LaChQRjaOEPk1d8zCmIhrhPMA01oq6oK6uTw="}],"#,
-            r#""prev_digest":"daccf26f3f0d1cffb03a11de57cae4b4e8b5ec2ffdde64732d5b23910cf2e706","#,
+            r#""prev_digest":"942b87eff581d52e535fb418af569d04b5a8226d805a72ab22b4b0669c87a674","#,
             r#""project_id":"00112233445566778899aabbccddeeff","#,
             r#""roster_version":2,"schema_version":1}"#,
         );
-        assert_eq!(
-            String::from_utf8(v2.signing_bytes().unwrap()).unwrap(),
-            v2_expected
-        );
-        assert_eq!(v2.signing_bytes().unwrap().len(), 680);
+        assert_eq!(named(&v2.signing_bytes().unwrap()), v2_expected);
+        assert_eq!(v2.signing_bytes().unwrap().len(), 4474);
         assert_eq!(
             v2.digest().unwrap(),
-            "efef046306e124012ef0c79f9ed9f53895087a4d9877c393c90cd24e87594ed1"
+            "2b190727ab811adcb9fcef6b6f12b1b436f9488c7f17f87a4f383c3398f06b48"
         );
         assert_eq!(
             v2.signatures[0].signature,
-            "hznf1ek8mEHbya36rJFJ6Dcgm716YpUgbUEXy2OEiwKzq4WgY7JDIcmnpr04r2lVLocA2fK8iaiEgD66vObeAw=="
+            "Hs3bTQ4GNTsljDeMK1RgPiwCrFb7Sx6YQFfYQC0raOymp2Uy3Nz90/IycfkRtQMYKWuN12ce8Ls2vHaDFtbWCg=="
         );
     }
 
@@ -827,23 +898,33 @@ mod format_vectors {
     }
 
     /// The invite blob a new member hands a maintainer: the prefix, then standard base64 of
-    /// the three public fields. It is the one payload that travels outside the repository, so
-    /// a second implementation has to encode it identically.
+    /// the three public fields in this order. It is the one payload that travels outside the
+    /// repository, so a second implementation has to encode it identically. The blob is too
+    /// long to print in `docs/FORMAT.md`, which gives its JSON and this SHA-256 instead.
     #[test]
     fn the_invite_blob_is_pinned() {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+
         let (a, _) = identities();
         let blob = crate::invite::Invite::from_identity(&a, "ada")
             .encode()
             .unwrap();
 
+        let json = crate::identity::B64
+            .decode(blob.strip_prefix("bfinvite1:").unwrap())
+            .unwrap();
         assert_eq!(
-            blob,
+            named(&json),
             concat!(
-                "bfinvite1:eyJuYW1lIjoiYWRhIiwiZW5jX3B1YmtleSI6ImFnZTF3djVjZGprZW1rczVzZzds",
-                "MDZkajlqdTJoOWFsbXZjbGwyZmR1ZDY3ZWpkOG1wOXBjZ3BxeWNoazd2Iiwic2lnbl9wdWJr",
-                "ZXkiOiJlZDI1NTE5OmpHa3U1UWszL1g0N2g0NncwSE9VWVpXV01RZllMdVFVQk5kOHlNa3hB",
-                "WUk9In0=",
+                r#"{"name":"ada","enc_pubkey":"<A enc_pubkey>","#,
+                r#""sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="}"#,
             )
+        );
+        assert_eq!(blob.len(), 2754);
+        assert_eq!(
+            hex::encode(Sha256::digest(&blob)),
+            "b6ea8fb79dfe320c75f1d2acc2b589f85be92417f30a5bccd90aa849baf6fc2d"
         );
         // And it round-trips, so the vector pins a blob a reader accepts.
         let back = crate::invite::Invite::decode(&blob).unwrap();
@@ -870,21 +951,11 @@ mod format_vectors {
             .trim_end()
             .ends_with("-----END AGE ENCRYPTED FILE-----"));
 
-        // The armor wraps the whole age file in base64, so the stanzas are not lines of the
-        // file. Read the decoded header, the way `recipient_count` does.
-        use std::io::BufRead;
-        let mut reader = std::io::BufReader::new(ArmoredReader::new(armored.as_bytes()));
-        let mut stanzas: Vec<String> = Vec::new();
-        loop {
-            let mut line = String::new();
-            assert!(reader.read_line(&mut line).unwrap() > 0, "truncated header");
-            if line.starts_with("---") {
-                break;
-            }
-            if let Some(rest) = line.strip_prefix("-> ") {
-                stanzas.push(rest.trim_end().to_string());
-            }
-        }
+        let stanzas: Vec<String> = decoded_header(&armored)
+            .iter()
+            .filter_map(|line| line.strip_prefix("-> "))
+            .map(|rest| rest.trim_end().to_string())
+            .collect();
 
         assert_eq!(
             v1.members.len(),
@@ -917,10 +988,11 @@ mod format_vectors {
     #[test]
     #[ignore = "generator: cargo test -p bitfort-core --lib format_vectors::print -- --ignored --nocapture"]
     fn print_the_vectors() {
+        use sha2::{Digest, Sha256};
+
         let (a, b) = identities();
         let (v1, v2) = rosters();
         let doc = document(&v1, &a, "ada");
-
         println!("A enc_pubkey  = {}", a.enc_pubkey());
         println!("A sign_pubkey = {}", a.sign_pubkey());
         println!("A fingerprint = {}", a.fingerprint());
@@ -932,7 +1004,7 @@ mod format_vectors {
 
         let v1_bytes = v1.signing_bytes().unwrap();
         println!("\nroster v1 signing bytes ({} bytes):", v1_bytes.len());
-        println!("{}", String::from_utf8_lossy(&v1_bytes));
+        println!("{}", named(&v1_bytes));
         println!("roster v1 digest    = {}", v1.digest().unwrap());
         println!("roster v1 signature = {}", v1.signatures[0].signature);
         println!("roster v2 prev_digest = {:?}", v2.prev_digest);
@@ -941,13 +1013,18 @@ mod format_vectors {
 
         let v2_bytes = v2.signing_bytes().unwrap();
         println!("\nroster v2 signing bytes ({} bytes):", v2_bytes.len());
-        println!("{}", String::from_utf8_lossy(&v2_bytes));
+        println!("{}", named(&v2_bytes));
 
+        let invite = crate::invite::Invite::from_identity(&a, "ada");
+        let blob = invite.encode().unwrap();
         println!(
-            "\ninvite blob for A:\n{}",
-            crate::invite::Invite::from_identity(&a, "ada")
-                .encode()
-                .unwrap()
+            "\ninvite JSON for A:\n{}",
+            named(&serde_json::to_vec(&invite).unwrap())
+        );
+        println!("invite blob length  = {}", blob.len());
+        println!(
+            "invite blob SHA-256 = {}",
+            hex::encode(Sha256::digest(&blob))
         );
 
         let doc_bytes = doc.signing_bytes().unwrap();
@@ -955,15 +1032,13 @@ mod format_vectors {
         println!("{}", String::from_utf8_lossy(&doc_bytes));
         println!("vault signature = {}", doc.signature.signature);
 
-        // The armor header, so the document can show the framing and the grease stanza a
+        // The decoded age header, so the document can show the stanzas and the grease stanza a
         // recipient counter has to ignore.
         let mut vault = Vault::new(ENV);
         vault.set("API_KEY", "sk-test-123").unwrap();
         let armored = vault.encrypt(&v1, &a).unwrap();
-        println!("\narmor header:");
-        for line in armored.lines().take(6) {
-            println!("{line}");
-        }
+        println!("\ndecoded age header:");
+        print!("{}", decoded_header(&armored).concat());
         println!("recipient_count = {}", recipient_count(&armored).unwrap());
         println!(
             "\nvault document as written (JCS):\n{}",
@@ -976,6 +1051,8 @@ mod format_vectors {
 mod tests {
     use super::*;
     use crate::roster::{Member, Role};
+    use age_core::format::{FileKey, Stanza};
+    use std::collections::HashSet;
 
     fn sample() -> Vault {
         let mut v = Vault::new("development");
@@ -1069,7 +1146,7 @@ mod tests {
         serde_json::from_slice(&plaintext).unwrap()
     }
 
-    fn reseal(document: &Document, recipients: &[age::x25519::Recipient]) -> String {
+    fn reseal<R: age::Recipient>(document: &Document, recipients: &[R]) -> String {
         armor_encrypt(&serde_jcs::to_vec(document).unwrap(), recipients).unwrap()
     }
 
@@ -1207,10 +1284,11 @@ mod tests {
 
     #[test]
     fn an_extra_recipient_of_another_type_is_counted_too() {
-        // Counting only `X25519` stanzas would miss the attack: `age` ignores a recipient type
-        // it does not know rather than refusing the file, so an `ssh-ed25519` stanza would keep
-        // the X25519 count right and still hand the vault to somebody with no seat. Only the
-        // grease stanza - always tagged `*-grease` - is excluded.
+        // Counting only `mlkem768x25519` stanzas would miss the attack: `age` ignores a
+        // recipient type it does not know rather than refusing the file, so an `X25519` or
+        // `ssh-ed25519` stanza would keep the post-quantum count right and still hand the vault
+        // to somebody with no seat. Only the grease stanza - always tagged `*-grease` - is
+        // excluded.
         let alice = Identity::generate().unwrap();
         let r = roster(&[(&alice, "alice")]);
         let armored = sample().encrypt(&r, &alice).unwrap();
@@ -1223,14 +1301,55 @@ mod tests {
         // Hand-built, because the stanza lines are inside the armor. `age` reads an unarmored
         // document too, so the parser sees exactly these bytes.
         let smuggled = "age-encryption.org/v1\n\
-             -> X25519 QUFBQQ\n\
+             -> mlkem768x25519 QUFBQQ\n\
              QkJCQg\n\
+             -> X25519 Q0ND\n\
+             REREUkg\n\
              -> ssh-ed25519 Q0ND REREUkg\n\
              RUVFRQ\n\
              -> 8wKYx-grease 5{WI\n\
              RkZGRg\n\
              --- TUFD\n";
-        assert_eq!(recipient_count(smuggled).unwrap(), 2);
+        assert_eq!(recipient_count(smuggled).unwrap(), 3);
+    }
+
+    /// Writes `inner`'s stanza and one more of type `X25519`. This binary's `age` has no code
+    /// for that type and skips it; Go `age` hands it to an X25519 key, so it is a reader.
+    struct PlusX25519(age::pq::Recipient);
+
+    impl age::Recipient for PlusX25519 {
+        fn wrap_file_key(
+            &self,
+            file_key: &FileKey,
+        ) -> std::result::Result<(Vec<Stanza>, HashSet<String>), age::EncryptError> {
+            let (mut stanzas, labels) = self.0.wrap_file_key(file_key)?;
+            stanzas.push(Stanza {
+                tag: "X25519".into(),
+                args: vec!["QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE".into()],
+                body: vec![0; 32],
+            });
+            Ok((stanzas, labels))
+        }
+    }
+
+    /// The same attack through a real file: a member signs a genuine payload and adds an
+    /// `X25519` stanza beside the member's. The vault decrypts here, because `age` skips that
+    /// stanza, and only the count refuses it.
+    #[test]
+    fn a_vault_with_an_x25519_stanza_beside_the_members_is_refused() {
+        let alice = Identity::generate().unwrap();
+        let r = roster(&[(&alice, "alice")]);
+        let document = document_of(&sample().encrypt(&r, &alice).unwrap(), &alice);
+        let recipient = r.recipients().unwrap().remove(0);
+        let widened = reseal(&document, &[PlusX25519(recipient)]);
+
+        assert_eq!(recipient_count(&widened).unwrap(), 2);
+        assert!(armor_decrypt(&widened, alice.as_ref()).is_ok());
+        let err = open(&widened, &alice, &r, "development").unwrap_err();
+        assert!(
+            matches!(&err, Error::VaultAudience(m) if m.contains("2 key(s)")),
+            "expected an audience rejection, got {err:?}"
+        );
     }
 
     #[test]

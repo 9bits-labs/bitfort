@@ -46,6 +46,8 @@ the SOPS/age model with a signed team roster and a runtime injector, packaged as
 | Actor / threat | Mitigated? | How |
 |---|---|---|
 | Reading `vault.enc` from the repo or Git history | Yes | Ciphertext; only listed recipients' private keys decrypt it. |
+| Copying `vault.enc` now and decrypting it later with a quantum computer ("harvest now, decrypt later") | Yes | Every clone, fork and CI runner keeps a copy, so the vault is encrypted to hybrid post-quantum keys: ML-KEM-768 plus X25519 (§3). The file stays safe while either half holds. |
+| Forging a roster or vault signature with a future quantum computer | No (not yet) | Signatures are Ed25519. A forgery needs a quantum computer at the time of the attack, not a copy kept from today, so post-quantum signatures can follow before one exists. |
 | AI tool / grep scraping a plaintext `.env` at rest | Yes | No plaintext file exists in the tree. |
 | Attacker with repo write access adds their own public key to the roster to be encrypted-to on next update | **Yes (v1 core feature)** | Roster is signed by a maintainer; unverified roster changes are rejected before any encryption. See §5. |
 | Removed developer decrypting **future** secrets | Yes | `bitfort rotate` re-encrypts without them. |
@@ -71,15 +73,25 @@ the SOPS/age model with a signed team roster and a runtime injector, packaged as
 
 A BitFort **identity** consists of two keypairs, both generated locally on first use:
 
-1. **Encryption key** - X25519, used as an `age` recipient/identity. Encrypts/decrypts the vault.
-2. **Signing key** - Ed25519, used to sign roster changes (X25519 cannot sign).
+1. **Encryption key** - hybrid post-quantum: ML-KEM-768 plus X25519 (X-Wing), used as an `age`
+   `pq` recipient/identity. Encrypts/decrypts the vault. The public key is `age1pq1...`
+   (1,959 characters); the secret key is `AGE-SECRET-KEY-PQ-1...` (77 characters, a 32-byte
+   seed).
+2. **Signing key** - Ed25519, used to sign roster changes and vault payloads (a KEM cannot sign).
 
 Public halves of both keys are published into the roster (`.bitfort/keys.json`) and are safe to
 commit.
 
-Rationale for using the audited `age` crate rather than raw `x25519-dalek`: `age` implements the
-full hybrid scheme (per-recipient X25519 ECDH -> HKDF -> wrapped ChaCha20-Poly1305 file key). We do
-not hand-assemble the AEAD layer.
+Rationale for using the audited `age` crate rather than raw KEM primitives: `age` implements the
+full scheme (per-recipient X-Wing encapsulation through HPKE -> wrapped ChaCha20-Poly1305 file
+key). We do not hand-assemble the KEM or the AEAD layer.
+
+Why post-quantum: `vault.enc` sits in Git, so every clone keeps a copy that a later quantum
+computer could decrypt. The hybrid key stays as strong as X25519 if ML-KEM-768 is broken, and as
+strong as ML-KEM-768 against a quantum computer. `age` deprecated X25519-only keys on 2026-12-01.
+BitFort builds `age` without its `legacy` features, so the binary holds no X25519-only encryption
+or decryption code. It refuses an X25519-only key from bitfort 0.1.0-rc.1 with an error that names
+it; no stable release used one.
 
 ### 3.1 Identity source (keyring or headless)
 
@@ -196,7 +208,7 @@ The name is joined under `environments/` to build every roster, chain and vault 
   "members": [
     {
       "name": "alice",
-      "enc_pubkey":  "age1qxy...",
+      "enc_pubkey":  "age1pq1qxy...",
       "sign_pubkey": "ed25519:MCowBQ...",
       "role": "maintainer",
       "added_by": "alice",
@@ -317,10 +329,12 @@ sibling file means a vault without one is not representable.
   the roster it was written for has members, or it is refused. A member is authorized to write
   the vault; that does not license them to choose who else can read it, and a signature says who
   wrote a file, not who can open it. Only the *size* of the audience is checkable: a stanza
-  carries an ephemeral share, not the recipient's public key, so which keys can open the file is
+  carries an encapsulated key, not the recipient's public key, so which keys can open the file is
   not recoverable from it. Every stanza counts except the randomly tagged `*-grease` decoy every
   age header carries: `age` ignores a recipient type it does not know rather than refusing the
-  file, so counting only `X25519` would let an `ssh-ed25519` stanza smuggle in a reader. The
+  file, so counting only `mlkem768x25519` would let an `X25519` or `ssh-ed25519` stanza smuggle
+  in a reader. This binary has no code for X25519-only keys and skips an `X25519` stanza; Go
+  `age` opens it. The
   check is skipped only for a payload naming a version this environment has no record of, where
   there is no member count to compare against.
 - **A listed member's seat is checked from the other side.** When the current roster lists the
@@ -355,7 +369,8 @@ sibling file means a vault without one is not representable.
   older vault written *under the same roster version* is not detected. Closing that needs a
   `vault_version` plus a git witness, the way `keys.json` has one (§4.3).
 - The file stays a plain `age` document, so `age -d -i <key> vault.enc` remains the break-glass
-  path when BitFort itself refuses to open it.
+  path when BitFort itself refuses to open it. It needs an `age` that reads post-quantum keys:
+  Go `age` 1.3.0 or later, or the `age` crate 0.13.0 or later.
 
 **Name encoding.** Every name in `vars` must be an environment variable name
 (`[A-Za-z_][A-Za-z0-9_]*`), checked at the one boundary secrets enter through: `set`, the merge
@@ -930,7 +945,7 @@ Verify latest compatible versions at implementation time (do not pin from memory
 | Concern | Choice |
 |---|---|
 | Language | Rust (workspace: `bitfort-core` lib, `bitfort` bin = **no webview dep**; see §9.1) |
-| Encryption | `age` (X25519 recipients + ChaCha20-Poly1305), **ASCII-armored** output (§4.4) |
+| Encryption | `age` `pq` recipients (ML-KEM-768 + X25519 hybrid, `mlkem768x25519` stanzas) + ChaCha20-Poly1305, **ASCII-armored** output (§4.4); built without the `legacy` features (§3) |
 | Signing | Ed25519 (`ed25519-dalek`) for the roster and the vault payload |
 | Canonical signing bytes | RFC 8785 JCS (e.g. `serde_jcs`), domain-separated (§4.3) - not ad-hoc key sorting |
 | Git history checks | shell out to `git log`/`git cat-file` (or `gix`) for anti-rollback + collision detection (§4.3, §4.5) |

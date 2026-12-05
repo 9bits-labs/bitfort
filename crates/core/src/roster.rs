@@ -295,7 +295,7 @@ impl Roster {
     /// Parse every member's `enc_pubkey` into an `age` recipient, for encrypting the
     /// vault to the whole roster. A single malformed key fails the batch rather than
     /// silently dropping a recipient (which would lock that member out).
-    pub fn recipients(&self) -> Result<Vec<age::x25519::Recipient>> {
+    pub fn recipients(&self) -> Result<Vec<age::pq::Recipient>> {
         self.members
             .iter()
             .map(|m| {
@@ -464,46 +464,58 @@ const FIELD_PRIME: [u8; 32] = {
 
 /// Parse a member's encryption public key, accepting only one string for each key.
 ///
+/// The key is an `age::pq` recipient: an X-Wing public key, the 1,184 bytes of an ML-KEM-768
+/// key followed by the 32 bytes of an X25519 key. An X25519-only key (`age1...`, from
+/// bitfort 0.1.0-rc.1) is refused with its own error: this binary has no code for such keys.
+///
 /// The checks that find a member by key compare strings: the duplicate-key refusal in
 /// `member add`, and [`Roster::member_by_enc_pubkey`] when a vault is not addressed to its
-/// reader. A second string for one key held a second seat, and `member rm`, which removes by
-/// name, then left the other seat able to decrypt. A key has
-/// more than one string three ways, and each is refused:
+/// reader. With an X25519-only key, a second string for one key held a second seat, and
+/// `member rm`, which removes by name, then left the other seat able to decrypt. X-Wing hashes
+/// the public key bytes as written into the shared secret, so a second string now gives a seat
+/// that opens for nobody; the checks still keep one string for each key, so those string
+/// comparisons stay exact. A key has more than one string these ways, and each is refused:
 ///
-/// - bech32 also accepts the string in uppercase. Only the form `age` writes passes.
-/// - X25519 ignores bit 255 of the 32 bytes and reduces the rest mod 2^255 - 19, so a key with
+/// - bech32 also accepts the string in uppercase. `age` accepts only lowercase, and only the
+///   string `age` writes back passes.
+/// - X25519 ignores bit 255 of its 32 bytes and reduces the rest mod 2^255 - 19, so a key with
 ///   bit 255 set, or at or above the prime, is another key's second encoding. A value below
-///   the prime has bit 255 clear, so one comparison refuses both.
-/// - A low-order point is no real key: every recipient's share of it is the same, and `age`
-///   panicked encrypting to the all-zero one. A clamped scalar is a multiple of 8, so the DH
-///   result is all zeros exactly for these points, on the curve and on its twist.
+///   the prime has bit 255 clear, so one comparison refuses both. `age` does not refuse it.
+/// - ML-KEM-768 has one encoding: `age` refuses a coefficient at or above its modulus
+///   (FIPS 203, the encapsulation key check).
+///
+/// `age` also refuses a low-order X25519 point, which no real key is.
 pub(crate) fn parse_enc_pubkey(
     enc_pubkey: &str,
-) -> std::result::Result<age::x25519::Recipient, String> {
-    let recipient: age::x25519::Recipient = enc_pubkey.parse().map_err(|e: &str| e.to_string())?;
+) -> std::result::Result<age::pq::Recipient, String> {
+    let bytes = enc_pubkey_bytes(enc_pubkey)?;
+    let recipient: age::pq::Recipient = enc_pubkey.parse().map_err(|e: &str| e.to_string())?;
     if recipient.to_string() != enc_pubkey {
-        return Err("not in the form age writes (lowercase); one key has one encoding".into());
+        return Err("not in the form age writes; one key has one encoding".into());
     }
-    let u = enc_pubkey_bytes(enc_pubkey)?;
+    // `age` checked the length, so the X25519 key is the last 32 bytes.
+    let x25519 = bytes.last_chunk::<32>().ok_or("too short")?;
     // Little-endian, so compare from the most significant byte.
-    if u.iter().rev().cmp(FIELD_PRIME.iter().rev()) != std::cmp::Ordering::Less {
+    if x25519.iter().rev().cmp(FIELD_PRIME.iter().rev()) != std::cmp::Ordering::Less {
         return Err("not the reduced encoding of its key; one key has one encoding".into());
-    }
-    if x25519_dalek::x25519([0x11; 32], u) == [0; 32] {
-        return Err("a low-order point, which no real key is".into());
     }
     Ok(recipient)
 }
 
-/// The 32 bytes an `age1...` string encodes. `age` checked the string already; this reads
-/// what it parsed, which `age::x25519::Recipient` does not expose.
-fn enc_pubkey_bytes(enc_pubkey: &str) -> std::result::Result<[u8; 32], String> {
-    use bech32::FromBase32;
-    let (_, data, _) = bech32::decode(enc_pubkey).map_err(|e| e.to_string())?;
-    Vec::<u8>::from_base32(&data)
-        .map_err(|e| e.to_string())?
-        .try_into()
-        .map_err(|_| "not 32 bytes".to_string())
+/// The bytes of a bech32 key string, which `age::pq::Recipient` does not expose. A
+/// post-quantum key is longer than the bech32 length limit, so this uses the decoder `age`
+/// itself uses, which has none. The human-readable part `age` is an X25519-only key, refused
+/// by name.
+fn enc_pubkey_bytes(enc_pubkey: &str) -> std::result::Result<Vec<u8>, String> {
+    age_core::primitives::bech32_decode(
+        enc_pubkey,
+        |e| e.to_string(),
+        |hrp| match hrp.as_str().eq_ignore_ascii_case("age") {
+            true => Err(crate::identity::X25519_KEY.to_string()),
+            false => Ok(()),
+        },
+        |_, data| Ok(data.collect()),
+    )
 }
 
 /// Parse a signing public key, accepting only one encoding of a key that can sign.
@@ -915,10 +927,20 @@ mod tests {
             .unwrap());
     }
 
-    /// The `age1...` string of `bytes`, written the way `age` writes one.
-    fn age_string(bytes: [u8; 32]) -> String {
-        use bech32::ToBase32;
-        bech32::encode("age", bytes.to_base32(), bech32::Variant::Bech32).unwrap()
+    /// Where the X25519 half of a post-quantum key starts: after the 1,184 bytes of ML-KEM-768.
+    const X25519_AT: usize = 1184;
+
+    /// `key` with `edit` applied to its bytes, written the way `age` writes a key.
+    fn edited(key: &str, edit: impl FnOnce(&mut [u8])) -> String {
+        let (hrp, mut bytes) = age_core::primitives::bech32_decode(
+            key,
+            |e| e.to_string(),
+            |_| Ok(()),
+            |hrp, data| Ok::<_, String>((hrp, data.collect::<Vec<u8>>())),
+        )
+        .unwrap();
+        edit(&mut bytes);
+        age_core::primitives::bech32_encode(hrp, &bytes)
     }
 
     #[test]
@@ -926,43 +948,57 @@ mod tests {
         let bob = Identity::generate().unwrap();
         let key = bob.enc_pubkey();
         assert!(parse_enc_pubkey(&key).is_ok());
-        assert_eq!(age_string(enc_pubkey_bytes(&key).unwrap()), key);
+        assert_eq!(edited(&key, |_| {}), key);
+        assert_eq!(enc_pubkey_bytes(&key).unwrap().len(), X25519_AT + 32);
 
-        let err = parse_enc_pubkey(&key.to_uppercase()).unwrap_err();
-        assert!(err.contains("one encoding"), "{err}");
+        assert!(parse_enc_pubkey(&key.to_uppercase()).is_err());
         assert!(parse_enc_pubkey("age1notakey").is_err());
     }
 
-    /// X25519 ignores bit 255: bob's key with it set is the same key, and anyone holding bob's
-    /// secret can open a stanza addressed to it.
+    /// An X25519-only key from bitfort 0.1.0-rc.1 is refused with an error that names it, not
+    /// with a parse error: this binary has no code for such keys.
+    #[test]
+    fn an_x25519_enc_pubkey_is_refused_by_name() {
+        let err =
+            parse_enc_pubkey("age1wv5cdjkemks5sg7l06dj9ju2h9almvcll2fdud67ejd8mp9pcgpqychk7v")
+                .unwrap_err();
+        assert!(err.contains("X25519 key from bitfort 0.1.0-rc.1"), "{err}");
+    }
+
+    /// X25519 ignores bit 255: bob's key with it set names the same X25519 point. `age` accepts
+    /// it, so this check is what refuses it.
     #[test]
     fn an_enc_pubkey_with_bit_255_set_is_refused() {
         let bob = Identity::generate().unwrap();
-        let mut bytes = enc_pubkey_bytes(&bob.enc_pubkey()).unwrap();
-        bytes[31] |= 0x80;
-        let err = parse_enc_pubkey(&age_string(bytes)).unwrap_err();
+        let alias = edited(&bob.enc_pubkey(), |b| b[X25519_AT + 31] |= 0x80);
+        assert!(alias.parse::<age::pq::Recipient>().is_ok());
+        let err = parse_enc_pubkey(&alias).unwrap_err();
         assert!(err.contains("reduced encoding"), "{err}");
     }
 
     #[test]
     fn an_enc_pubkey_at_or_above_the_prime_is_refused() {
+        let key = Identity::generate().unwrap().enc_pubkey();
         // p + 9 is the base point's second encoding, so it is refused for its encoding and not
         // for being low order.
         let mut above = FIELD_PRIME;
         above[0] += 9;
-        let err = parse_enc_pubkey(&age_string(above)).unwrap_err();
+        let above = edited(&key, |b| b[X25519_AT..].copy_from_slice(&above));
+        let err = parse_enc_pubkey(&above).unwrap_err();
         assert!(err.contains("reduced encoding"), "{err}");
 
         // p - 9 is reduced and not low order, so it passes.
         let mut below = FIELD_PRIME;
         below[0] -= 9;
-        assert!(parse_enc_pubkey(&age_string(below)).is_ok());
+        let below = edited(&key, |b| b[X25519_AT..].copy_from_slice(&below));
+        assert!(parse_enc_pubkey(&below).is_ok());
     }
 
-    /// The reduced low-order u-coordinates: 0, 1, the two of order 8, and p - 1. The test
-    /// passing shows each one gives an all-zero DH result.
+    /// The reduced low-order u-coordinates: 0, 1, the two of order 8, and p - 1. `age` refuses
+    /// each one, which this test pins.
     #[test]
     fn a_low_order_enc_pubkey_is_refused() {
+        let key = Identity::generate().unwrap().enc_pubkey();
         let decode = |s: &str| -> [u8; 32] { hex::decode(s).unwrap().try_into().unwrap() };
         let mut p_minus_1 = FIELD_PRIME;
         p_minus_1[0] -= 1;
@@ -973,9 +1009,27 @@ mod tests {
             decode("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"),
             p_minus_1,
         ] {
-            let err = parse_enc_pubkey(&age_string(point)).unwrap_err();
-            assert!(err.contains("low-order"), "{}: {err}", hex::encode(point));
+            let low = edited(&key, |b| b[X25519_AT..].copy_from_slice(&point));
+            let err = parse_enc_pubkey(&low).unwrap_err();
+            assert!(
+                err.contains("non-contributory"),
+                "{}: {err}",
+                hex::encode(point)
+            );
         }
+    }
+
+    /// An ML-KEM-768 coefficient is 12 bits and must be below the modulus 3329: a larger one
+    /// reduces to another key's coefficient. `age` refuses it, which this test pins.
+    #[test]
+    fn an_enc_pubkey_with_an_unreduced_ml_kem_coefficient_is_refused() {
+        let key = Identity::generate().unwrap().enc_pubkey();
+        // The first coefficient is the low 12 bits of the first two bytes: set it to 4095.
+        let unreduced = edited(&key, |b| {
+            b[0] = 0xff;
+            b[1] |= 0x0f;
+        });
+        assert!(parse_enc_pubkey(&unreduced).is_err());
     }
 
     /// A maintainer's signature does not make a second encoding acceptable: `verify` refuses a

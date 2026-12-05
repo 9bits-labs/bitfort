@@ -127,6 +127,7 @@ my-project/
 ├── package.json
 └── .bitfort/
     ├── config.toml            # project settings (schema, project_id, environments)
+    ├── scan-ignore            # optional: keys `scan` does not look for (§6)
     └── environments/
         ├── development/
         │   ├── keys.json      # signed roster for this environment (public keys only)
@@ -235,12 +236,30 @@ can provide.
 - **Anti-rollback (monotonic version).** A validly-signed *old* roster is still a valid roster, so
   signature-checking alone does not stop a revert that silently re-adds a removed member. `verify`
   and every write path therefore also require `roster_version` to be **>= the highest version ever
-  committed for this `keys.json`** (`git log --full-history`, counting only revisions signed by a
-  key that holds or has held maintainer authority here, so unsigned garbage in history cannot
-  wedge the project). A checked-out roster with a lower version is rejected as a downgrade with an
+  committed for this `keys.json`** (`git rev-list --full-history` over HEAD and the default
+  branch, counting only revisions signed by a key that holds or has held maintainer authority
+  here, so unsigned garbage in history cannot wedge the project). The default branch is
+  `origin/HEAD`, else a local `main`, else a local `master`. It is read beside HEAD so that a
+  branch forked before a member was removed - a pull request checked out to review - does not
+  pass with the older roster; other branches are not read, so a newer roster waiting on an
+  unmerged branch does not block the default branch for every clone that fetched it. A checked-out roster with a lower version is rejected as a downgrade with an
   explicit error naming the higher version it saw. This is the one check that can be unavailable:
   outside a repository, or in a shallow clone, BitFort reports that it is not enforced, and
-  `verify --strict` fails.
+  `verify --strict` fails. The history read is the commits as they were made. Every git call
+  turns replace refs off and passes git no `GIT_*` variable but an allowlist (commit author and
+  committer, and lazy-fetch authentication), since one variable after another
+  (`GIT_REPLACE_REF_BASE`, `GIT_GRAFT_FILE`, `GIT_SHALLOW_FILE`, `GIT_NO_LAZY_FETCH`,
+  `GIT_REFERENCE_BACKEND`, ...) hid a committed version from a process whose environment an
+  attacker could set. The history is read at the path git tracks, built from the project root
+  and fixed names, never through a symlink: a pushed commit that put the old roster behind a
+  link (or renamed `keys.json` by case on a case-insensitive disk) sent the lookup to a path
+  whose history held only that old version. The revisions come from plumbing
+  (`git rev-list`), not `git log`, which
+  reads the user's `log.*` settings: with `log.follow`, pushed commits that rename a decoy onto
+  the roster ended the history at the rename. A revision whose roster git reports missing
+  counts as a deletion, or a submodule entry, only when that revision's tree does not hold a
+  blob there; a roster blob the tree names and the clone cannot read (a partial clone that
+  cannot fetch it) is an error, not a lower ceiling.
 - **`env` must match** the directory the roster lives in (`environments/<env>/keys.json`); a
   mismatch is rejected (prevents copying a dev roster over prod). **`project_id` must match**
   `config.toml`.
@@ -296,6 +315,14 @@ sibling file means a vault without one is not representable.
   file, so counting only `X25519` would let an `ssh-ed25519` stanza smuggle in a reader. The
   check is skipped only for a payload naming a version this environment has no record of, where
   there is no member count to compare against.
+- **A listed member's seat is checked from the other side.** When the current roster lists the
+  reading identity and the ciphertext has no stanza it can open, the vault is refused as not
+  addressed to that member. It is not reported as a missing seat, which `status` and `verify`
+  call healthy: the roster says the seat exists, so the file was replaced (anyone can encrypt to
+  a roster's public keys) or it predates the member's admission. A missing seat is reported
+  only for an identity the roster does not list. A merge reads its common ancestor the same way
+  and only degrades on this state, since an ancestor written before the member joined is
+  history.
 - `roster_version` names the roster the payload was written for, and the two directions of drift
   are not treated alike:
   - **Vault behind `keys.json`** is refused everywhere except `bitfort rotate`. Two states look
@@ -523,6 +550,8 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 | `bitfort list` | List secret **keys** (never values). |
 | `bitfort run [--clean] -- <cmd> [args...]` | Decrypt in-process, inject into child env, exec, forward signals, propagate exit code. `--clean` starts from a minimal env. |
 | `bitfort export [--format dotenv\|shell\|json] [--force]` | Print decrypted secrets (explicit, for CI bridges). Warns loudly; refuses to print to a terminal without `--force`. |
+| `bitfort scan --staged [--env <name>]` | Find vault values in the files staged for the next commit, by exact bytes, and exit 1 when there is one. Names the file, line and key, never the value. A read path in every environment it can open, or in `--env` alone (see "Scanning staged files" below). |
+| `bitfort hook install` | Write a git pre-commit hook that runs `bitfort scan --staged`. Never edits a hook it did not write; where one exists, or `core.hooksPath` is set, it prints the line to add. |
 | `bitfort env add <name>` | Create a new environment (own roster + vault), rooted at the same trust anchor. Anchor-holder only. |
 | `bitfort env list` | List environments and per-env roster/verification status. |
 | `bitfort member add <invite> [--maintainer] [--name <n>]` / `bitfort member add --agent <name> [--force]` | (maintainer) Add recipient to the target env, bump+sign roster, re-encrypt. With `--agent`, mint the recipient's identity, add it as a plain member, and print its secrets (§7.2). Requires the current roster to be committed. A display name must be printable ASCII (U+0020 to U+007E) of at most 64 characters, so it cannot forge a row in `member list` nor impersonate another member with an invisible character. |
@@ -535,7 +564,7 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 
 Global flags: `--env <name>` (selects environment; default `config.default_env`), `--dir <path>`,
 `--json` (JSON output on `status`, `list`, `verify`, `anchor`, `member list`, `env list` and
-`identity new` and `member add --agent`; other commands keep their text output, no command asks
+`identity new`, `member add --agent` and `scan`; other commands keep their text output, no command asks
 a question under it, and the terminal guards on `export`, `identity new` and `member add --agent`
 still refuse a terminal), `-y`/`--yes` (skip the confirmation on
 destructive commands - `unset`, `member rm`, overwriting `set`; required off an interactive
@@ -590,6 +619,68 @@ on the rest - so `import` reports the line *number* and never the line or the na
 `=`. A value is one physical line: a multi-line secret imports as a double-quoted `\n` escape,
 which is what `export` writes, but one wrapped across real lines in a hand-written `.env` is not
 importable and is added with `bitfort set`.
+
+**Scanning staged files.** `scan --staged` looks for the exact bytes of each decrypted value in
+each file the index adds or changes against `HEAD`, reading the content staged for the commit,
+not the working tree. Deletions add no bytes and submodules are another repository's, so
+neither is read. It is a read path in every environment, or in `--env` alone. Every
+environment means each one with files under `environments/` as well as each one `config.toml`
+lists: that file is tracked and unsigned, so dropping a name from it must not take a vault out
+of the scan, and a directory under `environments/` whose name is not an environment name is an
+error. In each, the roster verifies and the vault authenticates before its values are used,
+and a failure in any of them is an error, because a vault left out is a set of values nobody
+looked for. The one exception
+is an environment where this identity holds no seat, which core reports only when the
+verified roster does not list it (§4.4): its vault holds nothing this user can leak, so it is
+named and skipped. A vault replaced under a listed member is refused, not skipped, or anyone
+who can write `vault.enc` could take the environment out of the scan. An environment
+`config.toml` lists with no file on disk is named and skipped too: no local file holds its
+values. One with only some of its files fails. `--env` accepts a name from either source, and an
+unknown one fails even with nothing staged. With no environment open, the command fails. With nothing staged it decrypts nothing, so an empty commit needs no
+identity. It reads one staged file at a time, so its memory follows the largest file, not the
+sum. It exits 0 for nothing found, 1 for a finding, and 2 when it cannot scan, the `grep` and
+`diff` convention, so a script can tell a finding from a failure. Three things are not matched, on
+purpose:
+
+- A value shorter than 8 bytes (`PORT=3000`), whose bytes turn up in ordinary files.
+- A key listed in `.bitfort/scan-ignore`, one name on each line (`#` starts a comment), for a
+  value that is config rather than a secret. A line that is not an environment variable name is
+  an error, since it is probably a key the user meant to name; the error gives the line number
+  and withholds the line, which may be a pasted `.env` line. The file is tracked, so whoever
+  edits it decides what is not looked for, and every scan prints the keys it lists.
+- A transformed copy of a value: base64, URL encoding, a value split across two string
+  literals. The match is on exact bytes, and the public docs say so.
+
+What the commit adds is what is scanned, so two commits are not covered: `git commit --amend`
+compares the index with `HEAD`, so a value already in the commit being amended is not scanned
+again; and a merge with no conflict runs the `pre-merge-commit` hook, not `pre-commit`.
+
+The output names the file, the line and the key, never the value (invariant 6), and a path is
+printed with its control characters escaped. A value held under the same key in two
+environments is one finding that names both.
+
+**The pre-commit hook.** `hook install` writes the file git runs as `pre-commit`
+(`.git/hooks/pre-commit`, or the common directory's in a linked worktree). It runs
+`bitfort scan --staged`, with `--dir` when `.bitfort/` is below the work-tree root, since git
+runs a hook from the root. It runs the absolute path of the binary that installed it while that
+file is there, else `bitfort` from `PATH`; with neither it refuses the commit and says why. The
+installing binary comes first because an older `bitfort` earlier on `PATH`, with no `scan`,
+would refuse every commit; `PATH` stays as the fallback for an install path that is gone, and
+the installing path covers a git GUI started from the macOS Dock, which often lacks the
+Homebrew directory on `PATH`. It refuses to install
+when a hook already exists or `core.hooksPath` is set (a hook manager such as husky then owns
+the hooks), and prints the line to add instead; it never changes an existing file. A hook that
+carries its marker comment but differs (another `--dir`, or an edit) is reported as its own
+older hook, to delete first.
+
+`git commit -a` and `git commit <path>` stage into a temporary index and name it in
+`GIT_INDEX_FILE` for the hook. `scan` passes that index to the one git call that reads it,
+`diff-index`. Every other git call clears the variables that redirect git, `GIT_INDEX_FILE`
+among them (`crates/core/src/git.rs`); clearing it here would scan the repository's own index
+and miss exactly the files the commit adds. The index must be inside this repository's git
+directory, where git puts the one it gives a hook; any other is refused, since an index from
+another repository compared with this `HEAD` can read as nothing staged. The hook guards
+against an accident, not against the person committing: `git commit --no-verify` skips it.
 
 ---
 

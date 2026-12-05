@@ -60,9 +60,8 @@ impl Invite {
     /// `enc_pubkey` was only caught later, while encrypting the vault - which meant the
     /// roster could already be on disk one version ahead of the vault by the time it failed.
     pub fn validate_keys(&self) -> Result<()> {
-        self.enc_pubkey
-            .parse::<age::x25519::Recipient>()
-            .map_err(|e: &str| Error::InvalidKey(format!("invite enc_pubkey: {e}")))?;
+        crate::roster::parse_enc_pubkey(&self.enc_pubkey)
+            .map_err(|e| Error::InvalidKey(format!("invite enc_pubkey: {e}")))?;
         crate::roster::verifying_key(&self.sign_pubkey)?;
         Ok(())
     }
@@ -116,5 +115,15 @@ mod tests {
         assert!(Invite::decode("nope").is_err());
         assert!(Invite::decode("bfinvite1:!!!not-base64").is_err());
         assert!(Invite::decode("bfinvite1:aGVsbG8=").is_err()); // valid b64, not an Invite
+    }
+
+    #[test]
+    fn validate_keys_refuses_another_encoding_of_an_enc_pubkey() {
+        let id = Identity::generate().unwrap();
+        let mut invite = Invite::from_identity(&id, "bob");
+        assert!(invite.validate_keys().is_ok());
+        invite.enc_pubkey = invite.enc_pubkey.to_uppercase();
+        let err = invite.validate_keys().unwrap_err().to_string();
+        assert!(err.contains("invite enc_pubkey"), "{err}");
     }
 }

@@ -487,7 +487,21 @@ impl Vault {
         chain: &Chain,
         expected_env: &str,
     ) -> Result<Self> {
-        let plaintext = armor_decrypt(armored, identity)?;
+        // "No seat here" holds only where the roster agrees. Reported as a missing seat, a file
+        // replaced under a listed member read as healthy in `status` and `verify`.
+        let plaintext = armor_decrypt(armored, identity).map_err(|e| {
+            match (&e, current.member_by_enc_pubkey(&identity.enc_pubkey())) {
+                (Error::NotARecipient, Some(member)) => Error::NotAddressed(format!(
+                    "roster v{} of '{expected_env}' lists this identity as '{}', but vault.enc \
+                     is not addressed to it. The file was replaced, or it was written before \
+                     this member was added: restore it from git history, or have a member who \
+                     can open it re-encrypt it.",
+                    current.roster_version,
+                    crate::roster::display_name(&member.name)
+                )),
+                _ => e,
+            }
+        })?;
         let document: Document = serde_json::from_slice(&plaintext).map_err(Error::serde)?;
         crate::error::check_schema("vault", document.schema_version, SCHEMA_VERSION)?;
         if document.env != expected_env {
@@ -1089,6 +1103,22 @@ mod tests {
             open(&armored, &outsider, &r, "development"),
             Err(Error::NotARecipient)
         ));
+    }
+
+    /// The roster lists bob, so a vault bob cannot open is not his missing seat: it is a file
+    /// addressed to somebody else, refused as such.
+    #[test]
+    fn a_vault_not_addressed_to_a_listed_member_is_refused_as_such() {
+        let alice = Identity::generate().unwrap();
+        let bob = Identity::generate().unwrap();
+        let armored = sample()
+            .encrypt(&roster(&[(&alice, "alice")]), &alice)
+            .unwrap();
+        let both = roster(&[(&alice, "alice"), (&bob, "bob")]);
+        match open(&armored, &bob, &both, "development") {
+            Err(Error::NotAddressed(why)) => assert!(why.contains("as 'bob'"), "{why}"),
+            other => panic!("expected NotAddressed, got {other:?}"),
+        }
     }
 
     #[test]

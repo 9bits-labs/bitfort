@@ -32,10 +32,20 @@ pub enum Error {
     Decrypt(String),
 
     /// The file is a well-formed `age` document, but this identity is not one of its
-    /// recipients. Kept apart from [`Error::Decrypt`] so callers can tell "you have no seat
-    /// here" from "this file is damaged", which read very differently to a user.
+    /// recipients, and the roster does not list it either: it holds no seat here. Kept apart
+    /// from [`Error::Decrypt`] so callers can tell "you have no seat here" from "this file is
+    /// damaged", which read very differently to a user.
     #[error("this identity is not a recipient of this vault")]
     NotARecipient,
+
+    /// The roster lists this identity, but the vault is not addressed to it. The roster says
+    /// the seat exists, so this is not [`Error::NotARecipient`]: the file was replaced - anyone
+    /// can encrypt to a roster's public keys - or it was written before this member was added,
+    /// which a crash inside a membership change leaves. Kept apart from [`Error::VaultAudience`]
+    /// because a merge reads its common ancestor too, and an ancestor written before this
+    /// member joined is history, not tampering.
+    #[error("vault not addressed to this member: {0}")]
+    NotAddressed(String),
 
     #[error("serialization failed: {0}")]
     Serde(String),

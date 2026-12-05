@@ -16,6 +16,7 @@ pub mod keystore;
 pub mod project;
 pub mod resolve;
 pub mod roster;
+pub mod scan;
 pub mod vault;
 pub mod wordlist;
 

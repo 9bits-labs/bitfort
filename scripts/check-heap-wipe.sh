@@ -93,6 +93,11 @@ printf 'C=%s\n' "$ours" >"$work/import.env"
 watch "import" 0 "" import "$work/import.env"
 watch "unset" 0 "" unset --yes C
 watch "rotate" 0 "" rotate
+# A staged file that holds a value, so `scan` decrypts, matches, and exits 1.
+printf 'key=%s\n' "$ours" >leak.txt
+g add leak.txt
+watch "scan --staged" 1 "" scan --staged
+g rm -q --cached leak.txt
 
 # A second member, so that both membership commands re-encrypt the vault.
 invite=$("$bin" identity new --force --name second 2>/dev/null |

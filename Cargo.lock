@@ -390,10 +390,12 @@ version = "0.1.0-rc.1"
 dependencies = [
  "age",
  "base64 0.22.1",
+ "bech32",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "hex",
  "keyring",
+ "memchr",
  "proptest",
  "serde",
  "serde_jcs",
@@ -402,6 +404,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "toml 1.1.2+spec-1.1.0",
+ "x25519-dalek",
  "zeroize",
 ]
 

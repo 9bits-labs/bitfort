@@ -286,6 +286,12 @@ impl Roster {
         self.members.iter().find(|m| m.sign_pubkey == sign_pubkey)
     }
 
+    /// The member holding this encryption public key, if any: the one whose seat the vault is
+    /// addressed to.
+    pub fn member_by_enc_pubkey(&self, enc_pubkey: &str) -> Option<&Member> {
+        self.members.iter().find(|m| m.enc_pubkey == enc_pubkey)
+    }
+
     /// Parse every member's `enc_pubkey` into an `age` recipient, for encrypting the
     /// vault to the whole roster. A single malformed key fails the batch rather than
     /// silently dropping a recipient (which would lock that member out).
@@ -293,14 +299,12 @@ impl Roster {
         self.members
             .iter()
             .map(|m| {
-                m.enc_pubkey
-                    .parse::<age::x25519::Recipient>()
-                    .map_err(|e: &str| {
-                        Error::InvalidKey(format!(
-                            "member '{}' enc_pubkey: {e}",
-                            display_name(&m.name)
-                        ))
-                    })
+                parse_enc_pubkey(&m.enc_pubkey).map_err(|e| {
+                    Error::InvalidKey(format!(
+                        "member '{}' enc_pubkey: {e}",
+                        display_name(&m.name)
+                    ))
+                })
             })
             .collect()
     }
@@ -362,6 +366,15 @@ impl Roster {
         // bricking the chain; refuse to accept one in the first place.
         if self.maintainers().next().is_none() {
             return Err(Error::Verification("roster has no maintainers".into()));
+        }
+
+        // Every check that compares keys compares strings, so each key may have one encoding.
+        for m in &self.members {
+            let name = display_name(&m.name);
+            parse_enc_pubkey(&m.enc_pubkey)
+                .map_err(|e| Error::Verification(format!("member '{name}' enc_pubkey: {e}")))?;
+            verifying_key(&m.sign_pubkey)
+                .map_err(|e| Error::Verification(format!("member '{name}' sign_pubkey: {e}")))?;
         }
 
         // The set of signing keys allowed to authorize *this* roster.
@@ -441,6 +454,65 @@ impl Roster {
     }
 }
 
+/// 2^255 - 19, the X25519 field prime, as 32 little-endian bytes.
+const FIELD_PRIME: [u8; 32] = {
+    let mut p = [0xff; 32];
+    p[0] = 0xed;
+    p[31] = 0x7f;
+    p
+};
+
+/// Parse a member's encryption public key, accepting only one string for each key.
+///
+/// The checks that find a member by key compare strings: the duplicate-key refusal in
+/// `member add`, and [`Roster::member_by_enc_pubkey`] when a vault is not addressed to its
+/// reader. A second string for one key held a second seat, and `member rm`, which removes by
+/// name, then left the other seat able to decrypt. A key has
+/// more than one string three ways, and each is refused:
+///
+/// - bech32 also accepts the string in uppercase. Only the form `age` writes passes.
+/// - X25519 ignores bit 255 of the 32 bytes and reduces the rest mod 2^255 - 19, so a key with
+///   bit 255 set, or at or above the prime, is another key's second encoding. A value below
+///   the prime has bit 255 clear, so one comparison refuses both.
+/// - A low-order point is no real key: every recipient's share of it is the same, and `age`
+///   panicked encrypting to the all-zero one. A clamped scalar is a multiple of 8, so the DH
+///   result is all zeros exactly for these points, on the curve and on its twist.
+pub(crate) fn parse_enc_pubkey(
+    enc_pubkey: &str,
+) -> std::result::Result<age::x25519::Recipient, String> {
+    let recipient: age::x25519::Recipient = enc_pubkey.parse().map_err(|e: &str| e.to_string())?;
+    if recipient.to_string() != enc_pubkey {
+        return Err("not in the form age writes (lowercase); one key has one encoding".into());
+    }
+    let u = enc_pubkey_bytes(enc_pubkey)?;
+    // Little-endian, so compare from the most significant byte.
+    if u.iter().rev().cmp(FIELD_PRIME.iter().rev()) != std::cmp::Ordering::Less {
+        return Err("not the reduced encoding of its key; one key has one encoding".into());
+    }
+    if x25519_dalek::x25519([0x11; 32], u) == [0; 32] {
+        return Err("a low-order point, which no real key is".into());
+    }
+    Ok(recipient)
+}
+
+/// The 32 bytes an `age1...` string encodes. `age` checked the string already; this reads
+/// what it parsed, which `age::x25519::Recipient` does not expose.
+fn enc_pubkey_bytes(enc_pubkey: &str) -> std::result::Result<[u8; 32], String> {
+    use bech32::FromBase32;
+    let (_, data, _) = bech32::decode(enc_pubkey).map_err(|e| e.to_string())?;
+    Vec::<u8>::from_base32(&data)
+        .map_err(|e| e.to_string())?
+        .try_into()
+        .map_err(|_| "not 32 bytes".to_string())
+}
+
+/// Parse a signing public key, accepting only one encoding of a key that can sign.
+///
+/// The base64 has one encoding for 32 bytes, but ed25519-dalek also decodes a point from bytes
+/// that are not its canonical encoding. Such bytes exist only for small-order points and for y
+/// below 19, which no real key is. A small-order key can never sign: every signature check here
+/// is `verify_strict`, which refuses it. So both are refused, as a second encoding of an
+/// `enc_pubkey` is ([`parse_enc_pubkey`]).
 pub(crate) fn verifying_key(sign_pubkey: &str) -> Result<VerifyingKey> {
     let b64 = sign_pubkey
         .strip_prefix(SIGN_PUBKEY_PREFIX)
@@ -454,7 +526,18 @@ pub(crate) fn verifying_key(sign_pubkey: &str) -> Result<VerifyingKey> {
         .as_slice()
         .try_into()
         .map_err(|_| Error::InvalidKey("signing key must be 32 bytes".into()))?;
-    VerifyingKey::from_bytes(&arr).map_err(|e| Error::InvalidKey(e.to_string()))
+    let key = VerifyingKey::from_bytes(&arr).map_err(|e| Error::InvalidKey(e.to_string()))?;
+    if key.to_edwards().compress().to_bytes() != arr {
+        return Err(Error::InvalidKey(
+            "signing key: not the canonical encoding of its point".into(),
+        ));
+    }
+    if key.is_weak() {
+        return Err(Error::InvalidKey(
+            "signing key: a small-order point, which can never sign".into(),
+        ));
+    }
+    Ok(key)
 }
 
 #[cfg(test)]
@@ -567,6 +650,27 @@ mod tests {
             Some("bob")
         );
         assert!(r.member_by_sign_pubkey(&stranger.sign_pubkey()).is_none());
+    }
+
+    #[test]
+    fn member_by_enc_pubkey_finds_and_misses() {
+        let alice = Identity::generate().unwrap();
+        let bob = Identity::generate().unwrap();
+        let stranger = Identity::generate().unwrap();
+        let r = Roster::new_v1(
+            "proj-1",
+            "development",
+            vec![
+                member(&alice, "alice", Role::Maintainer),
+                member(&bob, "bob", Role::Member),
+            ],
+        );
+        assert_eq!(
+            r.member_by_enc_pubkey(&bob.enc_pubkey())
+                .map(|m| m.name.as_str()),
+            Some("bob")
+        );
+        assert!(r.member_by_enc_pubkey(&stranger.enc_pubkey()).is_none());
     }
 
     #[test]
@@ -809,5 +913,122 @@ mod tests {
         assert!(!r
             .is_signed_by_any(&HashSet::from([alice.sign_pubkey()]))
             .unwrap());
+    }
+
+    /// The `age1...` string of `bytes`, written the way `age` writes one.
+    fn age_string(bytes: [u8; 32]) -> String {
+        use bech32::ToBase32;
+        bech32::encode("age", bytes.to_base32(), bech32::Variant::Bech32).unwrap()
+    }
+
+    #[test]
+    fn an_enc_pubkey_has_one_encoding() {
+        let bob = Identity::generate().unwrap();
+        let key = bob.enc_pubkey();
+        assert!(parse_enc_pubkey(&key).is_ok());
+        assert_eq!(age_string(enc_pubkey_bytes(&key).unwrap()), key);
+
+        let err = parse_enc_pubkey(&key.to_uppercase()).unwrap_err();
+        assert!(err.contains("one encoding"), "{err}");
+        assert!(parse_enc_pubkey("age1notakey").is_err());
+    }
+
+    /// X25519 ignores bit 255: bob's key with it set is the same key, and anyone holding bob's
+    /// secret can open a stanza addressed to it.
+    #[test]
+    fn an_enc_pubkey_with_bit_255_set_is_refused() {
+        let bob = Identity::generate().unwrap();
+        let mut bytes = enc_pubkey_bytes(&bob.enc_pubkey()).unwrap();
+        bytes[31] |= 0x80;
+        let err = parse_enc_pubkey(&age_string(bytes)).unwrap_err();
+        assert!(err.contains("reduced encoding"), "{err}");
+    }
+
+    #[test]
+    fn an_enc_pubkey_at_or_above_the_prime_is_refused() {
+        // p + 9 is the base point's second encoding, so it is refused for its encoding and not
+        // for being low order.
+        let mut above = FIELD_PRIME;
+        above[0] += 9;
+        let err = parse_enc_pubkey(&age_string(above)).unwrap_err();
+        assert!(err.contains("reduced encoding"), "{err}");
+
+        // p - 9 is reduced and not low order, so it passes.
+        let mut below = FIELD_PRIME;
+        below[0] -= 9;
+        assert!(parse_enc_pubkey(&age_string(below)).is_ok());
+    }
+
+    /// The reduced low-order u-coordinates: 0, 1, the two of order 8, and p - 1. The test
+    /// passing shows each one gives an all-zero DH result.
+    #[test]
+    fn a_low_order_enc_pubkey_is_refused() {
+        let decode = |s: &str| -> [u8; 32] { hex::decode(s).unwrap().try_into().unwrap() };
+        let mut p_minus_1 = FIELD_PRIME;
+        p_minus_1[0] -= 1;
+        for point in [
+            [0; 32],
+            decode("0100000000000000000000000000000000000000000000000000000000000000"),
+            decode("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+            decode("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"),
+            p_minus_1,
+        ] {
+            let err = parse_enc_pubkey(&age_string(point)).unwrap_err();
+            assert!(err.contains("low-order"), "{}: {err}", hex::encode(point));
+        }
+    }
+
+    /// A maintainer's signature does not make a second encoding acceptable: `verify` refuses a
+    /// roster that holds one, whoever signed it.
+    #[test]
+    fn verify_refuses_another_encoding_of_a_member_key() {
+        let alice = Identity::generate().unwrap();
+        let bob = Identity::generate().unwrap();
+        let (v1, anchor) = anchored_v1(&alice);
+        let mut v2 = v1.amend().unwrap();
+        let mut upper = member(&bob, "bob", Role::Member);
+        upper.enc_pubkey = upper.enc_pubkey.to_uppercase();
+        v2.members.push(upper);
+        v2.sign(&alice, "alice").unwrap();
+        let err = v2
+            .verify(Some(&v1), &anchor, 0, "development")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("member 'bob' enc_pubkey"), "{err}");
+    }
+
+    #[test]
+    fn a_signing_key_has_one_encoding_and_can_sign() {
+        let alice = Identity::generate().unwrap();
+        assert!(verifying_key(&alice.sign_pubkey()).is_ok());
+
+        // The identity point: canonical, but small order.
+        let err = verifying_key("ed25519:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("small-order"), "{err}");
+        // The same point with the sign bit set, which ed25519-dalek also decodes.
+        let err = verifying_key("ed25519:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIA=")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("canonical encoding"), "{err}");
+    }
+
+    /// A maintainer's signature does not make a key that can never sign acceptable.
+    #[test]
+    fn verify_refuses_a_member_whose_signing_key_can_never_sign() {
+        let alice = Identity::generate().unwrap();
+        let bob = Identity::generate().unwrap();
+        let (v1, anchor) = anchored_v1(&alice);
+        let mut v2 = v1.amend().unwrap();
+        let mut weak = member(&bob, "bob", Role::Member);
+        weak.sign_pubkey = "ed25519:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into();
+        v2.members.push(weak);
+        v2.sign(&alice, "alice").unwrap();
+        let err = v2
+            .verify(Some(&v1), &anchor, 0, "development")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("member 'bob' sign_pubkey"), "{err}");
     }
 }

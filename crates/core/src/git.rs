@@ -19,7 +19,7 @@
 //! - [`RepoState::Full`]: the ceiling is enforced. From here every git or parse failure is
 //!   an error, never a degraded value.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -127,14 +127,20 @@ pub fn repo_state(dir: &Path) -> Result<RepoState> {
     Ok(RepoState::Full)
 }
 
-/// Feed `specs` to one `git cat-file --batch` and return each object's contents, with
-/// `None` for a spec git reports as missing.
+/// Feed `specs` to one `git cat-file --batch` and hand each object's contents to `visit`, in
+/// order, with `None` for a spec git reports as missing. An error from `visit` stops the read.
 ///
-/// One process for the whole history, rather than a `cat-file -e` plus a `show` per
-/// revision. At 31 roster revisions that was 62 process spawns on every `bitfort run`.
-fn cat_file_batch(repo_dir: &Path, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+/// One object at a time: a staged file can be large, and reading the whole output first held
+/// every object in memory twice. One process for the whole history, rather than a `cat-file -e`
+/// plus a `show` per revision: at 31 roster revisions that was 62 process spawns on every
+/// `bitfort run`.
+fn cat_file_each(
+    repo_dir: &Path,
+    specs: &[String],
+    visit: impl FnMut(Option<Vec<u8>>) -> Result<()>,
+) -> Result<()> {
     if specs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     // The protocol is one spec per line, so a spec carrying a newline would be read as two -
     // and every answer after it would line up against the wrong request. That misreads a
@@ -154,78 +160,103 @@ fn cat_file_batch(repo_dir: &Path, specs: &[String]) -> Result<Vec<Option<Vec<u8
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Error::Git(format!("git cat-file failed to run: {e}")))?;
+    let pipe = |what: &str| Error::Git(format!("git cat-file gave no {what}"));
+    let mut stdin = child.stdin.take().ok_or_else(|| pipe("stdin"))?;
+    let stdout = child.stdout.take().ok_or_else(|| pipe("stdout"))?;
+    let mut stderr = child.stderr.take().ok_or_else(|| pipe("stderr"))?;
 
-    // Write the specs from a thread: with a large history the child's stdout can fill its
-    // pipe buffer before we finish writing, and a single-threaded write-then-read deadlocks.
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| Error::Git("git cat-file gave no stdin".into()))?;
+    // Write the specs and drain stderr from threads: git blocks once a pipe fills, and this
+    // thread reads stdout. With a large history stdout fills before the specs are written, and
+    // a single-threaded write-then-read deadlocks.
     let input = specs.join("\n") + "\n";
     let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let errors = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stderr.read_to_end(&mut text);
+        text
+    });
 
-    let out = child
-        .wait_with_output()
+    let read = read_batch(&mut BufReader::new(stdout), specs.len(), visit);
+    // The rest of the output is not read after an error, so git would wait on a full pipe.
+    if read.is_err() {
+        let _ = child.kill();
+    }
+    let status = child
+        .wait()
         .map_err(|e| Error::Git(format!("git cat-file failed: {e}")))?;
-    writer
+    let errors = errors
         .join()
-        .map_err(|_| Error::Git("git cat-file writer panicked".into()))?
-        .map_err(|e| Error::Git(format!("git cat-file input failed: {e}")))?;
-    if !out.status.success() {
+        .map_err(|_| Error::Git("git cat-file stderr reader panicked".into()))?;
+    let written = writer
+        .join()
+        .map_err(|_| Error::Git("git cat-file writer panicked".into()))?;
+    // git's own message says more than a short read does, when it has one.
+    if !status.success() && !errors.is_empty() {
         return Err(Error::Git(format!(
             "git cat-file failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&errors).trim()
         )));
     }
-    parse_batch(&out.stdout, specs.len())
+    read?;
+    written.map_err(|e| Error::Git(format!("git cat-file input failed: {e}")))?;
+    if !status.success() {
+        return Err(Error::Git(format!("git cat-file failed: {status}")));
+    }
+    Ok(())
 }
 
-/// Parse `git cat-file --batch` output: per object either `<oid> <type> <size>\n<bytes>\n`
-/// or `<spec> missing\n`.
+/// Read `git cat-file --batch` output and hand each answer to `visit`: per object either
+/// `<oid> <type> <size>\n<bytes>\n` or `<spec> missing\n`.
 ///
 /// Exactly `expected` answers, or an error. Output with fewer or more answers than specs does
 /// not line up with them, and a revision dropped here lowers the anti-rollback ceiling with no
 /// error (invariant 3).
-fn parse_batch(stdout: &[u8], expected: usize) -> Result<Vec<Option<Vec<u8>>>> {
-    let mut objects = Vec::with_capacity(expected);
-    let mut pos = 0usize;
-    while objects.len() < expected {
-        let end = stdout
-            .get(pos..)
-            .and_then(|rest| rest.iter().position(|b| *b == b'\n'))
-            .ok_or_else(|| {
-                Error::Git(format!(
-                    "git cat-file output ended after {} of {expected} answers",
-                    objects.len()
-                ))
-            })?
-            + pos;
-        let header = String::from_utf8_lossy(&stdout[pos..end]).into_owned();
-        pos = end + 1;
-
+fn read_batch(
+    output: &mut impl BufRead,
+    expected: usize,
+    mut visit: impl FnMut(Option<Vec<u8>>) -> Result<()>,
+) -> Result<()> {
+    let failed = |e: std::io::Error| Error::Git(format!("git cat-file output: {e}"));
+    let mut header = Vec::new();
+    for answered in 0..expected {
+        header.clear();
+        output.read_until(b'\n', &mut header).map_err(failed)?;
+        if header.pop() != Some(b'\n') {
+            return Err(Error::Git(format!(
+                "git cat-file output ended after {answered} of {expected} answers"
+            )));
+        }
         // `<spec> missing`, and also the ambiguous/dangling forms, all end in a word that
         // is not a size. Treat every non-object answer as absent.
-        let Some(size) = header
+        let size = String::from_utf8_lossy(&header)
             .rsplit(' ')
             .next()
-            .and_then(|s| s.parse::<usize>().ok())
-        else {
-            objects.push(None);
+            .and_then(|s| s.parse::<usize>().ok());
+        let Some(size) = size else {
+            visit(None)?;
             continue;
         };
-        let body_end = pos
-            .checked_add(size)
-            .filter(|e| *e <= stdout.len())
-            .ok_or_else(|| Error::Git("git cat-file reported a size past its output".into()))?;
-        objects.push(Some(stdout[pos..body_end].to_vec()));
-        pos = body_end + 1; // skip the trailing newline git appends
+        // The body and the newline git appends to it, in one exact allocation: a regrown
+        // buffer would leave a copy of a large file behind for every step.
+        let past = || Error::Git("git cat-file reported a size past its output".into());
+        let want = size.checked_add(1).ok_or_else(past)?;
+        let mut body = Vec::new();
+        body.try_reserve_exact(want).map_err(|_| past())?;
+        output
+            .take(want as u64)
+            .read_to_end(&mut body)
+            .map_err(failed)?;
+        if body.len() != want || body.pop() != Some(b'\n') {
+            return Err(past());
+        }
+        visit(Some(body))?;
     }
-    if pos != stdout.len() {
+    if !output.fill_buf().map_err(failed)?.is_empty() {
         return Err(Error::Git(format!(
             "git cat-file output continues past {expected} answers"
         )));
     }
-    Ok(objects)
+    Ok(())
 }
 
 /// The absolute path of the work-tree root containing `dir`, or `None` if `dir` is not
@@ -272,10 +303,12 @@ pub fn committed_blobs(repo_dir: &Path, rel_path: &str) -> Result<Vec<Vec<u8>>> 
     // A revision where the path has no blob is normal history: `git log -- <path>` also lists
     // the commit that *deleted* the roster (a `git rm`, rename, or directory restructure).
     // Skip those rather than failing, or one historical deletion would wedge every write path.
-    Ok(cat_file_batch(repo_dir, &specs)?
-        .into_iter()
-        .flatten()
-        .collect())
+    let mut blobs = Vec::new();
+    cat_file_each(repo_dir, &specs, |blob| {
+        blobs.extend(blob);
+        Ok(())
+    })?;
+    Ok(blobs)
 }
 
 /// The three unmerged index entries for `rel_path` - stage 1 the common ancestor, stage 2
@@ -302,7 +335,12 @@ pub fn unmerged_stages(repo_dir: &Path, rel_path: &str) -> Result<[Option<Vec<u8
     // `<stage>:<path>` is index syntax, not a pathspec, so the `./` guard `committed_blobs`
     // needs does not apply - and would be read as part of the path here.
     let specs: Vec<String> = (1..=3).map(|s| format!(":{s}:{rel_path}")).collect();
-    let mut stages = cat_file_batch(repo_dir, &specs)?.into_iter();
+    let mut stages = Vec::with_capacity(3);
+    cat_file_each(repo_dir, &specs, |stage| {
+        stages.push(stage);
+        Ok(())
+    })?;
+    let mut stages = stages.into_iter();
     let mut next = || stages.next().flatten();
     Ok([next(), next(), next()])
 }
@@ -709,12 +747,22 @@ mod tests {
         assert_eq!(stages[2], None, "their side deleted it");
     }
 
+    /// [`read_batch`] over `output`, collecting every answer.
+    fn read_all(output: &[u8], expected: usize) -> Result<Vec<Option<Vec<u8>>>> {
+        let mut answers = Vec::new();
+        read_batch(&mut &output[..], expected, |answer| {
+            answers.push(answer);
+            Ok(())
+        })?;
+        Ok(answers)
+    }
+
     #[test]
-    fn parse_batch_reads_contents_and_marks_missing_objects() {
+    fn read_batch_reads_contents_and_marks_missing_objects() {
         // The wire format `git cat-file --batch` speaks: a header line, then exactly `size`
         // bytes, then a newline; or `<spec> missing` with no body.
         let stdout = b"abc123 blob 5\nhello\ndeadbeef:x missing\ndef456 blob 2\nhi\n";
-        let got = parse_batch(stdout, 3).unwrap();
+        let got = read_all(stdout, 3).unwrap();
         assert_eq!(
             got,
             vec![Some(b"hello".to_vec()), None, Some(b"hi".to_vec())]
@@ -722,27 +770,73 @@ mod tests {
     }
 
     #[test]
-    fn parse_batch_rejects_a_size_past_the_output() {
-        let stdout = b"abc123 blob 999\nshort\n";
-        assert!(parse_batch(stdout, 1).is_err());
+    fn read_batch_rejects_a_size_past_the_output() {
+        assert!(read_all(b"abc123 blob 999\nshort\n", 1).is_err());
+        // The size is right but the newline git appends is something else.
+        assert!(read_all(b"abc123 blob 5\nhelloX", 1).is_err());
+        assert!(read_all(b"abc123 blob 18446744073709551615\n", 1).is_err());
     }
 
     #[test]
-    fn parse_batch_rejects_fewer_answers_than_specs() {
+    fn read_batch_rejects_fewer_answers_than_specs() {
         // A short answer used to come back as a short list, and `committed_blobs` would then
         // compute the anti-rollback ceiling from fewer revisions than git has.
-        let err = parse_batch(b"abc123 blob 5\nhello\n", 2).unwrap_err();
+        let err = read_all(b"abc123 blob 5\nhello\n", 2).unwrap_err();
         assert!(err.to_string().contains("after 1 of 2 answers"), "{err}");
-        assert!(parse_batch(b"", 1).is_err());
+        assert!(read_all(b"", 1).is_err());
+        // A last header with no newline is not an answer.
+        assert!(read_all(b"deadbeef:x missing", 1).is_err());
     }
 
     #[test]
-    fn parse_batch_rejects_more_answers_than_specs() {
+    fn read_batch_rejects_more_answers_than_specs() {
         let stdout = b"abc123 blob 5\nhello\ndef456 blob 2\nhi\n";
-        let err = parse_batch(stdout, 1).unwrap_err();
+        let err = read_all(stdout, 1).unwrap_err();
         assert!(
             err.to_string().contains("continues past 1 answers"),
             "{err}"
         );
+    }
+
+    /// When git fails, its own message is the error, not the short read it causes.
+    #[test]
+    fn cat_file_each_reports_gits_own_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = cat_file_each(dir.path(), &["HEAD:x".to_string()], |_| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a git repository"), "{err}");
+    }
+
+    /// An error from `visit` stops git while it is still writing, and that error is the one
+    /// reported: the stop is not git failing.
+    #[test]
+    fn cat_file_each_reports_the_error_that_stopped_it() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        fs::write(repo.path().join("small.txt"), "small").unwrap();
+        // Larger than a pipe buffer, so git is still writing when the read stops.
+        fs::write(repo.path().join("big.bin"), vec![b'x'; 4 << 20]).unwrap();
+        run_git(repo.path(), &["add", "-A"]);
+        run_git(repo.path(), &["commit", "-q", "-m", "c"]);
+
+        let specs = ["HEAD:small.txt".to_string(), "HEAD:big.bin".to_string()];
+        let err = cat_file_each(repo.path(), &specs, |_| Err(Error::Git("stop".into())))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "git error: stop");
+    }
+
+    #[test]
+    fn read_batch_stops_at_an_error_from_visit() {
+        let stdout = b"abc123 blob 5\nhello\ndef456 blob 2\nhi\n";
+        let mut seen = 0;
+        let err = read_batch(&mut &stdout[..], 2, |_| {
+            seen += 1;
+            Err(Error::Git("stop".into()))
+        })
+        .unwrap_err();
+        assert_eq!(seen, 1);
+        assert!(err.to_string().contains("stop"), "{err}");
     }
 }

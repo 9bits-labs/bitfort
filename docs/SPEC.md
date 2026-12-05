@@ -236,9 +236,13 @@ can provide.
 - **Anti-rollback (monotonic version).** A validly-signed *old* roster is still a valid roster, so
   signature-checking alone does not stop a revert that silently re-adds a removed member. `verify`
   and every write path therefore also require `roster_version` to be **>= the highest version ever
-  committed for this `keys.json`** (`git log --full-history`, counting only revisions signed by a
-  key that holds or has held maintainer authority here, so unsigned garbage in history cannot
-  wedge the project). A checked-out roster with a lower version is rejected as a downgrade with an
+  committed for this `keys.json`** (`git rev-list --full-history` over HEAD and the default
+  branch, counting only revisions signed by a key that holds or has held maintainer authority
+  here, so unsigned garbage in history cannot wedge the project). The default branch is
+  `origin/HEAD`, else a local `main`, else a local `master`. It is read beside HEAD so that a
+  branch forked before a member was removed - a pull request checked out to review - does not
+  pass with the older roster; other branches are not read, so a newer roster waiting on an
+  unmerged branch does not block the default branch for every clone that fetched it. A checked-out roster with a lower version is rejected as a downgrade with an
   explicit error naming the higher version it saw. This is the one check that can be unavailable:
   outside a repository, or in a shallow clone, BitFort reports that it is not enforced, and
   `verify --strict` fails. The history read is the commits as they were made. Every git call

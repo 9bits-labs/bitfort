@@ -5,7 +5,7 @@
 mod common;
 
 use bitfort_core::{clock, Identity, Invite, Member, Project, Role};
-use common::{bf, git, git_commit_all, init_git_project, init_project, invite_for};
+use common::{bf, git, git_command, git_commit_all, init_git_project, init_project, invite_for};
 use predicates::prelude::*;
 
 #[test]
@@ -468,6 +468,39 @@ fn member_add_rejects_a_duplicate_encryption_key() {
         .assert()
         .success();
     bf(f.dir.path(), &bob).arg("list").assert().failure();
+}
+
+/// A branch forked before the roster moved on - a pull request checked out to review, say - is
+/// checked against the default branch's history too, and its older roster is refused.
+#[test]
+fn a_branch_from_before_a_roster_change_is_refused() {
+    let f = init_git_project();
+    let first = String::from_utf8(
+        git_command(f.dir.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let bob = Identity::generate().unwrap();
+    bf(f.dir.path(), &f.id)
+        .args(["member", "add", &invite_for(&bob, "bob")])
+        .assert()
+        .success();
+    git_commit_all(f.dir.path(), "add bob");
+    // Named here, so the test does not depend on the machine's `init.defaultBranch`.
+    git(f.dir.path(), &["branch", "-M", "main"]);
+    git(
+        f.dir.path(),
+        &["checkout", "-q", "-b", "review", first.trim()],
+    );
+
+    bf(f.dir.path(), &f.id)
+        .arg("verify")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("downgrade rejected"));
 }
 
 #[test]

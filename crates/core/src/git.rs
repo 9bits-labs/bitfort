@@ -308,9 +308,10 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The content of every committed revision of `rel_path` (relative to `repo_dir`), newest
-/// first. The caller has already established [`RepoState::Full`], so every failure here is
-/// anomalous and is surfaced rather than degraded to an empty history.
+/// The content of every committed revision of `rel_path` (relative to `repo_dir`) in the
+/// history of HEAD and of the default branch, newest first. The caller has already established
+/// [`RepoState::Full`], so every failure here is anomalous and is surfaced rather than degraded
+/// to an empty history.
 ///
 /// Two details are load-bearing:
 ///
@@ -323,12 +324,17 @@ pub fn committed_blobs(repo_dir: &Path, rel_path: &str) -> Result<Vec<Vec<u8>>> 
     // Plumbing: `git log` reads the user's `log.*` settings, and `log.follow`, a common one,
     // ends the history at a rename - pushed commits that renamed a decoy onto the roster hid
     // every version before it.
+    //
+    // HEAD's history and the default branch's. HEAD alone let a branch forked before a member
+    // was removed - a pull request checked out to review, say - pass with the older roster. All
+    // refs would let a newer roster waiting on an unmerged branch block the default branch for
+    // every clone that fetched it.
     let pathspec = format!("./{rel_path}");
-    let stdout = git_checked(
-        repo_dir,
-        &["rev-list", "--full-history", "HEAD", "--", &pathspec],
-        "git rev-list",
-    )?;
+    let mut args = vec!["rev-list", "--full-history", "HEAD"];
+    let default = default_branch(repo_dir);
+    args.extend(default);
+    args.extend(["--", &pathspec]);
+    let stdout = git_checked(repo_dir, &args, "git rev-list")?;
     let revisions: Vec<&str> = std::str::from_utf8(&stdout)
         .map_err(|_| Error::Git("git rev-list wrote something other than commit ids".into()))?
         .lines()
@@ -366,6 +372,29 @@ pub fn committed_blobs(repo_dir: &Path, rel_path: &str) -> Result<Vec<Vec<u8>>> 
         }
     }
     Ok(blobs)
+}
+
+/// The remote's default branch (`origin/HEAD`, which `git clone` sets), else a local `main`, else
+/// a local `master` (git's own default name), whichever first names a commit.
+fn default_branch(repo_dir: &Path) -> Option<&'static str> {
+    [
+        "refs/remotes/origin/HEAD",
+        "refs/heads/main",
+        "refs/heads/master",
+    ]
+    .into_iter()
+    .find(|branch| {
+        git(
+            repo_dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{branch}^{{commit}}"),
+            ],
+        )
+        .is_some_and(|out| out.status.success())
+    })
 }
 
 /// The type of the entry `rev`'s tree holds at `rel_path` (`blob`, `tree`, or `commit` for a
@@ -796,6 +825,45 @@ mod tests {
         run_git(repo.path(), &["commit", "-q", "-m", "gitlink"]);
         commit_version(repo.path(), 8);
         assert_eq!(versions(repo.path()), vec![8, 7]);
+    }
+
+    /// A branch forked before the roster moved on is checked against the default branch too: a
+    /// pull request checked out for review must not pass with the older roster.
+    #[test]
+    fn the_default_branch_raises_the_ceiling_of_an_older_branch() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        commit_version(repo.path(), 1);
+        let first = rev(repo.path(), "HEAD");
+        commit_version(repo.path(), 2);
+        run_git(repo.path(), &["checkout", "-q", "-b", "old", &first]);
+        assert_eq!(versions(repo.path()).into_iter().max(), Some(2));
+    }
+
+    /// The same with `master`, git's own default branch name, and no remote.
+    #[test]
+    fn a_local_master_counts_as_the_default_branch() {
+        let repo = tempfile::tempdir().unwrap();
+        run_git(repo.path(), &["init", "-q", "-b", "master"]);
+        run_git(repo.path(), &["config", "user.email", "t@example.com"]);
+        run_git(repo.path(), &["config", "user.name", "test"]);
+        commit_version(repo.path(), 1);
+        let first = rev(repo.path(), "HEAD");
+        commit_version(repo.path(), 2);
+        run_git(repo.path(), &["checkout", "-q", "-b", "old", &first]);
+        assert_eq!(versions(repo.path()).into_iter().max(), Some(2));
+    }
+
+    /// A newer roster waiting on an unmerged branch does not raise the default branch's ceiling.
+    #[test]
+    fn an_unmerged_branch_does_not_raise_the_ceiling_of_main() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        commit_version(repo.path(), 1);
+        run_git(repo.path(), &["checkout", "-q", "-b", "feature"]);
+        commit_version(repo.path(), 2);
+        run_git(repo.path(), &["checkout", "-q", "main"]);
+        assert_eq!(versions(repo.path()).into_iter().max(), Some(1));
     }
 
     #[test]

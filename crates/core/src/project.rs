@@ -3,12 +3,14 @@
 //! "verify the signed roster before re-encrypting" invariant lives, so no front end
 //! can re-derive it differently.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::chain::Chain;
 use crate::config::Config;
+use crate::dotenv;
 use crate::error::{Error, Result};
 use crate::git;
 use crate::identity::Identity;
@@ -121,6 +123,7 @@ const CONFIG_FILE: &str = "config.toml";
 const ROSTER_FILE: &str = "keys.json";
 const CHAIN_FILE: &str = "chain.json";
 const VAULT_FILE: &str = "vault.enc";
+const SCAN_IGNORE_FILE: &str = "scan-ignore";
 
 /// A file written to a staging path and fsynced, waiting for the `rename` that publishes it.
 ///
@@ -327,6 +330,23 @@ fn relativize_under_root(root: &Path, target: &Path) -> Result<String> {
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(parts.join("/"))
+}
+
+/// What [`Project::install_pre_commit_hook`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HookInstall {
+    /// It wrote the hook at this path.
+    Installed(PathBuf),
+    /// The hook at this path is already the one it writes.
+    AlreadyInstalled(PathBuf),
+    /// The hook at this path carries the marker, so an earlier install wrote it, but its text
+    /// differs: another command, or an edit. Nothing was written.
+    Outdated(PathBuf),
+    /// Another hook is at this path. Nothing was written.
+    Occupied(PathBuf),
+    /// `core.hooksPath` is set to this value, so git runs no hook from `.git/hooks`. Nothing
+    /// was written.
+    HooksPathSet(String),
 }
 
 /// What [`Project::load_vault_conflict`] found in git's index for a conflicted vault.
@@ -631,6 +651,37 @@ impl Project {
             || self.chain_path(env).exists()
     }
 
+    /// Every environment with files on disk, sorted, whatever `config.toml` lists. A plain
+    /// file in `environments/` is skipped. A directory whose name is not an environment name
+    /// is an error: renaming a directory must not take an environment out of a check that
+    /// walks this list.
+    pub fn environments_on_disk(&self) -> Result<Vec<String>> {
+        let dir = self.bitfort_dir().join(ENVIRONMENTS);
+        let entries = std::fs::read_dir(&dir).map_err(|e| Error::file("read", &dir, e))?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::file("read", &dir, e))?;
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name
+                .to_str()
+                .filter(|n| crate::config::is_valid_env_name(n))
+                .ok_or_else(|| {
+                    Error::Project(format!(
+                        "{} is not an environment name; rename or remove it",
+                        dotenv::quoted_path(&entry.path())
+                    ))
+                })?;
+            if self.environment_exists(name) {
+                names.push(name.to_string());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
     /// Load and parse `config.toml`.
     pub fn load_config(&self) -> Result<Config> {
         let path = self.config_path();
@@ -777,8 +828,8 @@ impl Project {
 
     /// The canonicalized git work-tree root containing this project, or `None` when it is not
     /// inside one. Canonicalized here because [`relativize_under_root`] requires it and each
-    /// caller would otherwise have to remember: three do, and each keeps its own policy for
-    /// `None` - two report an error, and [`Self::load_vault_conflict`] reports
+    /// caller would otherwise have to remember. Each caller keeps its own policy for `None`:
+    /// [`Self::require_git_root`] reports an error, and [`Self::load_vault_conflict`] reports
     /// [`VaultConflict::NoRepository`].
     fn git_root(&self) -> Option<PathBuf> {
         let root = git::repo_root(&self.root)?;
@@ -804,15 +855,127 @@ impl Project {
     /// gets both the trust anchor and the dotenv guard. It commits only those paths, so
     /// unrelated staged work is left alone, and errs outside a git work tree.
     pub fn commit_init(&self, message: &str) -> Result<()> {
-        let Some(root) = self.git_root() else {
-            return Err(Error::Git("not inside a git repository".into()));
-        };
+        let root = self.require_git_root("committing the project")?;
         let rels = [self.bitfort_dir(), self.root.join(".gitignore")]
             .iter()
             .map(|t| relativize_under_root(&root, t))
             .collect::<Result<Vec<_>>>()?;
         let specs = rels.iter().map(String::as_str).collect::<Vec<_>>();
         git::stage_and_commit(&root, &specs, message)
+    }
+
+    /// The git work-tree root, or an error naming `what` needs one.
+    fn require_git_root(&self, what: &str) -> Result<PathBuf> {
+        self.git_root()
+            .ok_or_else(|| Error::Git(format!("not inside a git repository, which {what} needs")))
+    }
+
+    /// Path to the list of keys `scan` does not look for (`.bitfort/scan-ignore`).
+    pub fn scan_ignore_path(&self) -> PathBuf {
+        self.bitfort_dir().join(SCAN_IGNORE_FILE)
+    }
+
+    /// The keys listed in `.bitfort/scan-ignore`, one name on each line. A blank line and a line
+    /// that starts with `#` are skipped, and an absent file is an empty list. A line that is not
+    /// an environment variable name is an error rather than a line skipped, because it is
+    /// probably a key the user meant to name. The error gives the line's number, not the line,
+    /// which may be a `.env` line pasted by mistake (invariant 6).
+    pub fn load_scan_ignore(&self) -> Result<BTreeSet<String>> {
+        let path = self.scan_ignore_path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+            Err(e) => return Err(Error::file("read", &path, e)),
+        };
+        let mut keys = BTreeSet::new();
+        for (number, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if !dotenv::is_valid_key(line) {
+                return Err(Error::Config(format!(
+                    "{} line {}: not an environment variable name (the line is withheld: it \
+                     may be secret material)",
+                    dotenv::quoted_path(&path),
+                    number + 1,
+                )));
+            }
+            keys.insert(line.to_string());
+        }
+        Ok(keys)
+    }
+
+    /// The files the index adds or changes, listed for [`git::Staged::read`].
+    ///
+    /// In a pre-commit hook that is the index git names in `GIT_INDEX_FILE`: `git commit -a`
+    /// and `git commit <path>` stage into a temporary one, and the repository's own index
+    /// misses exactly the files that commit adds. Read here rather than by each front end, so
+    /// none can scan the wrong index. A relative path is relative to the directory git runs the
+    /// hook in, which is this process's.
+    pub fn staged_files(&self) -> Result<git::Staged> {
+        let index = std::env::var_os("GIT_INDEX_FILE")
+            .filter(|path| !path.is_empty())
+            .map(std::path::absolute)
+            .transpose()
+            .map_err(|e| Error::Git(format!("cannot resolve GIT_INDEX_FILE: {e}")))?;
+        git::staged(
+            &self.require_git_root("scanning staged files")?,
+            index.as_deref(),
+        )
+    }
+
+    /// This project's directory relative to the git work-tree root, `/`-separated, and empty
+    /// at the root. Git runs a hook from the root, so a hook for a project below it has to
+    /// name the project.
+    pub fn dir_in_work_tree(&self) -> Result<String> {
+        relativize_under_root(&self.require_git_root("a pre-commit hook")?, &self.root)
+    }
+
+    /// Write `script` as the pre-commit hook. It never changes an existing file: an existing
+    /// hook, or a `core.hooksPath` that a hook manager owns, is reported and left as it is.
+    /// `marker` is text every script the front end writes contains, which tells its own older
+    /// hook from somebody else's.
+    pub fn install_pre_commit_hook(&self, script: &str, marker: &str) -> Result<HookInstall> {
+        let root = self.require_git_root("a pre-commit hook")?;
+        if let Some(setting) = git::hooks_path_setting(&root)? {
+            return Ok(HookInstall::HooksPathSet(setting));
+        }
+        let hook = git::hook_path(&root, "pre-commit")?;
+        match std::fs::read(&hook) {
+            Ok(existing) if existing == script.as_bytes() => {
+                return Ok(HookInstall::AlreadyInstalled(hook))
+            }
+            Ok(existing) if memchr::memmem::find(&existing, marker.as_bytes()).is_some() => {
+                return Ok(HookInstall::Outdated(hook))
+            }
+            Ok(_) => return Ok(HookInstall::Occupied(hook)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::file("read", &hook, e)),
+        }
+
+        if let Some(dir) = hook.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| Error::file("create", dir, e))?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        // `create_new` also refuses a symlink, dangling or not, so the write cannot land in a
+        // file the link points at.
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o755);
+        }
+        let mut file = match options.open(&hook) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Ok(HookInstall::Occupied(hook))
+            }
+            Err(e) => return Err(Error::file("create", &hook, e)),
+        };
+        file.write_all(script.as_bytes())
+            .map_err(|e| Error::file("write", &hook, e))?;
+        Ok(HookInstall::Installed(hook))
     }
 
     /// The anti-rollback ceiling for this environment, and whether Git could supply one.
@@ -1829,6 +1992,179 @@ mod tests {
         assert!(!path.exists());
     }
 
+    const MARKER: &str = "# written by a test";
+    const HOOK: &str = "#!/bin/sh\n# written by a test\nexec bitfort scan --staged\n";
+
+    /// A project at `sub` (or at the root when `sub` is empty) inside a new git repository.
+    fn project_in_repo(sub: &str) -> (tempfile::TempDir, Project) {
+        let repo = tempfile::tempdir().unwrap();
+        git_init(repo.path());
+        let root = repo.path().join(sub);
+        std::fs::create_dir_all(&root).unwrap();
+        let project = Project::init(&root, &dev_config("anchor")).unwrap();
+        (repo, project)
+    }
+
+    #[test]
+    fn scan_ignore_lists_names_and_skips_blanks_and_comments() {
+        let (_dir, project, _) = init_project();
+        assert!(project.load_scan_ignore().unwrap().is_empty());
+
+        std::fs::write(
+            project.scan_ignore_path(),
+            "# config, not secrets\nNODE_ENV\n\n  PORT  \nNODE_ENV\n",
+        )
+        .unwrap();
+        assert_eq!(
+            project.load_scan_ignore().unwrap(),
+            BTreeSet::from(["NODE_ENV".to_string(), "PORT".to_string()])
+        );
+    }
+
+    #[test]
+    fn scan_ignore_refuses_a_line_that_is_not_a_name() {
+        let (_dir, project, _) = init_project();
+        // A `.env` line pasted by mistake: the error names the line by number only.
+        std::fs::write(
+            project.scan_ignore_path(),
+            "NODE_ENV\nAPI_KEY=sk_live_1234\n",
+        )
+        .unwrap();
+        let err = project.load_scan_ignore().unwrap_err().to_string();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(
+            !err.contains("API_KEY") && !err.contains("sk_live"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn dir_in_work_tree_is_empty_at_the_root() {
+        let (_repo, project) = project_in_repo("");
+        assert_eq!(project.dir_in_work_tree().unwrap(), "");
+        let (_repo, project) = project_in_repo("apps/web");
+        assert_eq!(project.dir_in_work_tree().unwrap(), "apps/web");
+    }
+
+    #[test]
+    fn hook_and_staged_files_outside_a_repository_are_errors() {
+        let (_dir, project, _) = init_project();
+        assert!(project.dir_in_work_tree().is_err());
+        assert!(project.install_pre_commit_hook(HOOK, MARKER).is_err());
+        assert!(project.staged_files().is_err());
+    }
+
+    #[test]
+    fn install_pre_commit_hook_writes_once_and_then_reports_it() {
+        let (repo, project) = project_in_repo("");
+        let hook = repo.path().join(".git/hooks/pre-commit");
+        let installed = project.install_pre_commit_hook(HOOK, MARKER).unwrap();
+        assert!(
+            matches!(&installed, HookInstall::Installed(p) if p.ends_with(".git/hooks/pre-commit"))
+        );
+        assert_eq!(std::fs::read_to_string(&hook).unwrap(), HOOK);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&hook).unwrap().permissions().mode();
+            assert_eq!(mode & 0o100, 0o100, "the hook is not executable: {mode:o}");
+        }
+        assert!(matches!(
+            project.install_pre_commit_hook(HOOK, MARKER).unwrap(),
+            HookInstall::AlreadyInstalled(_)
+        ));
+    }
+
+    #[test]
+    fn install_pre_commit_hook_reports_its_own_older_hook() {
+        let (repo, project) = project_in_repo("");
+        let hook = repo.path().join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let older = "#!/bin/sh\n# written by a test\nexec bitfort scan --staged --dir 'old'\n";
+        std::fs::write(&hook, older).unwrap();
+        assert!(matches!(
+            project.install_pre_commit_hook(HOOK, MARKER).unwrap(),
+            HookInstall::Outdated(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&hook).unwrap(), older);
+    }
+
+    #[test]
+    fn install_pre_commit_hook_leaves_another_hook_as_it_is() {
+        let (repo, project) = project_in_repo("");
+        let hook = repo.path().join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nmake lint\n").unwrap();
+        assert!(matches!(
+            project.install_pre_commit_hook(HOOK, MARKER).unwrap(),
+            HookInstall::Occupied(_)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&hook).unwrap(),
+            "#!/bin/sh\nmake lint\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_pre_commit_hook_does_not_write_through_a_symlink() {
+        let (repo, project) = project_in_repo("");
+        let hook = repo.path().join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let target = repo.path().join("elsewhere");
+        std::os::unix::fs::symlink(&target, &hook).unwrap();
+        assert!(matches!(
+            project.install_pre_commit_hook(HOOK, MARKER).unwrap(),
+            HookInstall::Occupied(_)
+        ));
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn install_pre_commit_hook_leaves_a_hooks_path_to_its_manager() {
+        let (repo, project) = project_in_repo("");
+        run_git(repo.path(), &["config", "core.hooksPath", ".husky"]);
+        assert_eq!(
+            project.install_pre_commit_hook(HOOK, MARKER).unwrap(),
+            HookInstall::HooksPathSet(".husky".into())
+        );
+        assert!(!repo.path().join(".husky").exists());
+        assert!(!repo.path().join(".git/hooks/pre-commit").exists());
+    }
+
+    /// Only an absent list is an empty one. A list that is there and cannot be read is an error.
+    #[test]
+    fn scan_ignore_that_cannot_be_read_is_an_error() {
+        let (_dir, project, _) = init_project();
+        std::fs::create_dir(project.scan_ignore_path()).unwrap();
+        assert!(project.load_scan_ignore().is_err());
+    }
+
+    #[test]
+    fn install_pre_commit_hook_refuses_a_hook_it_cannot_read() {
+        let (repo, project) = project_in_repo("");
+        std::fs::create_dir_all(repo.path().join(".git/hooks/pre-commit")).unwrap();
+        assert!(project.install_pre_commit_hook(HOOK, MARKER).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_pre_commit_hook_reports_a_hooks_directory_it_cannot_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let (repo, project) = project_in_repo("");
+        let hooks = repo.path().join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root writes through the mode, so the case cannot be made there.
+        let writable = std::fs::write(hooks.join("probe"), "").is_ok();
+        let result = project.install_pre_commit_hook(HOOK, MARKER);
+        std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !writable {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("cannot create"), "{err}");
+        }
+    }
+
     /// An ancestor written before bob joined is not addressed to him, and the roster now lists
     /// him. That is history, not tampering: the merge degrades instead of stopping.
     #[test]
@@ -1859,5 +2195,23 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(base, MergeBase::Unusable(_)), "{base:?}");
+    }
+
+    #[test]
+    fn environments_on_disk_lists_what_config_does_not() {
+        let (_dir, project, _id) = init_project();
+        let envs = project.bitfort_dir().join(ENVIRONMENTS);
+        std::fs::write(envs.join(".DS_Store"), "").unwrap();
+        std::fs::create_dir(envs.join("empty")).unwrap();
+        std::fs::create_dir(envs.join("production")).unwrap();
+        std::fs::write(project.roster_path("production"), "{}").unwrap();
+        assert_eq!(
+            project.environments_on_disk().unwrap(),
+            ["development", "production"]
+        );
+
+        std::fs::create_dir(envs.join("prod uction")).unwrap();
+        let err = project.environments_on_disk().unwrap_err().to_string();
+        assert!(err.contains("prod uction"), "{err}");
     }
 }

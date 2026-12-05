@@ -39,6 +39,8 @@ const OPENS_NO_ENVIRONMENT: &[&str] = &[
     "anchor",
     "completions",
     "man",
+    // Writes a git hook. The `scan` it runs has its own row.
+    "hook install",
 ];
 
 /// Cells where the command accepts the tamper on purpose.
@@ -106,6 +108,8 @@ fn cases(invite: &str) -> Vec<Case> {
         case("get", RosterAndVault, Refuse, &["get", "API_KEY"]),
         case("list", RosterAndVault, Refuse, &["list"]),
         case("export", RosterAndVault, Refuse, &["export"]),
+        // Reads every environment; `base` stages a file so it has something to scan.
+        case("scan", RosterAndVault, Refuse, &["scan", "--staged"]),
         case("set", RosterAndVault, Refuse, &["set", "NEW_KEY=new-value"]),
         case(
             "unset",
@@ -386,6 +390,9 @@ fn base() -> Base {
         bf(f.dir.path(), &f.id).args(&args).assert().success();
     }
     git_commit_all(f.dir.path(), "v2");
+    // Staged, not committed: `scan --staged` decrypts nothing when nothing is staged.
+    fs::write(f.dir.path().join("notes.txt"), "no secret here\n").unwrap();
+    git(f.dir.path(), &["add", "notes.txt"]);
     // Gitignored by `init`, like the file a real migration starts from.
     fs::write(
         f.dir.path().join(".env.import"),

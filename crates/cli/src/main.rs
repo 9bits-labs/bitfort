@@ -104,8 +104,8 @@ struct Cli {
 
     /// Emit machine-readable JSON instead of human text.
     ///
-    /// Honored by status, list, verify, anchor, member list, env list, identity new and member
-    /// add --agent. Other commands keep their text output. Under --json no command asks a
+    /// Honored by status, list, verify, anchor, member list, env list, identity new, member add
+    /// --agent and scan. Other commands keep their text output. Under --json no command asks a
     /// question: a confirmation needs --yes, and init takes its defaults. The terminal guards on
     /// export, identity new and member add --agent still refuse a terminal. Errors become
     /// `{"error": .., "try": ..}` on stderr, except argument errors.
@@ -183,6 +183,15 @@ enum IdentityCommand {
         #[arg(long)]
         force: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum HookCommand {
+    /// Write a pre-commit hook that runs `bitfort scan --staged`.
+    ///
+    /// Refuses when a pre-commit hook exists or `core.hooksPath` is set, and prints the line to
+    /// add to that hook instead.
+    Install,
 }
 
 #[derive(Subcommand)]
@@ -278,6 +287,22 @@ enum Command {
         #[arg(long)]
         theirs: bool,
     },
+    /// Find vault values in staged files; names the key and file, never the value.
+    ///
+    /// Matches the exact bytes of each value in every environment this identity can open (or
+    /// in --env). A transformed copy, such as base64, is not found. Values shorter than 8 bytes
+    /// and the keys listed in .bitfort/scan-ignore are not matched. Exits 1 when it finds one, and
+    /// 2 when it cannot scan.
+    Scan {
+        /// Scan the files staged for the next commit.
+        #[arg(long, required = true)]
+        staged: bool,
+    },
+    /// Manage the git hook that runs `scan --staged` before each commit.
+    Hook {
+        #[command(subcommand)]
+        action: HookCommand,
+    },
     /// Decrypt secrets, inject them into a child process, and run it.
     Run {
         /// Start from a minimal environment instead of inheriting the parent's.
@@ -319,6 +344,12 @@ fn main() -> ExitCode {
     let env = cli.env.clone();
     let yes = cli.yes;
     let ui = ui::Ui::detect(cli.json, cli.quiet);
+    // `scan` keeps exit 1 for "found a value", so a script can tell a finding from a failure.
+    let failure = if matches!(cli.command, Command::Scan { .. }) {
+        2
+    } else {
+        1
+    };
 
     let result = match cli.command {
         Command::Status => commands::status(&ui, start.as_deref(), env.as_deref()).map(|_| 0),
@@ -387,6 +418,10 @@ fn main() -> ExitCode {
                 .or(theirs.then_some(commands::Side::Theirs));
             commands::resolve(start.as_deref(), env.as_deref(), side).map(|_| 0)
         }
+        Command::Scan { .. } => commands::scan(&ui, start.as_deref(), env.as_deref()),
+        Command::Hook { action } => match action {
+            HookCommand::Install => commands::hook_install(&ui, start.as_deref()).map(|_| 0),
+        },
         Command::Run { clean, command } => {
             commands::run(start.as_deref(), env.as_deref(), clean, &command)
         }
@@ -411,7 +446,7 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
             ui.report(&e);
-            ExitCode::FAILURE
+            ExitCode::from(failure)
         }
     }
 }

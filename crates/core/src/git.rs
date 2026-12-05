@@ -86,7 +86,14 @@ fn git(repo_dir: &Path, args: &[&str]) -> Option<Output> {
 /// Run a git query that must succeed, mapping both "git did not run" and "git failed" to an
 /// error. Used everywhere the alternative would be to silently under-report.
 fn git_checked(repo_dir: &Path, args: &[&str], what: &str) -> Result<Vec<u8>> {
-    let out = git(repo_dir, args).ok_or_else(|| Error::Git(format!("{what}: git did not run")))?;
+    checked(git_command(repo_dir).args(args), what)
+}
+
+/// [`git_checked`] for a command the caller has built, such as one with an index file set.
+fn checked(cmd: &mut Command, what: &str) -> Result<Vec<u8>> {
+    let out = cmd
+        .output()
+        .map_err(|_| Error::Git(format!("{what}: git did not run")))?;
     if !out.status.success() {
         return Err(Error::Git(format!(
             "{what}: {}",
@@ -343,6 +350,192 @@ pub fn unmerged_stages(repo_dir: &Path, rel_path: &str) -> Result<[Option<Vec<u8
     let mut stages = stages.into_iter();
     let mut next = || stages.next().flatten();
     Ok([next(), next(), next()])
+}
+
+/// The files the index adds or changes, listed but not read yet. Listing is cheap, so a caller
+/// can learn that nothing is staged before it decrypts anything.
+pub struct Staged {
+    repo_dir: PathBuf,
+    /// Each path relative to the work-tree root, as git wrote it (bytes: it need not be
+    /// UTF-8), with the object id staged for it.
+    entries: Vec<(Vec<u8>, String)>,
+}
+
+impl Staged {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Hand each file's path and staged content to `visit`, one file at a time, so only one
+    /// file's content is in memory.
+    pub fn read(&self, mut visit: impl FnMut(&[u8], &[u8])) -> Result<()> {
+        let ids: Vec<String> = self.entries.iter().map(|(_, id)| id.clone()).collect();
+        let mut entries = self.entries.iter();
+        cat_file_each(&self.repo_dir, &ids, |content| {
+            // One answer for each id, in order: `read_batch` refuses any other count.
+            let Some((path, id)) = entries.next() else {
+                return Err(Error::Git(
+                    "git cat-file answered more than it was asked".into(),
+                ));
+            };
+            let content =
+                content.ok_or_else(|| Error::Git(format!("the staged object {id} is missing")))?;
+            visit(path, &content);
+            Ok(())
+        })
+    }
+}
+
+/// The files `index` adds or changes against `HEAD`: on a branch with no commit yet, every file
+/// the index holds. A deletion is left out, because it adds no bytes, and so is a submodule,
+/// whose entry is a commit in another repository.
+///
+/// `index` is the index file to read, or `None` for the repository's own. A pre-commit hook
+/// needs it: `git commit -a` and `git commit <path>` stage into a temporary index and name it
+/// in `GIT_INDEX_FILE`, which [`git_command`] strips. Reading the repository's own index there
+/// would miss exactly the files that commit adds. Git puts that index inside the repository's
+/// git directory, and an index from anywhere else is refused: one from another repository
+/// would be compared with this one's `HEAD`, and one with no changes against it reads as
+/// nothing staged. The check is on location only: another file inside the git directory, such
+/// as a submodule's index under `modules/`, passes. Git sets the variable for a hook itself, so
+/// that needs control of the hook's environment.
+pub fn staged(repo_dir: &Path, index: Option<&Path>) -> Result<Staged> {
+    if let Some(index) = index {
+        let git_dir = git_checked(
+            repo_dir,
+            &["rev-parse", "--absolute-git-dir"],
+            "git rev-parse",
+        )?;
+        let git_dir = PathBuf::from(String::from_utf8_lossy(&git_dir).trim_end_matches('\n'));
+        let resolve = |path: &Path| {
+            path.canonicalize().map_err(|e| {
+                Error::Git(format!(
+                    "cannot resolve {}: {e}",
+                    crate::dotenv::quoted_path(path)
+                ))
+            })
+        };
+        if !resolve(index)?.starts_with(resolve(&git_dir)?) {
+            return Err(Error::Git(format!(
+                "GIT_INDEX_FILE names {}, which is not in this repository's git directory {}; \
+                 refusing to read another repository's index",
+                crate::dotenv::quoted_path(index),
+                crate::dotenv::quoted_path(&git_dir)
+            )));
+        }
+    }
+    // A `HEAD` that does not resolve, for any reason, compares against the empty tree. That
+    // lists every staged file, which scans more and never less.
+    let has_head = git(
+        repo_dir,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    )
+    .is_some_and(|out| out.status.success());
+    let base = if has_head {
+        "HEAD".to_string()
+    } else {
+        // The empty tree's id depends on the repository's hash function, so git computes it.
+        let id = git_checked(
+            repo_dir,
+            &["hash-object", "-t", "tree", "--stdin"],
+            "git hash-object",
+        )?;
+        String::from_utf8_lossy(&id).trim().to_string()
+    };
+
+    // Plumbing rather than `git diff`, which reads the user's diff configuration. `-z` writes
+    // each path verbatim, with no quoting to undo.
+    let mut cmd = git_command(repo_dir);
+    cmd.args([
+        "diff-index",
+        "--cached",
+        "-z",
+        "--no-renames",
+        "--diff-filter=AMT",
+        &base,
+        "--",
+    ]);
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
+    Ok(Staged {
+        repo_dir: repo_dir.to_path_buf(),
+        entries: parse_diff_index(&checked(&mut cmd, "git diff-index")?)?,
+    })
+}
+
+/// Parse `git diff-index -z` output into each path and the object id staged for it, leaving out
+/// submodules. A record is `:<old mode> <new mode> <old id> <new id> <status>` and the path,
+/// each ended by a NUL. Anything else is an error: a record skipped here is a file not scanned.
+fn parse_diff_index(raw: &[u8]) -> Result<Vec<(Vec<u8>, String)>> {
+    const SUBMODULE: &str = "160000";
+    let malformed = || Error::Git("git diff-index wrote a record this build cannot read".into());
+    let mut fields = raw.split(|b| *b == 0);
+    let mut entries = Vec::new();
+    while let Some(meta) = fields.next() {
+        if meta.is_empty() {
+            // The NUL that ends the last record leaves one empty field.
+            break;
+        }
+        let path = fields
+            .next()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(malformed)?;
+        let meta = std::str::from_utf8(meta).map_err(|_| malformed())?;
+        let parts: Vec<&str> = meta
+            .strip_prefix(':')
+            .ok_or_else(malformed)?
+            .split(' ')
+            .collect();
+        let [_, new_mode, _, new_id, _] = parts[..] else {
+            return Err(malformed());
+        };
+        if new_mode != SUBMODULE {
+            entries.push((path.to_vec(), new_id.to_string()));
+        }
+    }
+    if fields.next().is_some() {
+        return Err(malformed());
+    }
+    Ok(entries)
+}
+
+/// The value of `core.hooksPath`, when it is set. A hook manager such as husky sets it, and
+/// git then runs no hook from `.git/hooks`.
+pub fn hooks_path_setting(repo_dir: &Path) -> Result<Option<String>> {
+    let out = git(repo_dir, &["config", "--get", "core.hooksPath"])
+        .ok_or_else(|| Error::Git("git config: git did not run".into()))?;
+    match out.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )),
+        // `git config --get` exits 1 for a key that is not set.
+        Some(1) => Ok(None),
+        _ => Err(Error::Git(format!(
+            "git config: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))),
+    }
+}
+
+/// The file git runs as the hook `name`: in `.git/hooks`, or in the common directory's when
+/// `repo_dir` is a linked worktree.
+pub fn hook_path(repo_dir: &Path, name: &str) -> Result<PathBuf> {
+    let out = git_checked(
+        repo_dir,
+        &["rev-parse", "--git-path", &format!("hooks/{name}")],
+        "git rev-parse",
+    )?;
+    // A path that is not UTF-8 is refused rather than read lossily, which would name a
+    // different file to write.
+    let path = String::from_utf8(out)
+        .map_err(|_| Error::Git("the git hooks directory is not a UTF-8 path".into()))?;
+    // Relative to `repo_dir` unless git wrote it absolute, which `join` keeps as it is.
+    Ok(repo_dir.join(path.trim_end_matches('\n')))
 }
 
 /// Initialize a git repository at `dir` (`git init`). Used by the `init` wizard when the
@@ -838,5 +1031,173 @@ mod tests {
         .unwrap_err();
         assert_eq!(seen, 1);
         assert!(err.to_string().contains("stop"), "{err}");
+    }
+
+    /// `(path, content)` of each staged file, as text.
+    fn staged_text(dir: &Path, index: Option<&Path>) -> Vec<(String, String)> {
+        let mut files = Vec::new();
+        staged(dir, index)
+            .unwrap()
+            .read(|path, content| {
+                files.push((
+                    String::from_utf8(path.to_vec()).unwrap(),
+                    String::from_utf8(content.to_vec()).unwrap(),
+                ))
+            })
+            .unwrap();
+        files
+    }
+
+    fn commit_all(dir: &Path) {
+        run_git(dir, &["add", "-A"]);
+        run_git(dir, &["commit", "-q", "-m", "c"]);
+    }
+
+    #[test]
+    fn staged_files_on_an_unborn_branch_are_every_file_in_the_index() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        fs::write(repo.path().join("a.txt"), "alpha").unwrap();
+        fs::write(repo.path().join("untracked.txt"), "not staged").unwrap();
+        run_git(repo.path(), &["add", "a.txt"]);
+        assert_eq!(
+            staged_text(repo.path(), None),
+            [("a.txt".to_string(), "alpha".to_string())]
+        );
+    }
+
+    #[test]
+    fn staged_files_are_the_added_and_changed_files_with_their_staged_content() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        for name in ["same.txt", "changed.txt", "deleted.txt", "renamed.txt"] {
+            fs::write(repo.path().join(name), name).unwrap();
+        }
+        commit_all(repo.path());
+
+        fs::write(repo.path().join("changed.txt"), "staged").unwrap();
+        fs::write(repo.path().join("added.txt"), "new").unwrap();
+        run_git(repo.path(), &["add", "changed.txt", "added.txt"]);
+        // Changed again after staging: the scan reads what the commit would hold.
+        fs::write(repo.path().join("changed.txt"), "work tree only").unwrap();
+        run_git(repo.path(), &["rm", "-q", "deleted.txt"]);
+        run_git(repo.path(), &["mv", "renamed.txt", "moved.txt"]);
+
+        assert_eq!(staged(repo.path(), None).unwrap().len(), 3);
+        assert_eq!(
+            staged_text(repo.path(), None),
+            [
+                ("added.txt".to_string(), "new".to_string()),
+                ("changed.txt".to_string(), "staged".to_string()),
+                ("moved.txt".to_string(), "renamed.txt".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn staged_files_read_the_index_they_are_given() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        fs::write(repo.path().join("a.txt"), "a").unwrap();
+        commit_all(repo.path());
+
+        // What `git commit -a` does: stage into another index and name it in GIT_INDEX_FILE.
+        let other = repo.path().join(".git").join("other-index");
+        fs::copy(repo.path().join(".git").join("index"), &other).unwrap();
+        fs::write(repo.path().join("a.txt"), "only in the other index").unwrap();
+        let ok = git_command(repo.path())
+            .args(["add", "a.txt"])
+            .env("GIT_INDEX_FILE", &other)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+
+        assert!(staged_text(repo.path(), None).is_empty());
+        assert_eq!(
+            staged_text(repo.path(), Some(&other)),
+            [("a.txt".to_string(), "only in the other index".to_string())]
+        );
+    }
+
+    /// An index from another repository, compared with this one's `HEAD`, would make its own
+    /// staged files invisible.
+    #[test]
+    fn staged_files_refuse_an_index_outside_the_git_directory() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        let other = tempfile::tempdir().unwrap();
+        init_at(other.path());
+        fs::write(other.path().join("a.txt"), "a").unwrap();
+        run_git(other.path(), &["add", "a.txt"]);
+
+        let err = staged(repo.path(), Some(&other.path().join(".git/index")))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("another repository's index"), "{err}");
+    }
+
+    #[test]
+    fn staged_files_keep_a_path_byte_for_byte() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        let name = "tab\tand \"quote\".txt";
+        fs::write(repo.path().join(name), "x").unwrap();
+        run_git(repo.path(), &["add", "--", name]);
+        assert_eq!(
+            staged_text(repo.path(), None),
+            [(name.to_string(), "x".to_string())]
+        );
+    }
+
+    #[test]
+    fn staged_files_outside_a_repository_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(staged(dir.path(), None).is_err());
+    }
+
+    #[test]
+    fn parse_diff_index_reads_records_and_leaves_out_submodules() {
+        let raw = b":000000 100644 0000 aaaa A\0new.txt\0\
+                    :160000 160000 bbbb cccc M\0vendor/lib\0\
+                    :100644 100755 dddd eeee M\0run.sh\0";
+        assert_eq!(
+            parse_diff_index(raw).unwrap(),
+            [
+                (b"new.txt".to_vec(), "aaaa".to_string()),
+                (b"run.sh".to_vec(), "eeee".to_string()),
+            ]
+        );
+        assert!(parse_diff_index(b"").unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_diff_index_refuses_what_it_cannot_read() {
+        for raw in [
+            &b":100644 100644 aaaa bbbb M\0"[..],
+            b":100644 100644 aaaa M\0a.txt\0",
+            b"100644 100644 aaaa bbbb M\0a.txt\0",
+            b":100644 100644 aaaa bbbb M\0a.txt\0\0trailing",
+        ] {
+            assert!(parse_diff_index(raw).is_err(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn hook_path_and_hooks_path_setting() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        assert_eq!(
+            hook_path(repo.path(), "pre-commit").unwrap(),
+            repo.path().join(".git/hooks/pre-commit")
+        );
+        assert_eq!(hooks_path_setting(repo.path()).unwrap(), None);
+
+        run_git(repo.path(), &["config", "core.hooksPath", ".husky"]);
+        assert_eq!(
+            hooks_path_setting(repo.path()).unwrap().as_deref(),
+            Some(".husky")
+        );
     }
 }

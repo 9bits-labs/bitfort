@@ -107,16 +107,20 @@ pub(crate) fn quoted(text: &str) -> String {
 /// character is written as `\xNN`. `to_string_lossy` would write U+FFFD in its place, and the
 /// message would name a file that does not exist.
 pub(crate) fn quoted_path(path: &Path) -> String {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let mut out = String::with_capacity(bytes.len() + 2);
-    out.push('"');
+    format!("\"{}\"", escaped(path.as_os_str().as_encoded_bytes()))
+}
+
+/// The body of [`quoted_path`], for bytes that name something, such as a path git reports, and
+/// that a terminal shows without quotes: every control character, `\` and `"` escaped, and
+/// each byte that is not part of a UTF-8 character written as `\xNN`.
+pub fn escaped(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         escape_into(&mut out, chunk.valid());
         for byte in chunk.invalid() {
             let _ = write!(out, "\\x{byte:02x}");
         }
     }
-    out.push('"');
     out
 }
 
@@ -532,6 +536,16 @@ WITH_HASH=abc#notacomment
         use std::os::unix::ffi::OsStrExt;
         let path = Path::new(std::ffi::OsStr::from_bytes(b"/keys/\xff\xc3\xa9\x1b.key"));
         assert_eq!(quoted_path(path), r#""/keys/\xffé\x1b.key""#);
+    }
+
+    /// The same escapes as [`quoted_path`], with no quotes around them.
+    #[test]
+    fn escaped_writes_a_name_a_terminal_cannot_act_on() {
+        assert_eq!(escaped(b"src/config.ts"), "src/config.ts");
+        assert_eq!(
+            escaped(b"a\x1b[31m\tb\"c\\\xff.txt"),
+            r#"a\x1b[31m\tb\"c\\\xff.txt"#
+        );
     }
 
     #[test]

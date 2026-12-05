@@ -14,7 +14,7 @@ These apply to every command.
 |---|---|
 | `--env <ENV>` | Environment to act on. Defaults to `default_env` in `config.toml`. |
 | `--dir <DIR>` | Directory to start the search for `.bitfort/` from. |
-| `--json` | Machine-readable output. Honored by `status`, `list`, `verify`, `anchor`, `member list`, `env list`, `identity new` and `member add --agent`. Other commands keep their text output. Under `--json` no command asks a question: a confirmation needs `--yes`, and `init` takes its defaults. The terminal guards on `export`, `identity new` and `member add --agent` still refuse a terminal. Errors, except argument errors, become `{"error": .., "try": ..}` on standard error. |
+| `--json` | Machine-readable output. Honored by `status`, `list`, `verify`, `anchor`, `member list`, `env list`, `identity new`, `member add --agent` and `scan`. Other commands keep their text output. Under `--json` no command asks a question: a confirmation needs `--yes`, and `init` takes its defaults. The terminal guards on `export`, `identity new` and `member add --agent` still refuse a terminal. Errors, except argument errors, become `{"error": .., "try": ..}` on standard error. |
 | `-y`, `--yes` | Skip the confirmation on `unset`, `member rm`, and a `set` that overwrites. Required when there is no terminal to answer the prompt. |
 | `-q`, `--quiet` | Drop titles, hints and spacer lines. Keeps facts, data and errors. |
 | `-V`, `--version` | Print the version. |
@@ -139,6 +139,42 @@ The parent's plain-text buffers are wiped after the child starts. `BITFORT_IDENT
 
 On Unix the child gets its own process group and the terminal is handed to it for the duration,
 so one Ctrl-C reaches it once.
+
+## Commits
+
+### `bitfort scan --staged`
+
+Find vault values in the files staged for the next commit. Prints the file, the line and the
+key, never the value. It reads what the commit would hold, not the working tree, one file at a
+time.
+
+It exits 0 when it finds nothing, 1 when it finds a value, and 2 when it cannot scan, for
+example when a roster does not verify or no identity is configured.
+
+It looks in every environment your identity can open, or only in `--env`. That includes an
+environment with files in `.bitfort/environments/` that `config.toml` does not list. An environment whose
+roster does not list you is named and skipped. A roster or vault that does not verify stops the
+scan, and so does a vault your roster entry should open and cannot.
+
+The match is on exact bytes. A base64, URL-encoded or otherwise transformed copy of a value is
+not found. Values shorter than 8 bytes are not matched, and neither are the keys listed in
+`.bitfort/scan-ignore`, one name on each line, for values that are config rather than secrets.
+Each scan prints the keys it did not look for, with the environments of each short value.
+
+`--json` prints one object: `files`, `findings` (each with `path`, `line`, `key` and
+`environments`), `environments`, `not_recipient`, `short_keys` (each with `key` and
+`environments`) and `ignored_keys`.
+
+### `bitfort hook install`
+
+Write a Git pre-commit hook that runs `bitfort scan --staged`. The hook runs `bitfort` from
+`PATH`, or else the binary that installed it, because a Git app started from the macOS Dock
+often has no Homebrew directory on its `PATH`. With neither, it refuses the commit and says why.
+
+When a pre-commit hook already exists, or a hook manager such as husky sets `core.hooksPath`, it
+changes nothing and prints the line to add to that hook. When the existing hook is one that an
+earlier `bitfort hook install` wrote for another command, it says so and asks you to delete it
+first. `git commit --no-verify` skips the hook.
 
 ## Trust
 

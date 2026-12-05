@@ -42,11 +42,20 @@ pub fn with_identity(
 ) -> std::process::Command {
     let mut cmd = std::process::Command::new(program);
     cmd.current_dir(dir);
-    cmd.env("BITFORT_IDENTITY", id.enc_secret().as_str());
-    cmd.env("BITFORT_SIGN_IDENTITY", id.sign_secret().as_str());
-    // Make sure a stray file-based source in the environment can't shadow the pair above.
-    cmd.env_remove("BITFORT_IDENTITY_FILE");
+    identity_env(&mut cmd, id);
     cmd
+}
+
+/// Give `cmd` the identity [`bf`] gives `bitfort`, for a program that runs `bitfort` itself,
+/// such as `git commit` running a hook.
+pub fn identity_env<'a>(
+    cmd: &'a mut std::process::Command,
+    id: &Identity,
+) -> &'a mut std::process::Command {
+    cmd.env("BITFORT_IDENTITY", id.enc_secret().as_str())
+        .env("BITFORT_SIGN_IDENTITY", id.sign_secret().as_str())
+        // Make sure a stray file-based source in the environment can't shadow the pair above.
+        .env_remove("BITFORT_IDENTITY_FILE")
 }
 
 /// Generate a fresh identity and run `bitfort init` in a new temp dir with it.

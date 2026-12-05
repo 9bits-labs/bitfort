@@ -127,6 +127,7 @@ my-project/
 ├── package.json
 └── .bitfort/
     ├── config.toml            # project settings (schema, project_id, environments)
+    ├── scan-ignore            # optional: keys `scan` does not look for (§6)
     └── environments/
         ├── development/
         │   ├── keys.json      # signed roster for this environment (public keys only)
@@ -531,6 +532,8 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 | `bitfort list` | List secret **keys** (never values). |
 | `bitfort run [--clean] -- <cmd> [args...]` | Decrypt in-process, inject into child env, exec, forward signals, propagate exit code. `--clean` starts from a minimal env. |
 | `bitfort export [--format dotenv\|shell\|json] [--force]` | Print decrypted secrets (explicit, for CI bridges). Warns loudly; refuses to print to a terminal without `--force`. |
+| `bitfort scan --staged [--env <name>]` | Find vault values in the files staged for the next commit, by exact bytes, and exit 1 when there is one. Names the file, line and key, never the value. A read path in every environment it can open, or in `--env` alone (see "Scanning staged files" below). |
+| `bitfort hook install` | Write a git pre-commit hook that runs `bitfort scan --staged`. Never edits a hook it did not write; where one exists, or `core.hooksPath` is set, it prints the line to add. |
 | `bitfort env add <name>` | Create a new environment (own roster + vault), rooted at the same trust anchor. Anchor-holder only. |
 | `bitfort env list` | List environments and per-env roster/verification status. |
 | `bitfort member add <invite> [--maintainer] [--name <n>]` / `bitfort member add --agent <name> [--force]` | (maintainer) Add recipient to the target env, bump+sign roster, re-encrypt. With `--agent`, mint the recipient's identity, add it as a plain member, and print its secrets (§7.2). Requires the current roster to be committed. A display name must be printable ASCII (U+0020 to U+007E) of at most 64 characters, so it cannot forge a row in `member list` nor impersonate another member with an invisible character. |
@@ -543,7 +546,7 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 
 Global flags: `--env <name>` (selects environment; default `config.default_env`), `--dir <path>`,
 `--json` (JSON output on `status`, `list`, `verify`, `anchor`, `member list`, `env list` and
-`identity new` and `member add --agent`; other commands keep their text output, no command asks
+`identity new`, `member add --agent` and `scan`; other commands keep their text output, no command asks
 a question under it, and the terminal guards on `export`, `identity new` and `member add --agent`
 still refuse a terminal), `-y`/`--yes` (skip the confirmation on
 destructive commands - `unset`, `member rm`, overwriting `set`; required off an interactive
@@ -598,6 +601,59 @@ on the rest - so `import` reports the line *number* and never the line or the na
 `=`. A value is one physical line: a multi-line secret imports as a double-quoted `\n` escape,
 which is what `export` writes, but one wrapped across real lines in a hand-written `.env` is not
 importable and is added with `bitfort set`.
+
+**Scanning staged files.** `scan --staged` looks for the exact bytes of each decrypted value in
+each file the index adds or changes against `HEAD`, reading the content staged for the commit,
+not the working tree. Deletions add no bytes and submodules are another repository's, so
+neither is read. It is a read path in every environment, or in `--env` alone. Every
+environment means each one with files under `environments/` as well as each one `config.toml`
+lists: that file is tracked and unsigned, so dropping a name from it must not take a vault out
+of the scan, and a directory under `environments/` whose name is not an environment name is an
+error. In each, the roster verifies and the vault authenticates before its values are used,
+and a failure in any of them is an error, because a vault left out is a set of values nobody
+looked for. The one exception
+is an environment where this identity holds no seat, which core reports only when the
+verified roster does not list it (§4.4): its vault holds nothing this user can leak, so it is
+named and skipped. A vault replaced under a listed member is refused, not skipped, or anyone
+who can write `vault.enc` could take the environment out of the scan. With no environment open,
+the command fails. With nothing staged it decrypts nothing, so an empty commit needs no
+identity. It reads one staged file at a time, so its memory follows the largest file, not the
+sum. It exits 0 for nothing found, 1 for a finding, and 2 when it cannot scan, the `grep` and
+`diff` convention, so a script can tell a finding from a failure. Three things are not matched, on
+purpose:
+
+- A value shorter than 8 bytes (`PORT=3000`), whose bytes turn up in ordinary files.
+- A key listed in `.bitfort/scan-ignore`, one name on each line (`#` starts a comment), for a
+  value that is config rather than a secret. A line that is not an environment variable name is
+  an error, since it is probably a key the user meant to name; the error gives the line number
+  and withholds the line, which may be a pasted `.env` line. The file is tracked, so whoever
+  edits it decides what is not looked for, and every scan prints the keys it lists.
+- A transformed copy of a value: base64, URL encoding, a value split across two string
+  literals. The match is on exact bytes, and the public docs say so.
+
+The output names the file, the line and the key, never the value (invariant 6), and a path is
+printed with its control characters escaped. A value held under the same key in two
+environments is one finding that names both.
+
+**The pre-commit hook.** `hook install` writes the file git runs as `pre-commit`
+(`.git/hooks/pre-commit`, or the common directory's in a linked worktree). It runs
+`bitfort scan --staged`, with `--dir` when `.bitfort/` is below the work-tree root, since git
+runs a hook from the root. It takes `bitfort` from `PATH`, else the absolute path of the binary
+that installed it, because a git GUI started from the macOS Dock often lacks the Homebrew
+directory on `PATH`; with neither it refuses the commit and says why. It refuses to install
+when a hook already exists or `core.hooksPath` is set (a hook manager such as husky then owns
+the hooks), and prints the line to add instead; it never changes an existing file. A hook that
+carries its marker comment but differs (another `--dir`, or an edit) is reported as its own
+older hook, to delete first.
+
+`git commit -a` and `git commit <path>` stage into a temporary index and name it in
+`GIT_INDEX_FILE` for the hook. `scan` passes that index to the one git call that reads it,
+`diff-index`. Every other git call clears the variables that redirect git, `GIT_INDEX_FILE`
+among them (`crates/core/src/git.rs`); clearing it here would scan the repository's own index
+and miss exactly the files the commit adds. The index must be inside this repository's git
+directory, where git puts the one it gives a hook; any other is refused, since an index from
+another repository compared with this `HEAD` can read as nothing staged. The hook guards
+against an accident, not against the person committing: `git commit --no-verify` skips it.
 
 ---
 

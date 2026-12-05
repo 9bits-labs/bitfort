@@ -2,6 +2,7 @@
 //! crypto, roster, and project logic lives in the core crate (docs/SPEC.md §9.1), so
 //! this layer only handles argument shaping, prompting, and user-facing output.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::Path;
 
@@ -9,11 +10,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 use zeroize::Zeroizing;
 
-use bitfort_core::project::{MergeBase, VaultConflict, Verified};
+use bitfort_core::project::{HookInstall, MergeBase, VaultConflict, Verified};
 use bitfort_core::vault::{Drift, Provenance, VALUE_SIZE_WARN};
 use bitfort_core::{
-    clock, config, dotenv, keystore, wordlist, Config, Identity, Invite, Member, Role, Roster,
-    Vault,
+    clock, config, dotenv, keystore, scan, wordlist, Config, Identity, Invite, Member, Role,
+    Roster, Vault,
 };
 
 use crate::ui::{outln, Failure, Level, Ui, WRITE_FAILED};
@@ -750,6 +751,257 @@ pub fn run(
     refuse_process_control_vars(&vault, "inject it into the child")?;
 
     crate::run::exec(vault, clean, command)
+}
+
+/// `bitfort scan --staged`: find vault values in the files staged for the next commit, and
+/// exit 1 when there is one (docs/SPEC.md §6). It looks in every environment, or in `--env`
+/// alone, and is a read path in each: the roster verifies and the vault authenticates before
+/// its values are used. A failure in any environment is an error rather than one skipped,
+/// because a vault left out is a set of values not looked for. An environment where this
+/// identity holds no seat is the one exception: its vault holds nothing this user can leak, so
+/// it is named and skipped. Core reports a missing seat only where the roster agrees, so a
+/// vault replaced under a listed member is refused, not skipped. Prints the file, the line and
+/// the key, never the value.
+pub fn scan(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<i32> {
+    let project = discover(start)?;
+    let config = project.load_config()?;
+    let ignore = project.load_scan_ignore()?;
+    let staged = project.staged_files()?;
+
+    let mut matcher = scan::Matcher::default();
+    let (mut checked, mut not_recipient) = (Vec::new(), Vec::new());
+    // A key whose value is too short to match, with the environments where it is.
+    let mut short: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Nothing staged needs no identity, so an empty commit asks for no keychain access.
+    if !staged.is_empty() {
+        // Every environment on disk as well as every one config lists. `config.toml` is tracked
+        // and unsigned, so dropping a name from it must not take that vault out of the scan.
+        let envs = match env {
+            Some(env) => vec![project.resolve_env(Some(env), &config)?],
+            None => {
+                let mut envs = project.environments_on_disk()?;
+                envs.extend(config.environments.iter().cloned());
+                envs.sort();
+                envs.dedup();
+                envs
+            }
+        };
+        let identity = load_identity()?;
+        for env in envs {
+            let verified = verify_or_refuse(&project, &env, "scan staged files")?;
+            let vault = match open_vault(&project, &env, &identity, &verified, Use::Read) {
+                Ok(vault) => vault,
+                Err(e) if matches!(e.downcast_ref(), Some(bitfort_core::Error::NotARecipient)) => {
+                    not_recipient.push(env);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(e.context(format!(
+                        "the '{env}' vault did not open; refusing to scan staged files"
+                    )))
+                }
+            };
+            for key in matcher.add_vault(&env, &vault, &ignore) {
+                short.entry(key).or_default().push(env.clone());
+            }
+            checked.push(env);
+        }
+        if checked.is_empty() {
+            return Err(Failure::hinted(
+                "this identity is not a recipient of any environment\nThere are no values to \
+                 look for. A maintainer adds you with the invite that keygen prints.",
+                "bitfort keygen",
+            ));
+        }
+    }
+
+    // One file's content at a time: only the findings are kept.
+    let mut findings = Vec::new();
+    staged.read(|path, content| {
+        findings.extend(
+            matcher
+                .find(content)
+                .into_iter()
+                .map(|hit| (path.to_vec(), hit)),
+        )
+    })?;
+    let code = i32::from(!findings.is_empty());
+
+    if ui.json() {
+        // The path as it is on disk: JSON escapes control characters itself. Only bytes that
+        // are not UTF-8 need the `\xNN` form.
+        let found: Vec<_> = findings
+            .iter()
+            .map(|(path, hit)| {
+                let path = std::str::from_utf8(path)
+                    .map_or_else(|_| dotenv::escaped(path), str::to_string);
+                json!({ "path": path, "line": hit.line, "key": hit.key, "environments": hit.envs })
+            })
+            .collect();
+        let short: Vec<_> = short
+            .iter()
+            .map(|(key, envs)| json!({ "key": key, "environments": envs }))
+            .collect();
+        ui.emit_json(&json!({
+            "files": staged.len(),
+            "findings": found,
+            "environments": checked,
+            "not_recipient": not_recipient,
+            "short_keys": short,
+            "ignored_keys": ignore,
+        }))?;
+        return Ok(code);
+    }
+
+    if staged.is_empty() {
+        ui.status(Level::Ok, "scan", "nothing staged")?;
+        return Ok(0);
+    }
+    if findings.is_empty() {
+        ui.status(
+            Level::Ok,
+            "scan",
+            &format!("no vault value in {} staged file(s)", staged.len()),
+        )?;
+    } else {
+        ui.status(
+            Level::Fail,
+            "scan",
+            &format!("{} vault value(s) in staged files", findings.len()),
+        )?;
+        // A path from git can hold control characters, so the terminal gets it escaped.
+        let rows: Vec<(String, &scan::Hit)> = findings
+            .iter()
+            .map(|(path, hit)| (format!("{}:{}", dotenv::escaped(path), hit.line), hit))
+            .collect();
+        let width = rows
+            .iter()
+            .map(|(place, _)| place.chars().count())
+            .max()
+            .unwrap_or(0)
+            + 2;
+        for (place, hit) in &rows {
+            ui.line(&format!(
+                "      {place}{}{} {}",
+                pad(place, width),
+                ui.bold(hit.key),
+                ui.dim(&format!("({})", hit.envs.join(", ")))
+            ))?;
+        }
+    }
+    ui.status(Level::Info, "checked", &checked.join(", "))?;
+    if !not_recipient.is_empty() {
+        ui.status(
+            Level::Info,
+            "skipped",
+            &format!("{}: not a recipient", not_recipient.join(", ")),
+        )?;
+    }
+    // `scan-ignore` is a tracked file, so whoever edits it decides what is not looked for.
+    // Every scan says what it holds.
+    if !ignore.is_empty() {
+        let keys: Vec<&str> = ignore.iter().map(String::as_str).collect();
+        ui.status(
+            Level::Info,
+            "ignored",
+            &format!("{}: listed in .bitfort/scan-ignore", keys.join(", ")),
+        )?;
+    }
+    if !short.is_empty() {
+        let keys: Vec<String> = short
+            .iter()
+            .map(|(key, envs)| format!("{key} ({})", envs.join(", ")))
+            .collect();
+        ui.status(
+            Level::Info,
+            "skipped",
+            &format!(
+                "{}: shorter than {} bytes",
+                keys.join(", "),
+                scan::MIN_VALUE_LEN
+            ),
+        )?;
+    }
+    if code != 0 {
+        ui.hint(
+            "remove each value from its file and stage the file again; list a key that holds \
+             no secret in .bitfort/scan-ignore",
+        )?;
+    }
+    Ok(code)
+}
+
+/// The comment line every hook `hook install` writes starts with, so a later run can tell its
+/// own older hook from somebody else's.
+const HOOK_MARKER: &str = "# Written by `bitfort hook install`";
+
+/// `bitfort hook install`: write a pre-commit hook that runs `bitfort scan --staged`. It never
+/// edits a hook it did not write: where one exists, it prints the line to add to it.
+pub fn hook_install(ui: &Ui, start: Option<&Path>) -> Result<()> {
+    let project = discover(start)?;
+    // Git runs a hook from the work-tree root, so a project below it is named with `--dir`.
+    let mut args = " scan --staged".to_string();
+    let dir = project.dir_in_work_tree()?;
+    if !dir.is_empty() {
+        args.push_str(" --dir ");
+        dotenv::shell_quote(&mut args, &dir);
+    }
+    // A git GUI started from the macOS Dock often has no Homebrew directory on PATH, and every
+    // commit would then fail with `bitfort: not found`. So the hook falls back to the binary
+    // that installed it, and with neither it still refuses the commit.
+    let exe = std::env::current_exe().context("cannot find the path of this bitfort binary")?;
+    let mut installed = String::new();
+    dotenv::shell_quote(
+        &mut installed,
+        exe.to_str()
+            .context("the path of this bitfort binary is not UTF-8")?,
+    );
+    let script = format!(
+        "#!/bin/sh\n{HOOK_MARKER}: refuse a commit whose staged files hold a vault value.\n\
+         if command -v bitfort >/dev/null 2>&1; then\n  exec bitfort{args}\nfi\n\
+         if [ -x {installed} ]; then\n  exec {installed}{args}\nfi\n\
+         echo \"bitfort is not on PATH, and not at \"{installed}\"; install it, or run \
+         'bitfort hook install' again\" >&2\nexit 1\n"
+    );
+    let command = format!("bitfort{args}");
+    let elsewhere = match project.install_pre_commit_hook(&script, HOOK_MARKER)? {
+        HookInstall::Installed(path) => {
+            ui.status(Level::Ok, "hook", &format!("installed {}", path.display()))?;
+            ui.hint("each commit now runs `bitfort scan --staged`")?;
+            return Ok(());
+        }
+        HookInstall::AlreadyInstalled(path) => {
+            ui.status(
+                Level::Ok,
+                "hook",
+                &format!("already installed at {}", path.display()),
+            )?;
+            return Ok(());
+        }
+        HookInstall::Outdated(path) => {
+            let mut remove = "rm ".to_string();
+            dotenv::shell_quote(&mut remove, &path.to_string_lossy());
+            return Err(Failure::hinted(
+                format!(
+                    "the pre-commit hook at {} was written by an earlier `bitfort hook install`, \
+                     with another script\nIt is left as it is, in case it was edited. Delete it, \
+                     then run this again.",
+                    path.display()
+                ),
+                format!("{remove} && bitfort hook install"),
+            ));
+        }
+        HookInstall::Occupied(path) => format!(
+            "a pre-commit hook already exists at {}\nbitfort does not edit a hook it did not \
+             write. Add the line below to it.",
+            path.display()
+        ),
+        HookInstall::HooksPathSet(dir) => format!(
+            "core.hooksPath is set to {dir}, so git runs no hook from .git/hooks\nA hook \
+             manager such as husky usually sets it. Add the line below to its pre-commit hook."
+        ),
+    };
+    Err(Failure::hinted(elsewhere, command))
 }
 
 /// `bitfort env add <name>`: create a new environment - its own signed v1 roster and
@@ -1930,7 +2182,7 @@ impl Opened {
 /// `roster_version` is not the roster's (see [`Drift`] for what the two directions mean).
 #[derive(Clone, Copy, PartialEq)]
 enum Use {
-    /// Decrypt and stop, re-encrypting nothing: `run`, `get`, `list`, `export`.
+    /// Decrypt and stop, re-encrypting nothing: `run`, `get`, `list`, `export`, `scan`.
     Read,
     /// Re-encrypt through this roster, or through one derived from it: `set`, `unset`,
     /// `import`, `resolve`, and both membership commands. A vault ahead of `keys.json` is

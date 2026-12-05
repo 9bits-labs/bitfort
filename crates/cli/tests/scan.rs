@@ -516,6 +516,30 @@ fn the_hook_runs_the_installing_binary_when_bitfort_is_not_on_path() {
     assert_eq!(head(f.dir.path()), before);
 }
 
+/// An older `bitfort` earlier on PATH has no `scan`. The hook runs the binary that installed it
+/// first, so the commit is still scanned rather than refused by the old one.
+#[test]
+fn the_hook_prefers_the_installing_binary_to_an_older_one_on_path() {
+    let f = project_with_secret();
+    install(f.dir.path(), &f.id);
+    let old = tempfile::tempdir().unwrap();
+    let fake = old.path().join("bitfort");
+    fs::write(&fake, "#!/bin/sh\necho old bitfort >&2\nexit 2\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    stage(f.dir.path(), "leak.txt", VALUE);
+
+    let mut cmd = git_command(f.dir.path());
+    cmd.args(["commit", "-q", "-m", "leak"])
+        .env("PATH", format!("{}:/usr/bin:/bin", old.path().display()));
+    let out = identity_env(&mut cmd, &f.id).output().unwrap();
+    assert!(!out.status.success(), "the commit went through");
+    assert!(text(&out).contains("leak.txt:1"), "{}", text(&out));
+    assert!(!text(&out).contains("old bitfort"), "{}", text(&out));
+}
+
 /// With no `bitfort` on PATH and none at the install path, the hook refuses the commit and
 /// says why, rather than leaving the shell's `not found`.
 #[test]
@@ -547,7 +571,7 @@ fn the_hook_refuses_and_explains_when_no_bitfort_is_found() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(
-        text(&out).contains("bitfort is not on PATH, and not at /nonexistent/bitfort"),
+        text(&out).contains("bitfort is not at /nonexistent/bitfort, and not on PATH"),
         "{}",
         text(&out)
     );
@@ -567,6 +591,13 @@ fn hook_install_reports_its_own_older_hook_and_leaves_it() {
     assert!(!out.status.success());
     assert!(
         text(&out).contains("written by an earlier `bitfort hook install`"),
+        "{}",
+        text(&out)
+    );
+    // The repair names the project, so it works from any directory.
+    let root = project(f.dir.path()).root().display().to_string();
+    assert!(
+        text(&out).contains(&format!("&& bitfort --dir '{root}' hook install")),
         "{}",
         text(&out)
     );

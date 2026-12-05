@@ -172,9 +172,9 @@ the pre-commit hook.
 
 ### `bitfort hook install`
 
-Write a Git pre-commit hook that runs `bitfort scan --staged`. The hook runs `bitfort` from
-`PATH`, or else the binary that installed it, because a Git app started from the macOS Dock
-often has no Homebrew directory on its `PATH`. With neither, it refuses the commit and says why.
+Write a Git pre-commit hook that runs `bitfort scan --staged`. The hook runs the binary that
+installed it while that file is there, so an older `bitfort` on `PATH` cannot stand in for it,
+and else `bitfort` from `PATH`. With neither, it refuses the commit and says why.
 
 When a pre-commit hook already exists, or a hook manager such as husky sets `core.hooksPath`, it
 changes nothing and prints the line to add to that hook. When the existing hook is one that an

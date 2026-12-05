@@ -965,9 +965,11 @@ pub fn hook_install(ui: &Ui, start: Option<&Path>) -> Result<()> {
         args.push_str(" --dir ");
         dotenv::shell_quote(&mut args, &dir);
     }
-    // A git GUI started from the macOS Dock often has no Homebrew directory on PATH, and every
-    // commit would then fail with `bitfort: not found`. So the hook falls back to the binary
-    // that installed it, and with neither it still refuses the commit.
+    // The hook runs the binary that installed it while that binary is there: an older bitfort
+    // earlier on PATH, with no `scan`, would refuse every commit. A Homebrew upgrade keeps
+    // /opt/homebrew/bin/bitfort, and a path that is gone falls back to PATH (a git GUI started
+    // from the macOS Dock often has no Homebrew directory on it). With neither, the hook still
+    // refuses the commit.
     let exe = std::env::current_exe().context("cannot find the path of this bitfort binary")?;
     let mut installed = String::new();
     dotenv::shell_quote(
@@ -977,9 +979,9 @@ pub fn hook_install(ui: &Ui, start: Option<&Path>) -> Result<()> {
     );
     let script = format!(
         "#!/bin/sh\n{HOOK_MARKER}: refuse a commit whose staged files hold a vault value.\n\
-         if command -v bitfort >/dev/null 2>&1; then\n  exec bitfort{args}\nfi\n\
          if [ -x {installed} ]; then\n  exec {installed}{args}\nfi\n\
-         echo \"bitfort is not on PATH, and not at \"{installed}\"; install it, or run \
+         if command -v bitfort >/dev/null 2>&1; then\n  exec bitfort{args}\nfi\n\
+         echo \"bitfort is not at \"{installed}\", and not on PATH; install it, or run \
          'bitfort hook install' again\" >&2\nexit 1\n"
     );
     let command = format!("bitfort{args}");
@@ -1000,6 +1002,9 @@ pub fn hook_install(ui: &Ui, start: Option<&Path>) -> Result<()> {
         HookInstall::Outdated(path) => {
             let mut remove = "rm ".to_string();
             dotenv::shell_quote(&mut remove, &path.to_string_lossy());
+            // The project by its absolute path, so the hint works from any directory.
+            remove.push_str(" && bitfort --dir ");
+            dotenv::shell_quote(&mut remove, &project.root().to_string_lossy());
             return Err(Failure::hinted(
                 format!(
                     "the pre-commit hook at {} was written by an earlier `bitfort hook install`, \
@@ -1007,7 +1012,7 @@ pub fn hook_install(ui: &Ui, start: Option<&Path>) -> Result<()> {
                      then run this again.",
                     path.display()
                 ),
-                format!("{remove} && bitfort hook install"),
+                format!("{remove} hook install"),
             ));
         }
         HookInstall::Occupied(path) => format!(

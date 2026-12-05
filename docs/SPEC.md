@@ -658,9 +658,12 @@ environments is one finding that names both.
 **The pre-commit hook.** `hook install` writes the file git runs as `pre-commit`
 (`.git/hooks/pre-commit`, or the common directory's in a linked worktree). It runs
 `bitfort scan --staged`, with `--dir` when `.bitfort/` is below the work-tree root, since git
-runs a hook from the root. It takes `bitfort` from `PATH`, else the absolute path of the binary
-that installed it, because a git GUI started from the macOS Dock often lacks the Homebrew
-directory on `PATH`; with neither it refuses the commit and says why. It refuses to install
+runs a hook from the root. It runs the absolute path of the binary that installed it while that
+file is there, else `bitfort` from `PATH`; with neither it refuses the commit and says why. The
+installing binary comes first because an older `bitfort` earlier on `PATH`, with no `scan`,
+would refuse every commit; `PATH` stays as the fallback for an install path that is gone, and
+the installing path covers a git GUI started from the macOS Dock, which often lacks the
+Homebrew directory on `PATH`. It refuses to install
 when a hook already exists or `core.hooksPath` is set (a hook manager such as husky then owns
 the hooks), and prints the line to add instead; it never changes an existing file. A hook that
 carries its marker comment but differs (another `--dir`, or an edit) is reported as its own

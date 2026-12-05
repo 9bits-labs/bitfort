@@ -629,8 +629,10 @@ looked for. The one exception
 is an environment where this identity holds no seat, which core reports only when the
 verified roster does not list it (§4.4): its vault holds nothing this user can leak, so it is
 named and skipped. A vault replaced under a listed member is refused, not skipped, or anyone
-who can write `vault.enc` could take the environment out of the scan. With no environment open,
-the command fails. With nothing staged it decrypts nothing, so an empty commit needs no
+who can write `vault.enc` could take the environment out of the scan. An environment
+`config.toml` lists with no file on disk is named and skipped too: no local file holds its
+values. One with only some of its files fails. `--env` accepts a name from either source, and an
+unknown one fails even with nothing staged. With no environment open, the command fails. With nothing staged it decrypts nothing, so an empty commit needs no
 identity. It reads one staged file at a time, so its memory follows the largest file, not the
 sum. It exits 0 for nothing found, 1 for a finding, and 2 when it cannot scan, the `grep` and
 `diff` convention, so a script can tell a finding from a failure. Three things are not matched, on
@@ -644,6 +646,10 @@ purpose:
   edits it decides what is not looked for, and every scan prints the keys it lists.
 - A transformed copy of a value: base64, URL encoding, a value split across two string
   literals. The match is on exact bytes, and the public docs say so.
+
+What the commit adds is what is scanned, so two commits are not covered: `git commit --amend`
+compares the index with `HEAD`, so a value already in the commit being amended is not scanned
+again; and a merge with no conflict runs the `pre-merge-commit` hook, not `pre-commit`.
 
 The output names the file, the line and the key, never the value (invariant 6), and a path is
 printed with its control characters escaped. A value held under the same key in two

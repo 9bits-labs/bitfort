@@ -766,28 +766,36 @@ pub fn scan(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<i32> {
     let project = discover(start)?;
     let config = project.load_config()?;
     let ignore = project.load_scan_ignore()?;
+    // Every environment on disk as well as every one config lists. `config.toml` is tracked and
+    // unsigned, so dropping a name from it must not take that vault out of the scan, nor make
+    // `--env` refuse it. Resolved before anything else, so a wrong `--env` fails even when
+    // nothing is staged.
+    let mut known = project.environments_on_disk()?;
+    known.extend(config.environments.iter().cloned());
+    known.sort();
+    known.dedup();
+    let envs = match env {
+        Some(env) if known.iter().any(|k| k == env) => vec![env.to_string()],
+        Some(env) => bail!("unknown environment '{env}'; known: {}", known.join(", ")),
+        None => known,
+    };
     let staged = project.staged_files()?;
 
     let mut matcher = scan::Matcher::default();
-    let (mut checked, mut not_recipient) = (Vec::new(), Vec::new());
+    let (mut checked, mut not_recipient, mut no_files) = (Vec::new(), Vec::new(), Vec::new());
     // A key whose value is too short to match, with the environments where it is.
     let mut short: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // Nothing staged needs no identity, so an empty commit asks for no keychain access.
     if !staged.is_empty() {
-        // Every environment on disk as well as every one config lists. `config.toml` is tracked
-        // and unsigned, so dropping a name from it must not take that vault out of the scan.
-        let envs = match env {
-            Some(env) => vec![project.resolve_env(Some(env), &config)?],
-            None => {
-                let mut envs = project.environments_on_disk()?;
-                envs.extend(config.environments.iter().cloned());
-                envs.sort();
-                envs.dedup();
-                envs
-            }
-        };
         let identity = load_identity()?;
         for env in envs {
+            // Listed in `config.toml` with no file on disk: no local file holds its values, so
+            // there is nothing to match. An environment with only some of its files still fails
+            // below.
+            if !project.environment_exists(&env) {
+                no_files.push(env);
+                continue;
+            }
             let verified = verify_or_refuse(&project, &env, "scan staged files")?;
             let vault = match open_vault(&project, &env, &identity, &verified, Use::Read) {
                 Ok(vault) => vault,
@@ -808,23 +816,26 @@ pub fn scan(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<i32> {
         }
         if checked.is_empty() {
             return Err(Failure::hinted(
-                "this identity is not a recipient of any environment\nThere are no values to \
-                 look for. A maintainer adds you with the invite that keygen prints.",
+                "this identity cannot open any environment's vault\nThere are no values to look \
+                 for. A maintainer adds you with the invite that keygen prints.",
                 "bitfort keygen",
             ));
         }
     }
 
-    // One file's content at a time: only the findings are kept.
+    // One file's content at a time: only the findings are kept. With no value long enough to
+    // match there is nothing to read the files for.
     let mut findings = Vec::new();
-    staged.read(|path, content| {
-        findings.extend(
-            matcher
-                .find(content)
-                .into_iter()
-                .map(|hit| (path.to_vec(), hit)),
-        )
-    })?;
+    if !matcher.is_empty() {
+        staged.read(|path, content| {
+            findings.extend(
+                matcher
+                    .find(content)
+                    .into_iter()
+                    .map(|hit| (path.to_vec(), hit)),
+            )
+        })?;
+    }
     let code = i32::from(!findings.is_empty());
 
     if ui.json() {
@@ -847,6 +858,7 @@ pub fn scan(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<i32> {
             "findings": found,
             "environments": checked,
             "not_recipient": not_recipient,
+            "no_files": no_files,
             "short_keys": short,
             "ignored_keys": ignore,
         }))?;
@@ -895,6 +907,13 @@ pub fn scan(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<i32> {
             Level::Info,
             "skipped",
             &format!("{}: not a recipient", not_recipient.join(", ")),
+        )?;
+    }
+    if !no_files.is_empty() {
+        ui.status(
+            Level::Info,
+            "skipped",
+            &format!("{}: listed in config.toml, no files", no_files.join(", ")),
         )?;
     }
     // `scan-ignore` is a tracked file, so whoever edits it decides what is not looked for.

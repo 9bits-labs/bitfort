@@ -269,7 +269,11 @@ fn read_batch(
         let past = || Error::Git("git cat-file reported a size past its output".into());
         let want = size.checked_add(1).ok_or_else(past)?;
         let mut body = Vec::new();
-        body.try_reserve_exact(want).map_err(|_| past())?;
+        body.try_reserve_exact(want).map_err(|_| {
+            Error::Git(format!(
+                "an object of {size} bytes is more than this process can hold in memory"
+            ))
+        })?;
         output
             .take(want as u64)
             .read_to_end(&mut body)
@@ -1115,6 +1119,14 @@ mod tests {
         // The size is right but the newline git appends is something else.
         assert!(read_all(b"abc123 blob 5\nhelloX", 1).is_err());
         assert!(read_all(b"abc123 blob 18446744073709551615\n", 1).is_err());
+    }
+
+    /// A size this process cannot allocate is named as such, not blamed on git's output.
+    #[test]
+    fn read_batch_names_an_object_too_large_to_hold() {
+        let header = format!("abc123 blob {}\n", isize::MAX as usize);
+        let err = read_all(header.as_bytes(), 1).unwrap_err().to_string();
+        assert!(err.contains("more than this process can hold"), "{err}");
     }
 
     #[test]

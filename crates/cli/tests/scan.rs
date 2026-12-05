@@ -161,6 +161,56 @@ fn every_environment_is_searched_unless_env_names_one() {
     assert!(out.status.success(), "{}", text(&out));
 }
 
+/// An environment `config.toml` lists with no file on disk holds no value here: it is named and
+/// skipped, and the other environments are still scanned. It used to fail every commit.
+#[test]
+fn an_environment_listed_without_files_is_named_and_skipped() {
+    let f = project_with_secret();
+    let project = project(f.dir.path());
+    let mut config = project.load_config().unwrap();
+    config.environments.push("staging".into());
+    project.save_config(&config).unwrap();
+    stage(f.dir.path(), "config.js", VALUE);
+
+    let out = scan(&f, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        text(&out).contains("API_KEY (development)"),
+        "{}",
+        text(&out)
+    );
+    assert!(
+        text(&out).contains("staging: listed in config.toml, no files"),
+        "{}",
+        text(&out)
+    );
+}
+
+/// `--env` names an environment from either source, and a wrong one fails even with nothing
+/// staged.
+#[test]
+fn env_is_checked_against_disk_and_config_before_anything_else() {
+    let f = project_with_secret();
+    let out = scan(&f, &["--env", "typo"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        text(&out).contains("unknown environment 'typo'"),
+        "{}",
+        text(&out)
+    );
+
+    bf(f.dir.path(), &f.id)
+        .args(["env", "add", "production"])
+        .assert()
+        .success();
+    let project = project(f.dir.path());
+    let mut config = project.load_config().unwrap();
+    config.environments.retain(|e| e != "production");
+    project.save_config(&config).unwrap();
+    let out = scan(&f, &["--env", "production"]);
+    assert!(out.status.success(), "{}", text(&out));
+}
+
 /// `config.toml` is tracked and unsigned. An environment dropped from its list is still on
 /// disk, and still scanned.
 #[test]
@@ -253,7 +303,7 @@ fn an_identity_that_opens_no_environment_is_refused() {
     // 2, not 1: a failure to scan, not a finding.
     assert_eq!(out.status.code(), Some(2));
     assert!(
-        text(&out).contains("not a recipient of any environment"),
+        text(&out).contains("cannot open any environment's vault"),
         "{}",
         text(&out)
     );

@@ -33,6 +33,8 @@ struct Needle {
     key: String,
     envs: Vec<String>,
     finder: Finder<'static>,
+    /// The newlines the value starts with, so a hit is reported on the line its text starts.
+    leading_newlines: usize,
 }
 
 /// One value found in a haystack.
@@ -77,10 +79,19 @@ impl Matcher {
                     key: key.clone(),
                     envs: vec![env.to_string()],
                     finder: Finder::new(value.as_bytes()).into_owned(),
+                    leading_newlines: value
+                        .bytes()
+                        .take_while(|b| matches!(b, b'\r' | b'\n'))
+                        .count(),
                 }),
             }
         }
         short
+    }
+
+    /// Whether there is no value to look for: every value was short or ignored.
+    pub fn is_empty(&self) -> bool {
+        self.needles.is_empty()
     }
 
     /// Every place a value occurs in `haystack`, at most once per key and line, ordered by
@@ -94,7 +105,8 @@ impl Matcher {
             for offset in needle.finder.find_iter(haystack) {
                 let newlines =
                     newlines.get_or_insert_with(|| memchr::memchr_iter(b'\n', haystack).collect());
-                let line = newlines.partition_point(|&nl| nl < offset) + 1;
+                let start = offset + needle.leading_newlines;
+                let line = newlines.partition_point(|&nl| nl < start) + 1;
                 if line != last_line {
                     hits.push(Hit {
                         key: &needle.key,
@@ -166,6 +178,20 @@ mod tests {
         let m = matcher(&[("TLS_KEY", pem)]);
         let text = format!("x\ny\n{pem}\n");
         assert_eq!(found(&m, text.as_bytes()), [("TLS_KEY".to_string(), 3)]);
+    }
+
+    #[test]
+    fn a_value_that_starts_with_a_newline_is_found_on_the_line_its_text_starts() {
+        let cert = "\n-----BEGIN CERT-----\nAAAA";
+        let m = matcher(&[("CERT", cert)]);
+        let text = format!("one\ntwo{cert}\n");
+        assert_eq!(found(&m, text.as_bytes()), [("CERT".to_string(), 3)]);
+    }
+
+    #[test]
+    fn a_matcher_with_only_short_or_ignored_values_is_empty() {
+        assert!(matcher(&[("PORT", "3000")]).is_empty());
+        assert!(!matcher(&[("API_KEY", "sk_live_123456")]).is_empty());
     }
 
     #[test]

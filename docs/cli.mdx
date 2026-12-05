@@ -153,8 +153,9 @@ example when a roster does not verify or no identity is configured.
 
 It looks in every environment your identity can open, or only in `--env`. That includes an
 environment with files in `.bitfort/environments/` that `config.toml` does not list. An environment whose
-roster does not list you is named and skipped. A roster or vault that does not verify stops the
-scan, and so does a vault your roster entry should open and cannot.
+roster does not list you is named and skipped, and so is one that `config.toml` lists with no
+files. A roster or vault that does not verify stops the scan, and so does a vault your roster
+entry should open and cannot. `--env` accepts any of these names.
 
 The match is on exact bytes. A base64, URL-encoded or otherwise transformed copy of a value is
 not found. Values shorter than 8 bytes are not matched, and neither are the keys listed in
@@ -162,8 +163,12 @@ not found. Values shorter than 8 bytes are not matched, and neither are the keys
 Each scan prints the keys it did not look for, with the environments of each short value.
 
 `--json` prints one object: `files`, `findings` (each with `path`, `line`, `key` and
-`environments`), `environments`, `not_recipient`, `short_keys` (each with `key` and
+`environments`), `environments`, `not_recipient`, `no_files`, `short_keys` (each with `key` and
 `environments`) and `ignored_keys`.
+
+The scan covers what a commit adds against `HEAD`. A value already in a commit that
+`git commit --amend` rewrites is not scanned again, and a merge with no conflict does not run
+the pre-commit hook.
 
 ### `bitfort hook install`
 

@@ -471,6 +471,94 @@ fn member_add_rejects_a_duplicate_encryption_key() {
 }
 
 #[test]
+fn member_add_refuses_an_encryption_key_written_another_way() {
+    // bech32 also accepts a key in uppercase. The duplicate check compares strings, so bob's
+    // key in uppercase took a second seat, and `member rm bob` then left it able to decrypt.
+    let f = init_git_project();
+    let bob = Identity::generate().unwrap();
+    let second_key = Identity::generate().unwrap();
+    bf(f.dir.path(), &f.id)
+        .args(["member", "add", &invite_for(&bob, "bob")])
+        .assert()
+        .success();
+
+    let uppercase_seat = bitfort_core::Invite {
+        name: "bob-ci".into(),
+        enc_pubkey: bob.enc_pubkey().to_uppercase(),
+        sign_pubkey: second_key.sign_pubkey(),
+    }
+    .encode()
+    .unwrap();
+    bf(f.dir.path(), &f.id)
+        .args(["member", "add", &uppercase_seat])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("invite enc_pubkey"));
+
+    bf(f.dir.path(), &f.id)
+        .args(["member", "rm", "bob", "-y"])
+        .assert()
+        .success();
+    bf(f.dir.path(), &bob).arg("list").assert().failure();
+}
+
+#[test]
+fn member_add_refuses_a_low_order_encryption_key() {
+    // 32 zero bytes: `age` parses it, and encrypting to it panicked with exit 101. No real key
+    // is a low-order point.
+    let f = init_git_project();
+    let zero = bitfort_core::Invite {
+        name: "zero".into(),
+        enc_pubkey: "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5cu47z".into(),
+        sign_pubkey: Identity::generate().unwrap().sign_pubkey(),
+    }
+    .encode()
+    .unwrap();
+    bf(f.dir.path(), &f.id)
+        .args(["member", "add", &zero])
+        .assert()
+        .code(1)
+        .stderr(
+            predicate::str::contains("invite enc_pubkey")
+                .and(predicate::str::contains("panicked").not()),
+        );
+    let project = Project::discover(f.dir.path()).unwrap();
+    assert_eq!(
+        project.load_roster("development").unwrap().roster_version,
+        1
+    );
+}
+
+#[test]
+fn member_add_refuses_a_signing_key_that_can_never_sign() {
+    // The identity point, once in its canonical encoding and once with the sign bit set, which
+    // ed25519-dalek also decodes. Both were admitted, and neither can ever sign.
+    let f = init_git_project();
+    for sign_pubkey in [
+        "ed25519:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "ed25519:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIA=",
+    ] {
+        let invite = bitfort_core::Invite {
+            name: "weak".into(),
+            enc_pubkey: Identity::generate().unwrap().enc_pubkey(),
+            sign_pubkey: sign_pubkey.into(),
+        }
+        .encode()
+        .unwrap();
+        bf(f.dir.path(), &f.id)
+            .args(["member", "add", &invite])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("signing key"));
+    }
+    let project = Project::discover(f.dir.path()).unwrap();
+    assert_eq!(
+        project.load_roster("development").unwrap().roster_version,
+        1
+    );
+}
+
+#[test]
 fn member_add_rejects_a_malformed_invite_before_writing_anything() {
     // An invite is untrusted text pasted from a chat message. A bad key must be caught
     // before the roster or the chain is touched, whichever order the write would use.

@@ -216,6 +216,18 @@ itself:
 - A membership write refuses a second member with the same name (compared without case), the
   same `sign_pubkey`, or the same `enc_pubkey`. Two seats behind one encryption key make
   removal of one silently fail to revoke the other.
+- An `enc_pubkey` has one encoding, because keys are compared as strings and a second
+  encoding of one key would pass the rule above. It is the lowercase bech32 string `age`
+  writes (bech32 also accepts uppercase), of 32 bytes that are a reduced X25519 u-coordinate:
+  below 2^255 - 19, so bit 255 is clear (X25519 ignores that bit and reduces the rest, so any
+  other value is another key's second encoding). It is not a low-order point (0, 1, the two of
+  order 8, or 2^255 - 20), which no real key is. An invite and a roster that verifies both
+  refuse any other value, whoever signed the roster.
+- A `sign_pubkey` is the canonical encoding of an Ed25519 point that is not of small order.
+  Ed25519 decoders also accept some other encodings, which exist only for small-order points
+  and for y below 19, and a small-order key can never sign: every signature check is
+  `verify_strict`, which refuses it. An invite and a roster that verifies both refuse any
+  other value.
 
 ## Invite blob
 

@@ -233,9 +233,10 @@ it writes is a valid `BITFORT_IDENTITY_FILE`. With `--json` it prints one object
 ```
 
 Put the value in the agent platform's secret store, then delete the file. The agent can read the
-secrets of its environment and cannot change them: its signing key is destroyed, and a vault
-that no member signed is refused. A pull request from the agent that changes `vault.enc` fails
-`verify`.
+secrets of its environment and cannot sign a vault: its signing key is destroyed, and a vault
+that no member signed is refused, so a vault the agent writes fails `verify`. The agent can
+still put back an older `vault.enc` that a member signed for the current roster version, and
+that file passes `verify`. Reject a change to `vault.enc` from the agent that you did not ask for.
 
 `--read-write` also prints `BITFORT_SIGN_IDENTITY`, and `"read_only": false` with it under
 `--json`. With both values the agent can change secrets in its environment, as any member can,

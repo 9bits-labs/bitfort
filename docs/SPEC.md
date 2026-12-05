@@ -840,8 +840,10 @@ developer's own machine, as the developer's user, gets only the protection the O
 the developer's identity (§2), and that identity opens every environment the developer is a
 member of. Run such an agent as another user or in a container that holds only its own identity.
 
-A read-only agent's vault edit is refused by every reader: it can encrypt to the roster's
-public keys, and it cannot sign. An agent added with `--read-write` is a member that writes, as
+A vault that a read-only agent writes is refused by every reader: it can encrypt to the
+roster's public keys, and it cannot sign. It can still put back an older vault that a member
+signed under the current roster version, which no reader detects (§2, the older validly-signed
+`vault.enc` row); a read-only key does not close that gap. An agent added with `--read-write` is a member that writes, as
 any other: each vault revision it writes carries its signature, and a reader resolves the
 author from the roster (§4.4). The roster records no read-only role; read-only is which keys
 the holder has, so the roster format does not change.

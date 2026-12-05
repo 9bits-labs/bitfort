@@ -1,0 +1,5 @@
+# `age::Decryptor::new` parses the whole header again after each byte it reads, and a vault for
+# many members has a large header: one with 50 post-quantum recipients took over a second to open.
+disallowed-methods = [
+    { path = "age::Decryptor::new", reason = "re-parses the age header after each byte it reads; use `Decryptor::new_buffered`" },
+]

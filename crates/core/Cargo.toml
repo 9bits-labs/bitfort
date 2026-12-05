@@ -7,11 +7,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-age = { version = "0.11.3", features = ["armor"] }
+# Without the default `legacy` features: the binary encrypts to post-quantum (`age::pq`)
+# recipients only and holds no X25519 encryption or decryption code (docs/SPEC.md §3).
+age = { version = "0.13.0", default-features = false, features = ["armor"] }
+# `primitives::bech32_decode` reads the bytes of an `age1pq1...` key, which `age` does not
+# expose (`roster::parse_enc_pubkey`). Already in the binary through `age`.
+age-core = "0.13.0"
 base64 = "0.22.1"
-# Reads the 32 bytes of an `age1...` key, which `age` does not expose (`roster::parse_enc_pubkey`).
-# Already in the binary through `age`.
-bech32 = "0.9.1"
 ed25519-dalek = "2.2.0"
 getrandom = "0.4.3"
 hex = "0.4.3"
@@ -29,9 +31,6 @@ serde_json = "1.0.150"
 sha2 = "0.10"
 thiserror = "2.0.18"
 toml = "1.1.2"
-# Finds a low-order X25519 key (`roster::parse_enc_pubkey`). Already in the binary through
-# `age`, which enables `static_secrets` on top of the defaults named here.
-x25519-dalek = "2.0.1"
 zeroize = "1.9.0"
 
 [dev-dependencies]

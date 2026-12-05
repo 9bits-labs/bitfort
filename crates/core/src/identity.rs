@@ -1,10 +1,11 @@
-//! A BitFort identity: an X25519 encryption keypair (an `age` recipient/identity)
-//! plus an Ed25519 signing keypair used to sign roster changes. See docs/SPEC.md §3.
+//! A BitFort identity: a post-quantum encryption keypair (an `age::pq` recipient/identity,
+//! hybrid ML-KEM-768 + X25519) plus an Ed25519 signing keypair used to sign roster changes.
+//! See docs/SPEC.md §3.
 //!
-//! Both private keys zeroize on drop (`age::x25519::Identity` wraps a `StaticSecret`,
-//! and `ed25519_dalek::SigningKey` zeroizes under its default `zeroize` feature). The
-//! secret *export* accessors return [`Zeroizing<String>`] so callers don't leave bare
-//! copies of key material in freed heap memory.
+//! Both private keys zeroize on drop (`age::pq::Identity` wraps an X-Wing decapsulation key
+//! that wipes its seed, and `ed25519_dalek::SigningKey` zeroizes under its default `zeroize`
+//! feature). The secret *export* accessors return [`Zeroizing<String>`] so callers don't leave
+//! bare copies of key material in freed heap memory.
 
 use age::secrecy::ExposeSecret;
 use base64::{DecodeError, DecodeSliceError, Engine};
@@ -22,28 +23,47 @@ pub(crate) const B64: base64::engine::general_purpose::GeneralPurpose =
 /// The decryption half of an identity: the `age` key that opens a vault. Holding it alone
 /// is a read-only identity: it decrypts and authenticates a vault, and it cannot write one,
 /// because every vault carries a member's signature (docs/SPEC.md §3.1, invariant 7).
-pub struct DecryptionKey(age::x25519::Identity);
+pub struct DecryptionKey(age::pq::Identity);
+
+/// How an X25519-only secret key starts: the encryption key of an identity that bitfort
+/// 0.1.0-rc.1 made. This binary has no code for such keys, so one gets an error that says what
+/// to do. Every source of a secret key passes through [`DecryptionKey::from_secret_string`],
+/// and the keystore puts the source in front of the message: the variable, the identity file,
+/// or the keyring entry, which no bitfort command replaces, so the user removes it.
+const X25519_SECRET_PREFIX: &str = "AGE-SECRET-KEY-1";
+
+/// What is wrong with an X25519-only key, secret or public.
+pub(crate) const X25519_KEY: &str =
+    "an X25519 key from bitfort 0.1.0-rc.1; this version encrypts to post-quantum keys only";
 
 impl DecryptionKey {
-    /// Parse the `BITFORT_IDENTITY` secret string. An error names the variable.
+    /// Parse the `BITFORT_IDENTITY` secret string. An error names the variable, and does not
+    /// quote the key.
     pub fn from_secret_string(enc: &str) -> Result<Self> {
-        enc.trim()
-            .parse()
+        let enc = enc.trim();
+        if enc.starts_with(X25519_SECRET_PREFIX) {
+            return Err(Error::InvalidKey(format!(
+                "{ENV_ENC}: {X25519_KEY}; remove it, then make a new identity with \
+                 `bitfort keygen` or `bitfort identity new`"
+            )));
+        }
+        enc.parse()
             .map(Self)
             .map_err(|e: &str| Error::InvalidKey(format!("{ENV_ENC}: {e}")))
     }
 
-    /// Public encryption key as an `age1...` string, the form the roster holds.
+    /// Public encryption key as an `age1pq1...` string, the form the roster holds.
     pub fn enc_pubkey(&self) -> String {
         self.0.to_public().to_string()
     }
 
-    /// Secret encryption key string (`AGE-SECRET-KEY-1...`), the value of `BITFORT_IDENTITY`.
+    /// Secret encryption key string (`AGE-SECRET-KEY-PQ-1...`), the value of
+    /// `BITFORT_IDENTITY`.
     pub fn enc_secret(&self) -> Zeroizing<String> {
         Zeroizing::new(self.0.to_string().expose_secret().to_string())
     }
 
-    pub(crate) fn age_identity(&self) -> &age::x25519::Identity {
+    pub(crate) fn age_identity(&self) -> &age::pq::Identity {
         &self.0
     }
 }
@@ -66,7 +86,7 @@ impl AsRef<DecryptionKey> for Identity {
 impl Identity {
     /// Generate a fresh identity from the OS CSPRNG.
     pub fn generate() -> Result<Self> {
-        let enc = DecryptionKey(age::x25519::Identity::generate());
+        let enc = DecryptionKey(age::pq::Identity::generate());
 
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).map_err(|e| Error::Random(e.to_string()))?;
@@ -118,7 +138,7 @@ impl Identity {
         }
     }
 
-    /// Public encryption key as an `age1...` string (goes in the roster).
+    /// Public encryption key as an `age1pq1...` string (goes in the roster).
     pub fn enc_pubkey(&self) -> String {
         self.enc.enc_pubkey()
     }
@@ -146,7 +166,7 @@ impl Identity {
         anchor_of(&self.enc_pubkey(), &self.sign_pubkey())
     }
 
-    /// Secret encryption key string (`AGE-SECRET-KEY-1...`). Persist only to the keyring.
+    /// Secret encryption key string (`AGE-SECRET-KEY-PQ-1...`). Persist only to the keyring.
     pub fn enc_secret(&self) -> Zeroizing<String> {
         self.enc.enc_secret()
     }
@@ -171,7 +191,7 @@ impl Identity {
     }
 }
 
-/// Compute the display fingerprint of an `age1...` encryption public key.
+/// Compute the display fingerprint of an `age1pq1...` encryption public key.
 pub fn fingerprint_of(enc_pubkey: &str) -> String {
     let digest = Sha256::digest(enc_pubkey.as_bytes());
     format!("bf1:{}", hex::encode(&digest[..8]))
@@ -196,7 +216,8 @@ mod tests {
         let a = Identity::generate().unwrap();
         let b = Identity::generate().unwrap();
 
-        assert!(a.enc_pubkey().starts_with("age1"));
+        assert!(a.enc_pubkey().starts_with("age1pq1"));
+        assert!(a.enc_secret().starts_with("AGE-SECRET-KEY-PQ-1"));
         assert!(a.sign_pubkey().starts_with("ed25519:"));
         assert!(a.fingerprint().starts_with("bf1:"));
         assert!(a.anchor().starts_with("bf1:"));
@@ -308,6 +329,21 @@ mod tests {
             let err = Identity::from_secret_strings(&enc, &bad).err().unwrap();
             assert_eq!(err.to_string(), expected);
         }
+    }
+
+    /// An X25519-only key from bitfort 0.1.0-rc.1 gets an error that names it and says what to
+    /// do, and does not quote the key.
+    #[test]
+    fn an_x25519_secret_key_is_refused_by_name() {
+        let id = Identity::generate().unwrap();
+        let old = "AGE-SECRET-KEY-1J6A8M346N442F3XU9FMF29S2XW2CPA2JG87U7XGWTWAFSF9QAFRQS4E3WR";
+        let err = Identity::from_secret_strings(old, &id.sign_secret())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains(ENV_ENC) && err.contains("0.1.0-rc.1"), "{err}");
+        assert!(err.contains("make a new identity"), "{err}");
+        assert!(!err.contains("J6A8M"), "{err}");
     }
 
     /// A malformed encryption key names its variable too. The `age` parser's error is a fixed

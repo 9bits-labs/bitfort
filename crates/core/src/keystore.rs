@@ -355,6 +355,30 @@ mod tests {
         }
     }
 
+    /// A keyring entry that bitfort 0.1.0-rc.1 wrote holds an X25519 key. `keygen` fails on it
+    /// and no command replaces it, so the error names the entry and says to remove it.
+    #[test]
+    fn an_x25519_keyring_entry_says_to_remove_it() {
+        let id = Identity::generate().unwrap();
+        let old = "AGE-SECRET-KEY-1J6A8M346N442F3XU9FMF29S2XW2CPA2JG87U7XGWTWAFSF9QAFRQS4E3WR";
+        let blob = format!(
+            "{ENV_ENC}={old}\n{ENV_SIGN}={}\n",
+            id.sign_secret().as_str()
+        );
+        let err = build_identity(&blob).err().unwrap().to_string();
+        assert!(
+            err.starts_with(&format!("invalid key material: {}: ", keyring_origin())),
+            "{err}"
+        );
+        assert!(
+            err.contains("0.1.0-rc.1; this version encrypts to post-quantum"),
+            "{err}"
+        );
+        assert!(err.contains("remove it, then make a new identity"), "{err}");
+        assert!(err.contains("`bitfort keygen`"), "{err}");
+        assert!(!err.contains("J6A8M"), "{err}");
+    }
+
     /// A bad line names the file and the line. The parser's own error gives only the line,
     /// and the variable that named the file is not in the message. `import`'s advice to add a
     /// value with `bitfort set` is no fix for an identity file, so it is absent.

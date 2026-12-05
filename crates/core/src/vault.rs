@@ -259,7 +259,11 @@ fn armor_encrypt<R: age::Recipient>(plaintext: &[u8], recipients: &[R]) -> Resul
 /// turned up in a core dump of the parent (invariant 6).
 fn armor_decrypt(armored: &str, key: &DecryptionKey) -> Result<Zeroizing<Vec<u8>>> {
     let reader = ArmoredReader::new(armored.as_bytes());
-    let decryptor = age::Decryptor::new(reader).map_err(Error::decrypt)?;
+    // Buffered: `Decryptor::new` parses the whole header again after each byte it reads, and a
+    // post-quantum stanza is about 1.5 KB, so a vault for 50 members took over a second to open
+    // in a release build. `new_buffered` parses again only after each line. clippy.toml
+    // refuses `Decryptor::new`.
+    let decryptor = age::Decryptor::new_buffered(reader).map_err(Error::decrypt)?;
     let mut stream = decryptor
         .decrypt(std::iter::once(key.age_identity() as &dyn age::Identity))
         // "You hold no seat here" and "this file is damaged" have different fixes, so they
@@ -1330,6 +1334,29 @@ mod tests {
             });
             Ok((stanzas, labels))
         }
+    }
+
+    /// Guards the buffered header read in [`armor_decrypt`]: with `age::Decryptor::new` this
+    /// took 34 s in a debug build. 64 stanzas for one key make a large header with one key
+    /// generation.
+    #[test]
+    fn a_large_header_opens_quickly() {
+        let alice = Identity::generate().unwrap();
+        let recipient = alice.as_ref().age_identity().to_public();
+        let armored = armor_encrypt(b"{}", &vec![recipient; 64]).unwrap();
+        assert!(
+            armored.len() > 100_000,
+            "header too small: {}",
+            armored.len()
+        );
+
+        let start = std::time::Instant::now();
+        armor_decrypt(&armored, alice.as_ref()).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "reading a 64-stanza header took {elapsed:?}"
+        );
     }
 
     /// The same attack through a real file: a member signs a genuine payload and adds an

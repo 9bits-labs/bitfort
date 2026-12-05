@@ -10,11 +10,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 use zeroize::Zeroizing;
 
+use bitfort_core::keystore::LocalKey;
 use bitfort_core::project::{HookInstall, MergeBase, VaultConflict, Verified};
 use bitfort_core::vault::{Drift, Provenance, VALUE_SIZE_WARN};
 use bitfort_core::{
-    clock, config, dotenv, keystore, scan, wordlist, Config, Identity, Invite, Member, Role,
-    Roster, Vault,
+    clock, config, dotenv, keystore, scan, wordlist, Config, DecryptionKey, Identity, Invite,
+    Member, Role, Roster, Vault,
 };
 
 use crate::ui::{outln, Failure, Level, Ui, WRITE_FAILED};
@@ -360,8 +361,8 @@ pub fn export(
         ));
     }
 
-    let identity = load_identity()?;
-    let vault = open_vault(project, env, &identity, &verified, Use::Read)?;
+    let key = load_key()?;
+    let vault = open_vault(project, env, &key, &verified, Use::Read)?;
     // Before the warning and the render: this output is `eval`ed or fed to a dotenv loader, so
     // emitting one of these names is the same injection `run` refuses, one step later.
     refuse_process_control_vars(&vault, "export it")?;
@@ -787,7 +788,7 @@ pub fn scan(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<i32> {
     let mut short: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // Nothing staged needs no identity, so an empty commit asks for no keychain access.
     if !staged.is_empty() {
-        let identity = load_identity()?;
+        let key = load_key()?;
         for env in envs {
             // Listed in `config.toml` with no file on disk: no local file holds its values, so
             // there is nothing to match. An environment with only some of its files still fails
@@ -797,7 +798,7 @@ pub fn scan(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<i32> {
                 continue;
             }
             let verified = verify_or_refuse(&project, &env, "scan staged files")?;
-            let vault = match open_vault(&project, &env, &identity, &verified, Use::Read) {
+            let vault = match open_vault(&project, &env, &key, &verified, Use::Read) {
                 Ok(vault) => vault,
                 Err(e) if matches!(e.downcast_ref(), Some(bitfort_core::Error::NotARecipient)) => {
                     not_recipient.push(env);
@@ -1229,11 +1230,15 @@ pub fn member_add(
 }
 
 /// `bitfort member add --agent <name>`: mint an identity for an AI agent, add it to the target
-/// environment as a plain member, and print the two variables the agent's launcher needs
-/// (docs/SPEC.md §7.2). The agent holds a key to this environment only, and `member rm <name>`
-/// revokes it like any other member. Write path.
+/// environment as a plain member, and print what the agent's launcher needs (docs/SPEC.md
+/// §7.2). The agent holds a key to this environment only, and `member rm <name>` revokes it
+/// like any other member. Write path.
 ///
-/// The printed pair is the only copy of the key, so the guard of `identity new` applies: no
+/// By default only `BITFORT_IDENTITY` is printed, and the signing key is dropped with the
+/// identity, so the agent reads and no one can write a vault as it. `read_write` prints the
+/// signing key too.
+///
+/// What is printed is the only copy of the key, so the guard of `identity new` applies: no
 /// terminal without `--force`. The guard runs before the key exists and before the roster
 /// changes, so a refused run leaves nothing behind.
 pub fn member_add_agent(
@@ -1241,6 +1246,7 @@ pub fn member_add_agent(
     start: Option<&Path>,
     env: Option<&str>,
     name: &str,
+    read_write: bool,
     force: bool,
 ) -> Result<()> {
     let opened = open(start, env)?;
@@ -1268,12 +1274,14 @@ pub fn member_add_agent(
     let version = admit(&opened, &identity, &verified, &newcomer, Role::Member)?;
 
     let revoke = format!("bitfort --env {env} member rm {quoted}");
-    print_agent_identity(ui, &agent, name, env, version, &revoke).with_context(|| {
-        format!(
-            "agent '{name}' is now a member of '{env}', but its key was not printed\nremove \
+    print_agent_identity(ui, &agent, name, env, version, &revoke, read_write).with_context(
+        || {
+            format!(
+                "agent '{name}' is now a member of '{env}', but its key was not printed\nremove \
              it with: {revoke}"
-        )
-    })?;
+            )
+        },
+    )?;
     // To stderr, so that none of it lands in the key file that stdout is redirected to.
     eprintln!("Added agent {name} as member to '{env}' (roster v{version}).");
     eprintln!("Commit the change and open a PR so reviewers see the signed roster bump.");
@@ -1284,8 +1292,9 @@ pub fn member_add_agent(
     Ok(())
 }
 
-/// The output of `member add --agent`: `BITFORT_IDENTITY` and `BITFORT_SIGN_IDENTITY` as an
-/// identity file, as `identity new` prints them, or as one JSON object under `--json`.
+/// The output of `member add --agent`: an identity file, which a read-only agent's lacks
+/// `BITFORT_SIGN_IDENTITY`, or one JSON object under `--json`, whose `read_only` says which.
+/// The signing key is exported only when it is printed, so a read-only run makes no copy of it.
 fn print_agent_identity(
     ui: &Ui,
     agent: &Identity,
@@ -1293,24 +1302,38 @@ fn print_agent_identity(
     env: &str,
     version: u64,
     revoke: &str,
+    read_write: bool,
 ) -> Result<()> {
-    let (enc, sign) = (agent.enc_secret(), agent.sign_secret());
+    let enc = agent.enc_secret();
+    let sign = read_write.then(|| agent.sign_secret());
     if ui.json() {
-        return ui.emit_json(&json!({
+        let mut out = json!({
             (keystore::ENV_ENC): enc.as_str(),
-            (keystore::ENV_SIGN): sign.as_str(),
             "name": name,
             "env": env,
             "roster_version": version,
-        }));
+            "read_only": !read_write,
+        });
+        if let Some(sign) = &sign {
+            out[keystore::ENV_SIGN] = json!(sign.as_str());
+        }
+        return ui.emit_json(&out);
     }
+    let access = if read_write {
+        "reads and writes"
+    } else {
+        "reads only"
+    };
     // The identity-file parser skips `#` lines, so `> agent.key` needs no editing.
     ui.line(&format!(
-        "# bitfort agent '{name}', a member of '{env}' (roster v{version})"
+        "# bitfort agent '{name}', a member of '{env}' (roster v{version}); this key {access}"
     ))?;
     ui.line(&format!("# Revoke it with: {revoke}"))?;
     ui.line(&format!("{}={}", keystore::ENV_ENC, enc.as_str()))?;
-    ui.line(&format!("{}={}", keystore::ENV_SIGN, sign.as_str()))
+    match &sign {
+        Some(sign) => ui.line(&format!("{}={}", keystore::ENV_SIGN, sign.as_str())),
+        None => Ok(()),
+    }
 }
 
 /// The part of `member add` that both of its forms share: refuse a newcomer that would make the
@@ -1885,14 +1908,12 @@ impl VaultState {
         let Some(verified) = roster else {
             return Self::NoRoster;
         };
-        let identity = match Self::classify_identity(
-            keystore::find_identity(),
-            keystore::empty_identity_vars(),
-        ) {
-            Ok(identity) => identity,
-            Err(state) => return state,
-        };
-        match project.load_vault(env, &identity, verified) {
+        let key =
+            match Self::classify_identity(keystore::find_key(), keystore::empty_identity_vars()) {
+                Ok(key) => key,
+                Err(state) => return state,
+            };
+        match project.load_vault(env, &key, verified) {
             Ok(vault) => {
                 // Ahead of drift in this readout: both are failures and both are refused, but
                 // this one names a value someone put in the vault, which is the more specific
@@ -1920,14 +1941,14 @@ impl VaultState {
         }
     }
 
-    /// The identity [`keystore::find_identity`] found, or the state that says why there is
-    /// none. `empty` is what [`keystore::empty_identity_vars`] returned for the same lookup.
+    /// The key [`keystore::find_key`] found, or the state that says why there is none.
+    /// `empty` is what [`keystore::empty_identity_vars`] returned for the same lookup.
     fn classify_identity(
-        found: bitfort_core::Result<Option<Identity>>,
+        found: bitfort_core::Result<Option<LocalKey>>,
         empty: Vec<&'static str>,
-    ) -> std::result::Result<Identity, Self> {
+    ) -> std::result::Result<LocalKey, Self> {
         match found {
-            Ok(Some(identity)) => Ok(identity),
+            Ok(Some(key)) => Ok(key),
             Ok(None) => Err(Self::NoIdentity),
             Err(e @ bitfort_core::Error::Keyring(_)) => Err(Self::NoKeyring {
                 why: e.to_string(),
@@ -2197,8 +2218,8 @@ impl Opened {
     /// verb they name when refusing.
     fn read_vault(&self, action: &str) -> Result<Vault> {
         let verified = self.verified(action)?;
-        let identity = load_identity()?;
-        open_vault(&self.project, &self.env, &identity, &verified, Use::Read)
+        let key = load_key()?;
+        open_vault(&self.project, &self.env, &key, &verified, Use::Read)
     }
 }
 
@@ -2435,11 +2456,11 @@ fn conflict_shape(conflict: &bitfort_core::resolve::Conflict) -> &'static str {
 fn open_vault(
     project: &bitfort_core::Project,
     env: &str,
-    identity: &Identity,
+    key: &impl AsRef<DecryptionKey>,
     verified: &Verified,
     intent: Use,
 ) -> Result<Vault> {
-    let vault = project.load_vault(env, identity, verified)?;
+    let vault = project.load_vault(env, key, verified)?;
     check_drift(&vault, &verified.roster, env, intent)?;
     Ok(vault)
 }
@@ -2460,19 +2481,27 @@ fn discover(start: Option<&Path>) -> Result<bitfort_core::Project> {
     })
 }
 
-/// Load the identity for read/write paths, adding a hint about the headless path when
-/// none is configured (docs/SPEC.md §3.1). Only then: a configured source that fails reports
-/// its own error, and `keygen` would fail on that source too.
+/// Load the identity for a write path, adding a hint about the headless path when none is
+/// configured (docs/SPEC.md §3.1). Only then: a configured source that fails reports its own
+/// error, and `keygen` would fail on that source too. A read-only key is refused here.
 fn load_identity() -> Result<Identity> {
-    find_identity_hinted()?.ok_or_else(|| {
-        Failure::hinted(
-            format!(
-                "no identity available\nA local key is needed here; in CI/headless {}.",
-                set_env_advice(&keystore::empty_identity_vars())
-            ),
-            "bitfort keygen",
-        )
-    })
+    find_identity_hinted()?.ok_or_else(no_identity)
+}
+
+/// Load the key for a read path: [`load_identity`], with a read-only key accepted.
+fn load_key() -> Result<LocalKey> {
+    keyring_hinted(keystore::find_key())?.ok_or_else(no_identity)
+}
+
+/// The error for a path that needs a key when no source is configured.
+fn no_identity() -> anyhow::Error {
+    Failure::hinted(
+        format!(
+            "no identity available\nA local key is needed here; in CI/headless {}.",
+            set_env_advice(&keystore::empty_identity_vars())
+        ),
+        "bitfort keygen",
+    )
 }
 
 /// Adopt the existing identity if one is configured, else generate and store a new one.
@@ -2493,7 +2522,13 @@ fn acquire_identity() -> Result<(Identity, bool)> {
 /// §3.1). Any other error comes from a configured source and names it, so it passes as is.
 /// [`VaultState::classify_identity`] sorts the same errors for the vault line.
 fn find_identity_hinted() -> Result<Option<Identity>> {
-    keystore::find_identity().map_err(|e| match e {
+    keyring_hinted(keystore::find_identity())
+}
+
+/// `found`, with a keyring backend failure given the headless-path hint (see
+/// [`find_identity_hinted`]).
+fn keyring_hinted<T>(found: bitfort_core::Result<T>) -> Result<T> {
+    found.map_err(|e| match e {
         bitfort_core::Error::Keyring(_) => anyhow!(
             "{e}\nNo usable identity source: {}.",
             no_keyring_advice(&keystore::empty_identity_vars())

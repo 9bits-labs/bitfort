@@ -25,7 +25,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::chain::Chain;
 use crate::error::{Error, Result};
-use crate::identity::Identity;
+use crate::identity::{DecryptionKey, Identity};
 use crate::roster::{Roster, Signature};
 
 /// Current on-disk payload schema.
@@ -257,13 +257,11 @@ fn armor_encrypt(plaintext: &[u8], recipients: &[age::x25519::Recipient]) -> Res
 /// The buffer is wrapped so it is zeroized when the caller drops it: it holds every secret
 /// in the environment, and leaving it in freed heap is how a canary from a decrypted vault
 /// turned up in a core dump of the parent (invariant 6).
-fn armor_decrypt(armored: &str, identity: &Identity) -> Result<Zeroizing<Vec<u8>>> {
+fn armor_decrypt(armored: &str, key: &DecryptionKey) -> Result<Zeroizing<Vec<u8>>> {
     let reader = ArmoredReader::new(armored.as_bytes());
     let decryptor = age::Decryptor::new(reader).map_err(Error::decrypt)?;
     let mut stream = decryptor
-        .decrypt(std::iter::once(
-            identity.age_identity() as &dyn age::Identity
-        ))
+        .decrypt(std::iter::once(key.age_identity() as &dyn age::Identity))
         // "You hold no seat here" and "this file is damaged" have different fixes, so they
         // get different errors rather than one opaque decryption failure.
         .map_err(|e| match e {
@@ -482,15 +480,16 @@ impl Vault {
     /// `rotate`, which exists to re-sign such a vault.
     pub fn decrypt(
         armored: &str,
-        identity: &Identity,
+        key: &impl AsRef<DecryptionKey>,
         current: &Roster,
         chain: &Chain,
         expected_env: &str,
     ) -> Result<Self> {
         // "No seat here" holds only where the roster agrees. Reported as a missing seat, a file
         // replaced under a listed member read as healthy in `status` and `verify`.
-        let plaintext = armor_decrypt(armored, identity).map_err(|e| {
-            match (&e, current.member_by_enc_pubkey(&identity.enc_pubkey())) {
+        let key = key.as_ref();
+        let plaintext = armor_decrypt(armored, key).map_err(|e| {
+            match (&e, current.member_by_enc_pubkey(&key.enc_pubkey())) {
                 (Error::NotARecipient, Some(member)) => Error::NotAddressed(format!(
                     "roster v{} of '{expected_env}' lists this identity as '{}', but vault.enc \
                      is not addressed to it. The file was replaced, or it was written before \
@@ -1066,7 +1065,7 @@ mod tests {
 
     /// Decrypt to the raw payload, for tests that forge one field of it.
     fn document_of(armored: &str, identity: &Identity) -> Document<'static> {
-        let plaintext = armor_decrypt(armored, identity).unwrap();
+        let plaintext = armor_decrypt(armored, identity.as_ref()).unwrap();
         serde_json::from_slice(&plaintext).unwrap()
     }
 

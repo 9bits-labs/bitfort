@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::dotenv;
 use crate::error::{Error, Result};
 use crate::git;
-use crate::identity::Identity;
+use crate::identity::{DecryptionKey, Identity};
 use crate::roster::Roster;
 use crate::vault::Vault;
 
@@ -732,12 +732,17 @@ impl Project {
     /// a signature over its own payload, and checking it needs the set of keys allowed to have
     /// written one - the current roster, or the chain link the payload names. See
     /// [`Vault::decrypt`] for what that check refuses.
-    pub fn load_vault(&self, env: &str, identity: &Identity, verified: &Verified) -> Result<Vault> {
+    pub fn load_vault(
+        &self,
+        env: &str,
+        key: &impl AsRef<DecryptionKey>,
+        verified: &Verified,
+    ) -> Result<Vault> {
         let path = self.vault_path(env);
         // Name the file: a bare `No such file or directory` from `set`/`rotate`/`import`
         // gives the user nothing to act on.
         let armored = std::fs::read_to_string(&path).map_err(|e| Error::file("read", &path, e))?;
-        Vault::decrypt(&armored, identity, &verified.roster, &verified.chain, env)
+        Vault::decrypt(&armored, key, &verified.roster, &verified.chain, env)
     }
 
     /// The three inputs of an in-progress merge of this environment's vault, read from git's

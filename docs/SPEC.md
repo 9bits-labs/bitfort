@@ -102,15 +102,23 @@ Private keys are loaded from one of two sources, resolved in this order:
    hashes both public keys - names it in CLI output, not in the keyring.
 
 Notes:
-- A CI runner is supplied **both** halves of the identity. `BITFORT_IDENTITY` and
-  `BITFORT_SIGN_IDENTITY` are required together: `keystore::find_identity` errors when either is
-  set without the other, and neither half falls through to the identity file or the keyring.
-  The runner still must not mutate the roster; that is enforced by giving it a
-  plain member seat, not by withholding the signing key.
+- `BITFORT_IDENTITY` without `BITFORT_SIGN_IDENTITY` is a **read-only identity**, from the
+  environment or from an identity file. It decrypts and authenticates a vault, so `run`, `get`,
+  `list`, `export`, `scan`, `status` and `verify` work. Every command that writes refuses it
+  (`keystore::find_identity` returns `Error::ReadOnlyIdentity`) before it changes a file, and it
+  never falls through to the keyring: that would write as a different member than the one the
+  environment names. It cannot write a vault that readers accept, because every vault carries a
+  member's signature (§4.4, invariant 7) and the signing key is not there.
+  `BITFORT_SIGN_IDENTITY` without `BITFORT_IDENTITY` is an error, and does not fall through to
+  the identity file or the keyring. A keyring entry always holds both keys; an entry with one is
+  damaged.
+- A runner that only reads gets `BITFORT_IDENTITY` alone. A runner that writes gets both, and
+  still must not mutate the roster; that is enforced by giving it a plain member seat.
 - An empty variable counts as unset. A CI platform gives a job that may not read its secrets an
   empty string (on GitHub Actions, a pull request from a fork), and that job has no identity,
-  not a broken one, so `verify --strict` reports its vault as not checked (§5.5). Half a pair is
-  still refused when the other half is empty.
+  not a broken one, so `verify --strict` reports its vault as not checked (§5.5). An empty
+  `BITFORT_SIGN_IDENTITY` next to a `BITFORT_IDENTITY` is a read-only identity; an empty
+  `BITFORT_IDENTITY` next to a `BITFORT_SIGN_IDENTITY` is refused.
 - The CI identity is a normal roster **member** with its own keypair - added via `member add`
   like any teammate, then its private key placed in the CI platform's secret store. It is not a
   shared human key. This keeps it independently revocable and rotatable (see §8).
@@ -554,7 +562,7 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 | `bitfort hook install` | Write a git pre-commit hook that runs `bitfort scan --staged`. Never edits a hook it did not write; where one exists, or `core.hooksPath` is set, it prints the line to add. |
 | `bitfort env add <name>` | Create a new environment (own roster + vault), rooted at the same trust anchor. Anchor-holder only. |
 | `bitfort env list` | List environments and per-env roster/verification status. |
-| `bitfort member add <invite> [--maintainer] [--name <n>]` / `bitfort member add --agent <name> [--force]` | (maintainer) Add recipient to the target env, bump+sign roster, re-encrypt. With `--agent`, mint the recipient's identity, add it as a plain member, and print its secrets (§7.2). Requires the current roster to be committed. A display name must be printable ASCII (U+0020 to U+007E) of at most 64 characters, so it cannot forge a row in `member list` nor impersonate another member with an invisible character. |
+| `bitfort member add <invite> [--maintainer] [--name <n>]` / `bitfort member add --agent <name> [--read-write] [--force]` | (maintainer) Add recipient to the target env, bump+sign roster, re-encrypt. With `--agent`, mint the recipient's identity, add it as a plain member, and print its `BITFORT_IDENTITY`, which reads only; `--read-write` also prints its `BITFORT_SIGN_IDENTITY` (§7.2). Requires the current roster to be committed. A display name must be printable ASCII (U+0020 to U+007E) of at most 64 characters, so it cannot forge a row in `member list` nor impersonate another member with an invisible character. |
 | `bitfort member rm <name>` | (maintainer) Remove recipient, bump+sign roster, re-encrypt (see rotate). Refuses the last maintainer. Confirms first (skip with `-y`). |
 | `bitfort member list` | Show the target env's verified roster. Refuses a roster that does not verify (§5.5). |
 | `bitfort rotate` | Re-encrypt vault to current roster with fresh ciphertext; advises rotating the upstream values via `bitfort set`. |
@@ -786,9 +794,10 @@ CI-provider integrations, only a documented recipe:
    `keygen` cannot serve here: it is idempotent, so it returns the operator's own identity, and
    only `identity new` and `member add --agent` (§7.2) print private key material.
 2. Store both halves as secrets in the CI platform (GitHub Actions secret, GitLab CI variable,
-   etc.), exposed to the job as `BITFORT_IDENTITY` and `BITFORT_SIGN_IDENTITY`. The printed text
-   block is also a valid `BITFORT_IDENTITY_FILE` if the platform mounts files instead; the
-   `--json` form is not.
+   etc.), exposed to the job as `BITFORT_IDENTITY` and `BITFORT_SIGN_IDENTITY`. A job that only
+   reads gets `BITFORT_IDENTITY` alone, a read-only identity (§3.1). The printed text block is
+   also a valid `BITFORT_IDENTITY_FILE` if the platform mounts files instead; the `--json` form
+   is not.
 3. Check out **full history** - `actions/checkout` defaults to `fetch-depth: 1`, and a shallow
    clone cannot witness the highest committed `roster_version`, so anti-rollback is not enforced
    there (§4.3). Set `fetch-depth: 0` if the job runs `bitfort verify --strict`.
@@ -807,18 +816,23 @@ root-of-trust; it consolidates and versions it. See the threat model (§2) and �
 
 A cloud agent (a coding agent that runs on a vendor's machines) is a headless consumer like a
 CI job, so it uses the same mechanism: one identity, given to the agent's launcher as
-`BITFORT_IDENTITY` and `BITFORT_SIGN_IDENTITY`. `bitfort member add --agent <name>` makes that
-identity in one step:
+`BITFORT_IDENTITY`. By default the agent gets no `BITFORT_SIGN_IDENTITY`, so it is a read-only
+identity (§3.1). An agent reads text that other people write, and that text can steer it, so it
+does not get the power to change a value that every member of the environment then uses, and a
+reviewer could not see in a diff. `bitfort member add --agent <name>` makes that identity in one
+step:
 
 1. It mints a fresh identity, as `identity new` does, and never touches the keyring.
 2. It adds that identity to the target environment (`--env`) as a plain member, signed by the
    maintainer who runs it, and re-encrypts the vault. No other environment changes, so the agent
    is a recipient of that environment only (§4.1).
-3. It prints the two secrets to stdout: an identity file with a comment that names the agent,
-   its environment and the `member rm` command that revokes it, or under `--json` one object
-   with `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY`, `name`, `env` and `roster_version`. The
-   guard of `identity new` applies and runs before the key exists: stdout on a terminal is
-   refused without `--force`. Status lines and a warning go to stderr.
+3. It prints `BITFORT_IDENTITY` to stdout: an identity file with a comment that names the agent,
+   its environment, that the key reads only, and the `member rm` command that revokes it, or
+   under `--json` one object with `BITFORT_IDENTITY`, `name`, `env`, `roster_version` and
+   `"read_only": true`. The signing key is never printed and is dropped with the identity, so no
+   one can write a vault as the agent. `--read-write` prints `BITFORT_SIGN_IDENTITY` too (and
+   `"read_only": false`). The guard of `identity new` applies and runs before the key exists:
+   stdout on a terminal is refused without `--force`. Status lines and a warning go to stderr.
 
 `bitfort member rm <name>` revokes the agent like any member (§8). A cloud agent does not share
 the developer's keyring, so the environment boundary holds there. An agent that runs on the
@@ -826,9 +840,11 @@ developer's own machine, as the developer's user, gets only the protection the O
 the developer's identity (§2), and that identity opens every environment the developer is a
 member of. Run such an agent as another user or in a container that holds only its own identity.
 
-The agent is a member, so it can also write the vault of its environment. Each vault revision it
-writes carries its signature, and a reader resolves the author from the roster (§4.4). A
-read-only member role is not in v1.
+A read-only agent's vault edit is refused by every reader: it can encrypt to the roster's
+public keys, and it cannot sign. An agent added with `--read-write` is a member that writes, as
+any other: each vault revision it writes carries its signature, and a reader resolves the
+author from the roster (§4.4). The roster records no read-only role; read-only is which keys
+the holder has, so the roster format does not change.
 
 If the secrets cannot be written after the roster changed, the command fails, says that the
 agent is now a member whose key was not printed, and names the `member rm` command that removes

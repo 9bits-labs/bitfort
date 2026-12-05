@@ -74,6 +74,19 @@ fn with_pair(f: &Fixture, enc: &str, sign: &str, args: &[&str]) -> std::process:
         .unwrap()
 }
 
+/// Run `bitfort <args>` on a second machine that holds only `enc`: a read-only identity.
+fn with_enc(f: &Fixture, enc: &str, args: &[&str]) -> std::process::Output {
+    assert_cmd::Command::cargo_bin("bitfort")
+        .unwrap()
+        .current_dir(f.dir.path())
+        .env("BITFORT_IDENTITY", enc)
+        .env_remove("BITFORT_SIGN_IDENTITY")
+        .env_remove("BITFORT_IDENTITY_FILE")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
 /// The pair `enc` and `sign` reads `API_KEY=s3cret`, which the caller stored.
 fn assert_reads_api_key(f: &Fixture, enc: &str, sign: &str) {
     let read = with_pair(f, enc, sign, &["get", "API_KEY"]);
@@ -532,11 +545,11 @@ fn roster_version(f: &Fixture, env: &str) -> u64 {
         .roster_version
 }
 
-/// The whole flow: one command adds the agent, and the pair it prints reads the
-/// vault on a machine that holds nothing else. Stdout is the key file, so the status lines and
-/// the warning go to stderr.
+/// The whole flow: one command adds the agent, and the key it prints reads the vault on a
+/// machine that holds nothing else. Stdout is the key file, so the status lines and the warning
+/// go to stderr. The signing key is not printed: the agent reads only.
 #[test]
-fn an_agent_reads_its_environment_with_the_printed_pair() {
+fn an_agent_reads_its_environment_with_the_printed_key() {
     let f = init_project();
     bf(f.dir.path(), &f.id)
         .args(["set", "API_KEY=s3cret"])
@@ -565,12 +578,96 @@ fn an_agent_reads_its_environment_with_the_printed_pair() {
         printed.contains("# Revoke it with: bitfort --env development member rm 'bot'"),
         "{printed}"
     );
+    assert!(printed.contains("; this key reads only"), "{printed}");
+    assert!(!printed.contains("BITFORT_SIGN_IDENTITY"), "{printed}");
 
-    assert_reads_api_key(
+    let read = with_enc(
         &f,
+        printed_value(&printed, "BITFORT_IDENTITY"),
+        &["get", "API_KEY"],
+    );
+    assert!(
+        read.status.success(),
+        "the agent key could not read the vault: {}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&read.stdout), "s3cret\n");
+}
+
+/// A read-only agent cannot change its environment: each command that writes refuses its key
+/// before it changes a file, and says why. Without the refusal, a lone `BITFORT_IDENTITY` would
+/// send the command to the keyring, and on a developer machine it would write as the developer.
+/// `verify --strict` passes with the key, and checks the vault with it.
+#[test]
+fn a_read_only_agent_cannot_write() {
+    // In git and committed, so `verify --strict` has the history it needs.
+    let f = common::init_git_project();
+    bf(f.dir.path(), &f.id)
+        .args(["set", "API_KEY=s3cret"])
+        .assert()
+        .success();
+    let out = add_agent(&f, &["bot"]);
+    assert!(out.status.success());
+    common::git_commit_all(f.dir.path(), "add bot");
+    let printed = String::from_utf8(out.stdout).unwrap();
+    let enc = printed_value(&printed, "BITFORT_IDENTITY");
+    let vault = std::fs::read(common::vault_path(f.dir.path(), "development")).unwrap();
+
+    std::fs::write(f.dir.path().join("in.env"), "OTHER=x\n").unwrap();
+    for args in [
+        &["set", "API_KEY=changed"][..],
+        &["unset", "--yes", "API_KEY"],
+        &["import", "in.env"],
+        &["rotate"],
+        &["member", "rm", "--yes", "bot"],
+        &["env", "add", "staging"],
+    ] {
+        let run = with_enc(&f, enc, args);
+        assert!(!run.status.success(), "{args:?} wrote with a read-only key");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            stderr.contains("this identity can read but not write"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(common::vault_path(f.dir.path(), "development")).unwrap(),
+        vault
+    );
+    assert_eq!(roster_version(&f, "development"), 2);
+
+    let verify = with_enc(&f, enc, &["verify", "--strict"]);
+    let stdout = String::from_utf8_lossy(&verify.stdout);
+    assert!(verify.status.success(), "{stdout}");
+    assert!(stdout.contains("vault: 1 secret(s)"), "{stdout}");
+}
+
+/// `--read-write` prints the signing key too, and with it the agent can change a secret, as
+/// any member can.
+#[test]
+fn a_read_write_agent_gets_the_pair_and_can_write() {
+    let f = init_project();
+    bf(f.dir.path(), &f.id)
+        .args(["set", "API_KEY=s3cret"])
+        .assert()
+        .success();
+    let out = add_agent(&f, &["bot", "--read-write"]);
+    assert!(out.status.success());
+    let printed = String::from_utf8(out.stdout).unwrap();
+    assert!(printed.contains("; this key reads and writes"), "{printed}");
+    let (enc, sign) = (
         printed_value(&printed, "BITFORT_IDENTITY"),
         printed_value(&printed, "BITFORT_SIGN_IDENTITY"),
     );
+
+    let set = with_pair(&f, enc, sign, &["set", "--yes", "API_KEY=changed"]);
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let read = with_enc(&f, enc, &["get", "API_KEY"]);
+    assert_eq!(String::from_utf8_lossy(&read.stdout), "changed\n");
 }
 
 /// The printed block is a `BITFORT_IDENTITY_FILE` as it stands, comments and all.
@@ -618,18 +715,10 @@ fn the_agent_is_a_recipient_of_its_environment_only() {
     let out = add_agent(&f, &["bot"]);
     assert!(out.status.success());
     let printed = String::from_utf8(out.stdout).unwrap();
-    let (enc, sign) = (
-        printed_value(&printed, "BITFORT_IDENTITY"),
-        printed_value(&printed, "BITFORT_SIGN_IDENTITY"),
-    );
+    let enc = printed_value(&printed, "BITFORT_IDENTITY");
 
-    assert!(with_pair(&f, enc, sign, &["list"]).status.success());
-    let prod = with_pair(
-        &f,
-        enc,
-        sign,
-        &["--env", "production", "get", "PROD_SECRET"],
-    );
+    assert!(with_enc(&f, enc, &["list"]).status.success());
+    let prod = with_enc(&f, enc, &["--env", "production", "get", "PROD_SECRET"]);
     assert!(!prod.status.success(), "the agent read production");
     assert!(!String::from_utf8_lossy(&prod.stdout).contains('p'));
     assert_eq!(roster_version(&f, "production"), 1);
@@ -652,10 +741,9 @@ fn member_rm_revokes_the_agent() {
         .args(["member", "rm", "--yes", "bot"])
         .assert()
         .success();
-    let read = with_pair(
+    let read = with_enc(
         &f,
         printed_value(&printed, "BITFORT_IDENTITY"),
-        printed_value(&printed, "BITFORT_SIGN_IDENTITY"),
         &["get", "API_KEY"],
     );
     assert!(
@@ -665,10 +753,10 @@ fn member_rm_revokes_the_agent() {
     assert!(!String::from_utf8_lossy(&read.stdout).contains("s3cret"));
 }
 
-/// `--json` gives an automated launcher one object: the two variables, and where the agent
-/// was added.
+/// `--json` gives an automated launcher one object: the key, where the agent was added, and
+/// whether it reads only. `--read-write` adds the signing key and turns `read_only` off.
 #[test]
-fn agent_json_carries_the_pair_and_its_environment() {
+fn agent_json_carries_the_key_and_its_environment() {
     let f = init_project();
     bf(f.dir.path(), &f.id)
         .args(["set", "API_KEY=s3cret"])
@@ -684,15 +772,27 @@ fn agent_json_carries_the_pair_and_its_environment() {
         keys,
         [
             "BITFORT_IDENTITY",
-            "BITFORT_SIGN_IDENTITY",
             "env",
             "name",
+            "read_only",
             "roster_version"
         ]
     );
     assert_eq!(v["name"], "bot");
     assert_eq!(v["env"], "development");
     assert_eq!(v["roster_version"], 2);
+    assert_eq!(v["read_only"], true);
+    let read = with_enc(
+        &f,
+        v["BITFORT_IDENTITY"].as_str().unwrap(),
+        &["get", "API_KEY"],
+    );
+    assert_eq!(String::from_utf8_lossy(&read.stdout), "s3cret\n");
+
+    let out = add_agent(&f, &["writer", "--read-write", "--json"]);
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is not JSON");
+    assert_eq!(v["read_only"], false);
     assert_reads_api_key(
         &f,
         v["BITFORT_IDENTITY"].as_str().unwrap(),
@@ -733,7 +833,7 @@ fn agent_force_prints_on_a_terminal() {
     );
     assert_eq!(code, 0, "expected success with --force:\n{seen}");
     assert!(seen.contains("BITFORT_IDENTITY="), "{seen}");
-    assert!(seen.contains("BITFORT_SIGN_IDENTITY="), "{seen}");
+    assert!(!seen.contains("BITFORT_SIGN_IDENTITY="), "{seen}");
     assert_eq!(roster_version(&f, "development"), 2);
 }
 
@@ -773,7 +873,8 @@ fn a_taken_agent_name_is_refused_before_a_key_is_printed() {
 }
 
 /// `--agent` takes no invite and makes a plain member, so the invite and the flags that shape
-/// an invited member conflict with it, and `--force` means nothing without it.
+/// an invited member conflict with it, and `--force` and `--read-write` mean nothing without
+/// it.
 #[test]
 fn agent_conflicts_with_an_invite_and_its_flags() {
     let f = init_project();
@@ -784,6 +885,7 @@ fn agent_conflicts_with_an_invite_and_its_flags() {
         &["member", "add", "--agent", "bot", "--maintainer"],
         &["member", "add", "--agent", "bot", "--name", "other"],
         &["member", "add", "--force", invite.as_str()],
+        &["member", "add", "--read-write", invite.as_str()],
         &["member", "add"],
     ] {
         bf(f.dir.path(), &f.id).args(args).assert().code(2);

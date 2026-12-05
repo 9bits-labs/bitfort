@@ -19,18 +19,54 @@ pub(crate) const SIGN_PUBKEY_PREFIX: &str = "ed25519:";
 pub(crate) const B64: base64::engine::general_purpose::GeneralPurpose =
     base64::engine::general_purpose::STANDARD;
 
+/// The decryption half of an identity: the `age` key that opens a vault. Holding it alone
+/// is a read-only identity: it decrypts and authenticates a vault, and it cannot write one,
+/// because every vault carries a member's signature (docs/SPEC.md §3.1, invariant 7).
+pub struct DecryptionKey(age::x25519::Identity);
+
+impl DecryptionKey {
+    /// Parse the `BITFORT_IDENTITY` secret string. An error names the variable.
+    pub fn from_secret_string(enc: &str) -> Result<Self> {
+        enc.trim()
+            .parse()
+            .map(Self)
+            .map_err(|e: &str| Error::InvalidKey(format!("{ENV_ENC}: {e}")))
+    }
+
+    /// Public encryption key as an `age1...` string, the form the roster holds.
+    pub fn enc_pubkey(&self) -> String {
+        self.0.to_public().to_string()
+    }
+
+    /// Secret encryption key string (`AGE-SECRET-KEY-1...`), the value of `BITFORT_IDENTITY`.
+    pub fn enc_secret(&self) -> Zeroizing<String> {
+        Zeroizing::new(self.0.to_string().expose_secret().to_string())
+    }
+
+    pub(crate) fn age_identity(&self) -> &age::x25519::Identity {
+        &self.0
+    }
+}
+
 /// A locally-held identity. The private halves never leave the process except via
 /// [`Identity::enc_secret`] / [`Identity::sign_secret`], which callers persist only to
 /// the OS keyring or an out-of-band `BITFORT_IDENTITY` (see docs/SPEC.md §3.1).
 pub struct Identity {
-    enc: age::x25519::Identity,
+    enc: DecryptionKey,
     sign: SigningKey,
+}
+
+/// Every read path takes a [`DecryptionKey`], so a full identity passes as one.
+impl AsRef<DecryptionKey> for Identity {
+    fn as_ref(&self) -> &DecryptionKey {
+        &self.enc
+    }
 }
 
 impl Identity {
     /// Generate a fresh identity from the OS CSPRNG.
     pub fn generate() -> Result<Self> {
-        let enc = age::x25519::Identity::generate();
+        let enc = DecryptionKey(age::x25519::Identity::generate());
 
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).map_err(|e| Error::Random(e.to_string()))?;
@@ -44,10 +80,7 @@ impl Identity {
     /// names the variable that holds the bad secret, so it does not read like an error in a
     /// roster key.
     pub fn from_secret_strings(enc: &str, sign: &str) -> Result<Self> {
-        let enc: age::x25519::Identity = enc
-            .trim()
-            .parse()
-            .map_err(|e: &str| Error::InvalidKey(format!("{ENV_ENC}: {e}")))?;
+        let enc = DecryptionKey::from_secret_string(enc)?;
 
         // Decoded into a stack buffer that is wiped on every exit path. `decode` puts the seed
         // in a heap block of its own and frees it unwiped when the key fails part way. The
@@ -85,14 +118,9 @@ impl Identity {
         }
     }
 
-    /// The `age` recipient used to encrypt vaults to this identity.
-    pub fn recipient(&self) -> age::x25519::Recipient {
-        self.enc.to_public()
-    }
-
     /// Public encryption key as an `age1...` string (goes in the roster).
     pub fn enc_pubkey(&self) -> String {
-        self.recipient().to_string()
+        self.enc.enc_pubkey()
     }
 
     /// Public signing key as `ed25519:<base64>` (goes in the roster).
@@ -120,7 +148,7 @@ impl Identity {
 
     /// Secret encryption key string (`AGE-SECRET-KEY-1...`). Persist only to the keyring.
     pub fn enc_secret(&self) -> Zeroizing<String> {
-        Zeroizing::new(self.enc.to_string().expose_secret().to_string())
+        self.enc.enc_secret()
     }
 
     /// Secret signing key as base64. Persist only to the keyring.
@@ -136,9 +164,10 @@ impl Identity {
         self.sign.sign(msg)
     }
 
-    /// Borrow the `age` identity for decryption.
-    pub(crate) fn age_identity(&self) -> &age::x25519::Identity {
-        &self.enc
+    /// Keep the decryption half and drop the signing key, which zeroizes on drop: what is left
+    /// reads and cannot write.
+    pub fn into_decryption_key(self) -> DecryptionKey {
+        self.enc
     }
 }
 
@@ -186,6 +215,15 @@ mod tests {
             anchor_of(&a.enc_pubkey(), &a.sign_pubkey()),
             anchor_of(&a.enc_pubkey(), &b.sign_pubkey())
         );
+    }
+
+    #[test]
+    fn the_decryption_half_keeps_the_encryption_key() {
+        let id = Identity::generate().unwrap();
+        let (pubkey, secret) = (id.enc_pubkey(), id.enc_secret());
+        let key = id.into_decryption_key();
+        assert_eq!(key.enc_pubkey(), pubkey);
+        assert_eq!(key.enc_secret().as_str(), secret.as_str());
     }
 
     #[test]

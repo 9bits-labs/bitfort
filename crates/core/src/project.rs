@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::dotenv;
 use crate::error::{Error, Result};
 use crate::git;
-use crate::identity::Identity;
+use crate::identity::{DecryptionKey, Identity};
 use crate::roster::Roster;
 use crate::vault::Vault;
 
@@ -251,14 +251,14 @@ fn vault_bytes(vault: &Vault, roster: &Roster, identity: &Identity) -> Result<St
 fn decrypt_stage(
     blob: Vec<u8>,
     what: &str,
-    identity: &Identity,
+    key: &impl AsRef<DecryptionKey>,
     verified: &Verified,
     env: &str,
     rel: &str,
 ) -> Result<Box<Vault>> {
     let armored = String::from_utf8(blob)
         .map_err(|_| Error::Project(format!("the {what} {rel} is not text")))?;
-    Vault::decrypt(&armored, identity, &verified.roster, &verified.chain, env)
+    Vault::decrypt(&armored, key, &verified.roster, &verified.chain, env)
         .map(Box::new)
         .map_err(|e| Error::Project(format!("the {what} {rel}: {e}")))
 }
@@ -266,7 +266,7 @@ fn decrypt_stage(
 /// Authenticate index stage 1 for [`Project::load_vault_conflict`].
 fn merge_base(
     blob: Option<Vec<u8>>,
-    identity: &Identity,
+    key: &impl AsRef<DecryptionKey>,
     verified: &Verified,
     env: &str,
     rel: &str,
@@ -277,7 +277,7 @@ fn merge_base(
     let armored = String::from_utf8(blob)
         .map_err(|_| Error::Project(format!("the common ancestor of {rel} is not text")))?;
 
-    match Vault::decrypt(&armored, identity, &verified.roster, &verified.chain, env) {
+    match Vault::decrypt(&armored, key, &verified.roster, &verified.chain, env) {
         Ok(vault) => Ok(MergeBase::Found(Box::new(vault))),
         // Readable-but-unusable ancestors, and each says something about the past rather than
         // about this merge. `NotARecipient` and `NotAddressed`: written before this identity
@@ -732,12 +732,17 @@ impl Project {
     /// a signature over its own payload, and checking it needs the set of keys allowed to have
     /// written one - the current roster, or the chain link the payload names. See
     /// [`Vault::decrypt`] for what that check refuses.
-    pub fn load_vault(&self, env: &str, identity: &Identity, verified: &Verified) -> Result<Vault> {
+    pub fn load_vault(
+        &self,
+        env: &str,
+        key: &impl AsRef<DecryptionKey>,
+        verified: &Verified,
+    ) -> Result<Vault> {
         let path = self.vault_path(env);
         // Name the file: a bare `No such file or directory` from `set`/`rotate`/`import`
         // gives the user nothing to act on.
         let armored = std::fs::read_to_string(&path).map_err(|e| Error::file("read", &path, e))?;
-        Vault::decrypt(&armored, identity, &verified.roster, &verified.chain, env)
+        Vault::decrypt(&armored, key, &verified.roster, &verified.chain, env)
     }
 
     /// The three inputs of an in-progress merge of this environment's vault, read from git's
@@ -762,7 +767,7 @@ impl Project {
     pub fn load_vault_conflict(
         &self,
         env: &str,
-        identity: &Identity,
+        key: &impl AsRef<DecryptionKey>,
         verified: &Verified,
     ) -> Result<VaultConflict> {
         let Some(root) = self.git_root() else {
@@ -791,9 +796,9 @@ impl Project {
         };
 
         Ok(VaultConflict::Sides {
-            base: merge_base(base, identity, verified, env, &rel)?,
-            ours: decrypt_stage(ours, "our side of", identity, verified, env, &rel)?,
-            theirs: decrypt_stage(theirs, "their side of", identity, verified, env, &rel)?,
+            base: merge_base(base, key, verified, env, &rel)?,
+            ours: decrypt_stage(ours, "our side of", key, verified, env, &rel)?,
+            theirs: decrypt_stage(theirs, "their side of", key, verified, env, &rel)?,
         })
     }
 

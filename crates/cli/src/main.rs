@@ -155,9 +155,13 @@ enum MemberCommand {
         #[arg(long, conflicts_with = "agent")]
         name: Option<String>,
         /// Mint an identity for an AI agent, add it to this environment only, and print its
-        /// `BITFORT_IDENTITY` and `BITFORT_SIGN_IDENTITY`.
+        /// `BITFORT_IDENTITY`, which reads and cannot write.
         #[arg(long, value_name = "NAME", conflicts_with = "invite")]
         agent: Option<String>,
+        /// With `--agent`: also print `BITFORT_SIGN_IDENTITY`, so the agent can change secrets
+        /// (default: the signing key is destroyed, and the agent can only read).
+        #[arg(long, requires = "agent", conflicts_with = "invite")]
+        read_write: bool,
         /// With `--agent`: print to a terminal anyway (default: refuse, to avoid scrollback
         /// exposure).
         #[arg(long, requires = "agent", conflicts_with = "invite")]
@@ -389,11 +393,17 @@ fn main() -> ExitCode {
                 maintainer,
                 name,
                 agent,
+                read_write,
                 force,
             } => match (agent, invite) {
-                (Some(agent), _) => {
-                    commands::member_add_agent(&ui, start.as_deref(), env.as_deref(), &agent, force)
-                }
+                (Some(agent), _) => commands::member_add_agent(
+                    &ui,
+                    start.as_deref(),
+                    env.as_deref(),
+                    &agent,
+                    read_write,
+                    force,
+                ),
                 (None, Some(invite)) => commands::member_add(
                     start.as_deref(),
                     env.as_deref(),

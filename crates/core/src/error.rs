@@ -25,6 +25,15 @@ pub enum Error {
     #[error("invalid key material: {0}")]
     InvalidKey(String),
 
+    /// The identity holds `BITFORT_IDENTITY` and no `BITFORT_SIGN_IDENTITY`: it reads, and a
+    /// write needs the signing key (docs/SPEC.md §3.1). Kept apart from [`Error::InvalidKey`]:
+    /// nothing is malformed, and the fix is a different identity, not a corrected value.
+    #[error(
+        "this identity can read but not write: it has no BITFORT_SIGN_IDENTITY, and every \
+         write is signed with it"
+    )]
+    ReadOnlyIdentity,
+
     #[error("encryption failed: {0}")]
     Encrypt(String),
 

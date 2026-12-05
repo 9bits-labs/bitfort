@@ -69,6 +69,10 @@ Write either file outside the repository: `.gitignore` covers only `.env*`, so `
 pick it up. Delete the file after you put the values in your CI secret store. Both forms also
 print a warning on standard error.
 
+A machine that only reads secrets needs `BITFORT_IDENTITY` alone. Without
+`BITFORT_SIGN_IDENTITY`, the identity is read-only: `run`, `get`, `list`, `export`, `status` and
+`verify` work, and every command that writes refuses it.
+
 The minted identity is not stored in your keyring and is a member of nothing until a maintainer
 runs `member add` with that invite. See [CI and headless use](/docs/ci).
 
@@ -191,10 +195,10 @@ anti-rollback. Prints the trust anchor for out-of-band comparison.
 `--strict` exits non-zero on any failure, including a protection that could only be applied on
 a best-effort basis, such as anti-rollback in a shallow clone. Use it in CI.
 
-The vault signature needs a local identity to check. With no identity, `verify` reports the
-vault as not checked, and `--strict` still passes. An identity that is configured but does not
-load is different: a malformed `BITFORT_SIGN_IDENTITY`, half of the pair, an identity file
-that cannot be read, or a damaged keyring entry. `--strict` fails on it, because in CI it is a
+The vault signature needs a local identity to check, and a read-only one is enough. With no
+identity, `verify` reports the vault as not checked, and `--strict` still passes. An identity
+that is configured but does not load is different: a malformed key, `BITFORT_SIGN_IDENTITY`
+without `BITFORT_IDENTITY`, an identity file that cannot be read, or a damaged keyring entry. `--strict` fails on it, because in CI it is a
 broken secret. An empty
 variable counts as unset, so a CI job that gets empty secrets, such as a pull request from a
 fork, has no identity and passes.
@@ -218,19 +222,25 @@ re-encrypt. Maintainers only.
 name suggested in the invite.
 
 `--agent <NAME>` takes no invite. It mints an identity for an AI agent, adds it to the target
-environment as a plain member, and prints the `BITFORT_IDENTITY` and `BITFORT_SIGN_IDENTITY` that
-the agent's launcher needs. The agent is a recipient of that environment only, and
-`bitfort member rm <NAME>` revokes it. The output has the guards of `identity new`: it refuses a
-terminal without `--force`, and the block it writes is a valid `BITFORT_IDENTITY_FILE`. With
-`--json` it prints one object with the two variables, `name`, `env` and `roster_version`.
+environment as a plain member, and prints the `BITFORT_IDENTITY` that the agent's launcher needs.
+The agent is a recipient of that environment only, and `bitfort member rm <NAME>` revokes it. The
+output has the guards of `identity new`: it refuses a terminal without `--force`, and the block
+it writes is a valid `BITFORT_IDENTITY_FILE`. With `--json` it prints one object with
+`BITFORT_IDENTITY`, `name`, `env`, `roster_version` and `read_only`.
 
 ```bash
 (umask 077; bitfort --env development member add --agent claude-web > ~/agent.key)
 ```
 
-Put the two values in the agent platform's secret store, then delete the file. The agent can
-also change secrets in its environment, as any member can, and each vault it writes carries its
-signature.
+Put the value in the agent platform's secret store, then delete the file. The agent can read the
+secrets of its environment and cannot sign a vault: its signing key is destroyed, and a vault
+that no member signed is refused, so a vault the agent writes fails `verify`. The agent can
+still put back an older `vault.enc` that a member signed for the current roster version, and
+that file passes `verify`. Reject a change to `vault.enc` from the agent that you did not ask for.
+
+`--read-write` also prints `BITFORT_SIGN_IDENTITY`, and `"read_only": false` with it under
+`--json`. With both values the agent can change secrets in its environment, as any member can,
+and each vault it writes carries its signature.
 
 A display name must be printable ASCII (U+0020 to U+007E) of at most 64 characters. The name
 sits inside the signed roster and `member list` prints it back, so a newline would show one

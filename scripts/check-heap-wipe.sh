@@ -105,6 +105,7 @@ invite=$("$bin" identity new --force --name second 2>/dev/null |
 watch "member add" 0 "" member add --yes "$invite"
 watch "member rm" 0 "" member rm --yes second
 watch "member add --agent" 0 "" member add --agent bot
+watch "member add --agent --read-write" 0 "" member add --agent writer --read-write
 
 # A conflict on A: main holds $ours, a branch holds $theirs.
 bf set --yes A=base
@@ -128,6 +129,15 @@ chmod 600 "$work/id.key"
 unset BITFORT_IDENTITY BITFORT_SIGN_IDENTITY
 export BITFORT_IDENTITY_FILE=$work/id.key
 watch "get (identity file)" 0 "" get A
+
+# The decryption key alone: a read-only identity.
+unset BITFORT_IDENTITY_FILE
+set -a
+# shellcheck source=/dev/null
+. "$work/id.key"
+set +a
+unset BITFORT_SIGN_IDENTITY
+watch "get (read-only)" 0 "" get A
 
 [ "$failed" -eq 0 ] || exit 1
 echo "ok: no secret left in freed heap memory"

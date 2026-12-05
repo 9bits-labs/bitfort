@@ -1,7 +1,8 @@
 //! Identity source resolution (docs/SPEC.md §3.1). On a developer machine the
 //! identity lives in the OS keyring; in headless/CI environments it is supplied
 //! out-of-band via `BITFORT_IDENTITY` (+ `BITFORT_SIGN_IDENTITY`) or a file named
-//! by `BITFORT_IDENTITY_FILE`.
+//! by `BITFORT_IDENTITY_FILE`. An env source with `BITFORT_IDENTITY` alone is a read-only
+//! identity: it decrypts, and every write refuses it.
 //!
 //! Resolution order: env vars, then env-named file, then keyring.
 
@@ -12,7 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::dotenv;
 use crate::error::{Error, Result};
-use crate::identity::Identity;
+use crate::identity::{DecryptionKey, Identity};
 
 /// Secret encryption key (age identity string).
 pub const ENV_ENC: &str = "BITFORT_IDENTITY";
@@ -29,28 +30,71 @@ pub const IDENTITY_VARS: [&str; 3] = [ENV_ENC, ENV_SIGN, ENV_FILE];
 pub const KEYRING_SERVICE: &str = "bitfort";
 const IDENTITY_ACCOUNT: &str = "identity";
 
-/// Load the local identity, trying each source in precedence order. `Ok(None)` means no
+/// The local key a source supplied: a full identity, or only its decryption half.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value per process, on the stack; a box would put the keys in a heap block \
+              that a move out of it frees"
+)]
+pub enum LocalKey {
+    Full(Identity),
+    /// `BITFORT_IDENTITY` with no `BITFORT_SIGN_IDENTITY`, from the environment or an identity
+    /// file. It reads, and a write refuses it with [`Error::ReadOnlyIdentity`].
+    ReadOnly(DecryptionKey),
+}
+
+impl LocalKey {
+    /// The key from its secret strings: without the signing key it is read-only.
+    fn from_secrets(enc: &str, sign: Option<&str>) -> Result<Self> {
+        match sign {
+            Some(sign) => Identity::from_secret_strings(enc, sign).map(Self::Full),
+            None => DecryptionKey::from_secret_string(enc).map(Self::ReadOnly),
+        }
+    }
+
+    /// The full identity a write needs. A read-only key is [`Error::ReadOnlyIdentity`], not
+    /// "none": a caller that took the keyring instead would write as a different member than
+    /// the one the environment names.
+    pub fn into_identity(self) -> Result<Identity> {
+        match self {
+            Self::Full(identity) => Ok(identity),
+            Self::ReadOnly(_) => Err(Error::ReadOnlyIdentity),
+        }
+    }
+}
+
+impl AsRef<DecryptionKey> for LocalKey {
+    fn as_ref(&self) -> &DecryptionKey {
+        match self {
+            Self::Full(identity) => identity.as_ref(),
+            Self::ReadOnly(key) => key,
+        }
+    }
+}
+
+/// Load the local key, trying each source in precedence order. A write takes the identity
+/// with [`LocalKey::into_identity`]. `Ok(None)` means no
 /// identity is configured anywhere, and every other failure is an `Err`, so a caller can tell
 /// the case where generating an identity or advising `keygen` fits from a source that does not
-/// load. A misconfigured env source (e.g. `BITFORT_IDENTITY` set but malformed, or one of the
-/// pair set without the other) is a hard error, not "none" - otherwise a typo would silently
-/// mint a second identity instead of surfacing the mistake.
-pub fn find_identity() -> Result<Option<Identity>> {
-    if let Some(identity) = identity_from_env(|var| std::env::var_os(var))? {
-        return Ok(Some(identity));
+/// load. A misconfigured env source (e.g. `BITFORT_IDENTITY` set but malformed, or
+/// `BITFORT_SIGN_IDENTITY` set without it) is a hard error, not "none" - otherwise a typo would
+/// silently mint a second identity instead of surfacing the mistake.
+pub fn find_key() -> Result<Option<LocalKey>> {
+    if let Some(key) = key_from_env(|var| std::env::var_os(var))? {
+        return Ok(Some(key));
     }
     match keyring_get(IDENTITY_ACCOUNT)? {
         None => Ok(None),
         // Wrap the returned blob so the plaintext secrets it holds are zeroized on drop.
-        Some(blob) => build_identity(&Zeroizing::new(blob)).map(Some),
+        Some(blob) => build_identity(&Zeroizing::new(blob)).map(|id| Some(LocalKey::Full(id))),
     }
 }
 
-/// The env sources, in precedence order: the variable pair, then the file named by
-/// [`ENV_FILE`]. `None` means neither is configured and the caller goes on to the keyring.
+/// The env sources, in precedence order: the variables, then the file named by [`ENV_FILE`].
+/// `None` means neither is configured and the caller goes on to the keyring.
 ///
-/// Half a pair is an error, whichever half it is, and it is raised before the file is read, so
-/// the stray half is never ignored in favor of another source.
+/// [`ENV_ENC`] alone is a read-only key. [`ENV_SIGN`] alone is an error, raised before the file
+/// is read, so the stray half is never ignored in favor of another source.
 ///
 /// An empty variable counts as unset. A CI platform gives a job that may not read its secrets
 /// an empty string (on GitHub Actions, a pull request from a fork), and that job has no
@@ -58,7 +102,7 @@ pub fn find_identity() -> Result<Option<Identity>> {
 ///
 /// `var` reads one variable: `std::env::var_os` in use, a fixed list in the tests, so the
 /// rules are tested without changing the process environment and without the keyring.
-fn identity_from_env(var: impl Fn(&str) -> Option<OsString>) -> Result<Option<Identity>> {
+fn key_from_env(var: impl Fn(&str) -> Option<OsString>) -> Result<Option<LocalKey>> {
     let var = |name: &str| var(name).filter(|value| !value.is_empty());
     // `var_os` so a present-but-non-UTF-8 value is a clear error instead of silently
     // falling through to a different source (security review #3).
@@ -68,13 +112,11 @@ fn identity_from_env(var: impl Fn(&str) -> Option<OsString>) -> Result<Option<Id
             .map_err(|_| Error::InvalidKey(format!("{var} is set but not valid UTF-8")))
     };
     match (var(ENV_ENC), var(ENV_SIGN)) {
-        (Some(enc), Some(sign)) => {
-            let (enc, sign) = (secret(enc, ENV_ENC)?, secret(sign, ENV_SIGN)?);
-            Identity::from_secret_strings(&enc, &sign).map(Some)
+        (Some(enc), sign) => {
+            let enc = secret(enc, ENV_ENC)?;
+            let sign = sign.map(|sign| secret(sign, ENV_SIGN)).transpose()?;
+            LocalKey::from_secrets(&enc, sign.as_deref().map(String::as_str)).map(Some)
         }
-        (Some(_), None) => Err(Error::InvalidKey(format!(
-            "{ENV_SIGN} must be set when {ENV_ENC} is set"
-        ))),
         (None, Some(_)) => Err(Error::InvalidKey(format!(
             "{ENV_ENC} must be set when {ENV_SIGN} is set"
         ))),
@@ -86,13 +128,13 @@ fn identity_from_env(var: impl Fn(&str) -> Option<OsString>) -> Result<Option<Id
 }
 
 /// The variables of [`IDENTITY_VARS`] that are set to an empty string, which
-/// [`identity_from_env`] counts as unset. The CLI names them in its advice to set the
+/// [`key_from_env`] counts as unset. The CLI names them in its advice to set the
 /// variables, so that advice does not read as already followed.
 pub fn empty_identity_vars() -> Vec<&'static str> {
     empty_vars(|var| std::env::var_os(var))
 }
 
-/// [`empty_identity_vars`] over `var`, the reader [`identity_from_env`] takes.
+/// [`empty_identity_vars`] over `var`, the reader [`key_from_env`] takes.
 fn empty_vars(var: impl Fn(&str) -> Option<OsString>) -> Vec<&'static str> {
     IDENTITY_VARS
         .into_iter()
@@ -100,8 +142,9 @@ fn empty_vars(var: impl Fn(&str) -> Option<OsString>) -> Vec<&'static str> {
         .collect()
 }
 
-/// Load an identity from a `BITFORT_IDENTITY_FILE`-style file.
-pub fn load_identity_file(path: &Path) -> Result<Identity> {
+/// Load a key from a `BITFORT_IDENTITY_FILE`-style file. A file with [`ENV_ENC`] alone is a
+/// read-only key, as the same variable alone in the environment is.
+pub fn load_identity_file(path: &Path) -> Result<LocalKey> {
     // Quoted: the path comes from the environment, and the message goes to a terminal.
     let shown = dotenv::quoted_path(path);
     let origin = format!("identity file {shown}");
@@ -125,13 +168,13 @@ pub fn load_identity_file(path: &Path) -> Result<Identity> {
     identity_from_text(&contents, &origin)
 }
 
-/// Build an identity from the text of an identity file or a keyring entry. Every key error
-/// starts with `origin`: a parse error alone gives only a line number, and the variable a key
-/// error names is not set in the environment, so the name alone would send the user to the
-/// wrong place.
-fn identity_from_text(contents: &str, origin: &str) -> Result<Identity> {
+/// Build a key from the text of an identity file or a keyring entry. Every key error starts
+/// with `origin`: a parse error alone gives only a line number, and the variable a key error
+/// names is not set in the environment, so the name alone would send the user to the wrong
+/// place.
+fn identity_from_text(contents: &str, origin: &str) -> Result<LocalKey> {
     parse_identity_file(contents)
-        .and_then(|(enc, sign)| Identity::from_secret_strings(&enc, &sign))
+        .and_then(|(enc, sign)| LocalKey::from_secrets(&enc, sign.as_deref().map(String::as_str)))
         .map_err(|e| match e {
             Error::InvalidKey(m) => Error::InvalidKey(format!("{origin}: {m}")),
             e => e,
@@ -140,8 +183,8 @@ fn identity_from_text(contents: &str, origin: &str) -> Result<Identity> {
 
 /// Parse the two key variables out of a dotenv-style identity file, with the parser `import`
 /// uses, so a file a shell can source (`export` prefixes, single quotes) reads the same here.
-/// Unknown keys are skipped.
-fn parse_identity_file(contents: &str) -> Result<(Zeroizing<String>, Zeroizing<String>)> {
+/// Unknown keys are skipped. [`ENV_SIGN`] may be absent: that file is a read-only key.
+fn parse_identity_file(contents: &str) -> Result<(Zeroizing<String>, Option<Zeroizing<String>>)> {
     let mut enc = None;
     let mut sign = None;
     let pairs = dotenv::parse(contents).map_err(|e| Error::InvalidKey(e.to_string()))?;
@@ -153,7 +196,6 @@ fn parse_identity_file(contents: &str) -> Result<(Zeroizing<String>, Zeroizing<S
         }
     }
     let enc = enc.ok_or_else(|| Error::InvalidKey(format!("{ENV_ENC} is missing")))?;
-    let sign = sign.ok_or_else(|| Error::InvalidKey(format!("{ENV_SIGN} is missing")))?;
     Ok((enc, sign))
 }
 
@@ -165,9 +207,13 @@ pub fn store_identity(identity: &Identity) -> Result<()> {
 }
 
 /// Rebuild an identity from a stored blob, reusing the identity-file parser so the
-/// serialization format lives in exactly one place.
+/// serialization format lives in exactly one place. `store_identity` writes both secrets, so
+/// a blob without the signing key is damaged, not a read-only key.
 fn build_identity(blob: &str) -> Result<Identity> {
-    identity_from_text(blob, &keyring_origin())
+    let origin = keyring_origin();
+    identity_from_text(blob, &origin)?
+        .into_identity()
+        .map_err(|_| Error::InvalidKey(format!("{origin}: {ENV_SIGN} is missing")))
 }
 
 /// Where a key error from the keyring item was read. It names the item: no bitfort command
@@ -246,7 +292,7 @@ mod tests {
         );
         let (enc, sign) = parse_identity_file(&contents).unwrap();
         assert_eq!(enc.as_str(), id.enc_secret().as_str());
-        assert_eq!(sign.as_str(), id.sign_secret().as_str());
+        assert_eq!(sign.unwrap().as_str(), id.sign_secret().as_str());
     }
 
     /// A file a shell can source parses to the same values: an `export` prefix and a
@@ -262,7 +308,30 @@ mod tests {
         );
         let (enc, sign) = parse_identity_file(&contents).unwrap();
         assert_eq!(enc.as_str(), id.enc_secret().as_str());
-        assert_eq!(sign.as_str(), id.sign_secret().as_str());
+        assert_eq!(sign.unwrap().as_str(), id.sign_secret().as_str());
+    }
+
+    /// The read-only key a source gave, for a test that expects one.
+    fn read_only(key: LocalKey) -> DecryptionKey {
+        match key {
+            LocalKey::ReadOnly(key) => key,
+            LocalKey::Full(_) => panic!("expected a read-only key, got a full identity"),
+        }
+    }
+
+    /// A write takes the identity out of the key, and a read-only key refuses it.
+    #[test]
+    fn only_a_full_key_gives_an_identity() {
+        let id = Identity::generate().unwrap();
+        let (enc, sign) = (id.enc_secret(), id.sign_secret());
+        let full = LocalKey::from_secrets(&enc, Some(&sign)).unwrap();
+        assert_eq!(full.into_identity().unwrap().anchor(), id.anchor());
+        let err = LocalKey::from_secrets(&enc, None).unwrap().into_identity();
+        assert!(
+            matches!(err, Err(Error::ReadOnlyIdentity)),
+            "{:?}",
+            err.err()
+        );
     }
 
     /// A missing key starts with where the text was read, the same as a bad line and a
@@ -299,7 +368,7 @@ mod tests {
         assert!(!err.contains("bitfort set"), "{err}");
     }
 
-    /// The lookup the tests hand to [`identity_from_env`]: `vars` and nothing else.
+    /// The lookup the tests hand to [`key_from_env`]: `vars` and nothing else.
     fn lookup<'a>(vars: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
         move |var| {
             vars.iter()
@@ -308,22 +377,36 @@ mod tests {
         }
     }
 
-    /// Half a pair is refused whichever half it is, and before the file is read: the file
-    /// here does not exist, so a read would fail with another error. `Ok(None)` would send
-    /// the caller to the keyring, which this test never reaches, as an e2e run would.
+    /// A lone signing key is refused, and before the file is read: the file here does not
+    /// exist, so a read would fail with another error. `Ok(None)` would send the caller to the
+    /// keyring, which this test never reaches, as an e2e run would.
     #[test]
-    fn half_a_pair_is_refused_before_the_file() {
+    fn a_lone_signing_key_is_refused_before_the_file() {
         let id = Identity::generate().unwrap();
-        let (enc, sign) = (id.enc_secret(), id.sign_secret());
+        let sign = id.sign_secret();
         let file = (ENV_FILE, "/nonexistent/bitfort/id");
-        for (vars, missing) in [
-            (&[(ENV_ENC, enc.as_str())][..], ENV_SIGN),
-            (&[(ENV_SIGN, sign.as_str())], ENV_ENC),
-            (&[(ENV_ENC, enc.as_str()), file], ENV_SIGN),
-            (&[(ENV_SIGN, sign.as_str()), file], ENV_ENC),
+        for vars in [
+            &[(ENV_SIGN, sign.as_str())][..],
+            &[(ENV_SIGN, sign.as_str()), file],
         ] {
-            let err = identity_from_env(lookup(vars)).err().unwrap().to_string();
-            assert!(err.contains(&format!("{missing} must be set")), "{err}");
+            let err = key_from_env(lookup(vars)).err().unwrap().to_string();
+            assert!(err.contains(&format!("{ENV_ENC} must be set")), "{err}");
+        }
+    }
+
+    /// A lone encryption key is a read-only key for that identity, and it wins over the file
+    /// as the pair does: the file does not exist, so reading it would fail.
+    #[test]
+    fn a_lone_encryption_key_is_read_only_and_wins_over_the_file() {
+        let id = Identity::generate().unwrap();
+        let enc = id.enc_secret();
+        let file = (ENV_FILE, "/nonexistent/bitfort/id");
+        for vars in [
+            &[(ENV_ENC, enc.as_str())][..],
+            &[(ENV_ENC, enc.as_str()), file],
+        ] {
+            let key = read_only(key_from_env(lookup(vars)).unwrap().unwrap());
+            assert_eq!(key.enc_pubkey(), id.enc_pubkey());
         }
     }
 
@@ -332,26 +415,33 @@ mod tests {
         let id = Identity::generate().unwrap();
         let (enc, sign) = (id.enc_secret(), id.sign_secret());
         let vars = [(ENV_ENC, enc.as_str()), (ENV_SIGN, sign.as_str())];
-        let found = identity_from_env(lookup(&vars)).unwrap().unwrap();
+        let found = key_from_env(lookup(&vars))
+            .unwrap()
+            .unwrap()
+            .into_identity()
+            .unwrap();
         assert_eq!(found.anchor(), id.anchor());
-        assert!(identity_from_env(lookup(&[])).unwrap().is_none());
+        assert!(key_from_env(lookup(&[])).unwrap().is_none());
     }
 
     /// An empty variable counts as unset: a fork's pull request gets empty secrets, and that
-    /// job has no identity, not a broken one. Half a pair is still refused when the other
-    /// half is empty.
+    /// job has no identity, not a broken one. So an empty signing key next to an encryption
+    /// key is a read-only key, and an empty encryption key next to a signing key is refused.
     #[test]
     fn an_empty_variable_counts_as_unset() {
         let id = Identity::generate().unwrap();
-        let enc = id.enc_secret();
+        let (enc, sign) = (id.enc_secret(), id.sign_secret());
         let empty = [(ENV_ENC, ""), (ENV_SIGN, ""), (ENV_FILE, "")];
-        assert!(identity_from_env(lookup(&empty)).unwrap().is_none());
+        assert!(key_from_env(lookup(&empty)).unwrap().is_none());
         assert_eq!(empty_vars(lookup(&empty)), IDENTITY_VARS);
 
-        let half = [(ENV_ENC, enc.as_str()), (ENV_SIGN, "")];
-        let err = identity_from_env(lookup(&half)).err().unwrap().to_string();
-        assert!(err.contains(&format!("{ENV_SIGN} must be set")), "{err}");
-        assert_eq!(empty_vars(lookup(&half)), [ENV_SIGN]);
+        let no_sign = [(ENV_ENC, enc.as_str()), (ENV_SIGN, "")];
+        read_only(key_from_env(lookup(&no_sign)).unwrap().unwrap());
+        assert_eq!(empty_vars(lookup(&no_sign)), [ENV_SIGN]);
+
+        let no_enc = [(ENV_ENC, ""), (ENV_SIGN, sign.as_str())];
+        let err = key_from_env(lookup(&no_enc)).err().unwrap().to_string();
+        assert!(err.contains(&format!("{ENV_ENC} must be set")), "{err}");
         assert!(empty_vars(lookup(&[])).is_empty());
     }
 
@@ -387,10 +477,7 @@ mod tests {
         let why = format!("{ENV_SIGN} is not valid base64: character 43 is wrong");
 
         for (err, origin) in [
-            (
-                identity_from_env(lookup(&vars)).err().unwrap(),
-                String::new(),
-            ),
+            (key_from_env(lookup(&vars)).err().unwrap(), String::new()),
             (
                 load_identity_file(file.path()).err().unwrap(),
                 format!("identity file \"{}\": ", file.path().display()),
@@ -419,9 +506,24 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = load_identity_file(file.path()).unwrap();
+        let loaded = load_identity_file(file.path())
+            .unwrap()
+            .into_identity()
+            .unwrap();
         assert_eq!(loaded.enc_pubkey(), id.enc_pubkey());
         assert_eq!(loaded.anchor(), id.anchor());
+    }
+
+    /// A file with the encryption key alone is a read-only key, as the variable alone is. The
+    /// keyring entry is different: `store_identity` writes both, so there the same text is a
+    /// damaged entry (see [`a_missing_key_error_starts_with_its_origin`]).
+    #[test]
+    fn an_identity_file_without_the_signing_key_is_read_only() {
+        let id = Identity::generate().unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write!(file, "# agent\n{ENV_ENC}={}\n", id.enc_secret().as_str()).unwrap();
+        let key = read_only(load_identity_file(file.path()).unwrap());
+        assert_eq!(key.enc_pubkey(), id.enc_pubkey());
     }
 
     /// A file that cannot be read names itself. The OS error says only "No such file or
@@ -500,7 +602,7 @@ mod tests {
     #[test]
     #[ignore]
     fn keyring_roundtrip() {
-        // The keyring alone: `find_identity` would take an identity from the environment.
+        // The keyring alone: `find_key` would take an identity from the environment.
         let stored = || build_identity(&keyring_get(IDENTITY_ACCOUNT).unwrap().unwrap());
         let id = Identity::generate().unwrap();
         store_identity(&id).unwrap();

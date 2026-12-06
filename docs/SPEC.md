@@ -561,7 +561,7 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 | Command | Purpose |
 |---|---|
 | `bitfort status` | One-screen readout of the environment's security posture (roster, vault, git/gitignore state) and the next step. Read path. |
-| `bitfort init [--name <n>]` | Create `.bitfort/`, generate initializer identity, pin anchor fingerprint, write `development` roster v1 + empty vault. Ensures `.env*` is gitignored. On a TTY it is a guided wizard (prompts name/first env, offers to import a discovered `.env` and to `git init`+commit); off a TTY it stays fully non-interactive with defaults. |
+| `bitfort init [--name <n>] [--no-agents-md]` | Create `.bitfort/`, generate initializer identity, pin anchor fingerprint, write `development` roster v1 + empty vault. Ensures `.env*` is gitignored. Writes the block for coding agents into `AGENTS.md` and an existing `CLAUDE.md` (§7.2) unless `--no-agents-md`. On a TTY it is a guided wizard (prompts name/first env, offers to import a discovered `.env` and to `git init`+commit); off a TTY it stays fully non-interactive with defaults. |
 | `bitfort keygen [--name <n>]` | Generate a local identity if none exists (idempotent); print public keys / invite blob. `--name` is the display name embedded in the invite. |
 | `bitfort identity new [--name <n>] [--force]` | Mint a fresh identity for a machine with no keyring (CI, containers) and print both secrets plus its invite blob (§7.1); never touches the keyring. Refuses a terminal without `--force`. `--json` prints one object with the keys `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY` and `invite`; that form is not an identity file. |
 | `bitfort import <path> [--env <name>] [--delete-source]` | Migrate an existing `.env` (or dotenv-format file) into the vault. The adoption on-ramp; advises deleting the source `.env` (or deletes it with `--delete-source`). |
@@ -879,6 +879,13 @@ step:
    one can write a vault as the agent. `--read-write` prints `BITFORT_SIGN_IDENTITY` too (and
    `"read_only": false`). The guard of `identity new` applies and runs before the key exists:
    stdout on a terminal is refused without `--force`. Status lines and a warning go to stderr.
+
+`bitfort init` writes a short block of instructions into `AGENTS.md` (Codex, Cursor, GitHub
+Copilot), and into an existing `CLAUDE.md` that does not import it (Claude Code): run commands
+through `bitfort run`, list names but do not print values, never write a value into a file or a
+commit, and scan staged files before a commit. The block sits between `<!-- bitfort:start -->`
+and `<!-- bitfort:end -->`, so a later command can replace it. It is guidance an agent reads, not
+a control: the identity still decides what an agent can open.
 
 An agent that runs a command through `bitfort run --redact` reads `[REDACTED:KEY]` where a
 value was (§7). That keeps values out of the output it reads, and out of a transcript or a log.

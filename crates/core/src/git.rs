@@ -654,6 +654,20 @@ pub fn init_repo(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether git ignores `rel_path` (repo-root-relative). A tracked file is never ignored.
+pub fn is_ignored(repo_dir: &Path, rel_path: &str) -> Result<bool> {
+    let out = git(repo_dir, &["check-ignore", "-q", "--", rel_path])
+        .ok_or_else(|| Error::Git("git check-ignore failed to run".into()))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Error::Git(format!(
+            "git check-ignore failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))),
+    }
+}
+
 /// A staging file left by a hard crash between a write and its rename. Excluded from every
 /// commit this module makes: `.bitfort` is staged whole, so a leftover would otherwise be
 /// committed as though it were part of the project (see `Project::commit_amendment`).
@@ -1426,5 +1440,22 @@ mod tests {
             hooks_path_setting(repo.path()).unwrap().as_deref(),
             Some(".husky")
         );
+    }
+
+    /// A path the rules match is ignored, a tracked one is not, and no repository is an error,
+    /// not a "no".
+    #[test]
+    fn is_ignored_follows_the_rules_and_the_index() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        fs::write(repo.path().join(".gitignore"), "*.md\n").unwrap();
+        fs::write(repo.path().join("TRACKED.md"), "x").unwrap();
+        run_git(repo.path(), &["add", "-f", "TRACKED.md"]);
+        assert!(is_ignored(repo.path(), "AGENTS.md").unwrap());
+        assert!(!is_ignored(repo.path(), "TRACKED.md").unwrap());
+        assert!(!is_ignored(repo.path(), "main.rs").unwrap());
+
+        let outside = tempfile::tempdir().unwrap();
+        assert!(is_ignored(outside.path(), "AGENTS.md").is_err());
     }
 }

@@ -207,6 +207,9 @@ enum Command {
         /// Display name recorded for the initializer in the roster.
         #[arg(long)]
         name: Option<String>,
+        /// Do not write the BitFort block for coding agents into AGENTS.md and CLAUDE.md.
+        #[arg(long)]
+        no_agents_md: bool,
     },
     /// Generate a local identity if none exists (idempotent) and print the invite blob.
     Keygen {
@@ -361,7 +364,9 @@ fn main() -> ExitCode {
 
     let result = match cli.command {
         Command::Status => commands::status(&ui, start.as_deref(), env.as_deref()).map(|_| 0),
-        Command::Init { name } => commands::init(&ui, start.as_deref(), name).map(|_| 0),
+        Command::Init { name, no_agents_md } => {
+            commands::init(&ui, start.as_deref(), name, !no_agents_md).map(|_| 0)
+        }
         Command::Keygen { name } => commands::keygen(&ui, name).map(|_| 0),
         Command::Identity { action } => match action {
             IdentityCommand::New { name, force } => {

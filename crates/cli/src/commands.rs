@@ -4,14 +4,14 @@
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 use zeroize::Zeroizing;
 
 use bitfort_core::keystore::LocalKey;
-use bitfort_core::project::{HookInstall, MergeBase, VaultConflict, Verified};
+use bitfort_core::project::{AgentFile, HookInstall, MergeBase, VaultConflict, Verified};
 use bitfort_core::vault::{Drift, Provenance, VALUE_SIZE_WARN};
 use bitfort_core::{
     clock, config, dotenv, keystore, scan, wordlist, Config, DecryptionKey, Identity, Invite,
@@ -26,7 +26,7 @@ use crate::ui::{outln, Failure, Level, Ui, WRITE_FAILED};
 /// importing an existing `.env`, and putting the project under git; off a terminal it is
 /// fully non-interactive (flag/`$USER` defaults, no prompts, no git) so CI and scripts keep
 /// working. `name` is the `--name` override that skips the name prompt.
-pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>) -> Result<()> {
+pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool) -> Result<()> {
     let root = match start {
         Some(d) => d.to_path_buf(),
         None => std::env::current_dir().context("cannot determine current directory")?,
@@ -105,6 +105,20 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>) -> Result<()> {
     roster.sign(&identity, &name)?;
     project.save_roster(&env, &roster)?;
     project.save_vault(&env, &Vault::new(&env), &roster, &identity)?;
+    // Before the commit offer, so a file this run created goes into that commit. A file the
+    // user already had is not committed: it may hold changes of theirs.
+    let agent_files = if agents_md {
+        project.write_agent_instructions()
+    } else {
+        Vec::new()
+    };
+    let created: Vec<PathBuf> = agent_files
+        .iter()
+        .filter_map(|file| match file {
+            AgentFile::Created(path) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
 
     // Optional guided steps - interactive only; each degrades to nothing off a TTY. Both are
     // best-effort: the project is already on disk, so a failure here warns but never aborts.
@@ -121,7 +135,7 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>) -> Result<()> {
             Err(e) => ui.report(&e),
         }
     }
-    let committed = offer_initial_commit(ui, &project);
+    let committed = offer_initial_commit(ui, &project, &created);
 
     // --- summary ---
     ui.blank()?;
@@ -141,6 +155,38 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>) -> Result<()> {
     if committed {
         ui.status(Level::Ok, "git", "committed .bitfort")?;
     }
+    let file_name = |path: &Path| {
+        path.file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    };
+    // Paths this run changed that are not in a commit: the init commit took `.bitfort` and
+    // `created`. A path git ignores is left out, because `git add` refuses it. Outside a
+    // repository the check errs, and the path stays in.
+    let mut to_commit = if committed {
+        Vec::new()
+    } else {
+        vec![".bitfort".to_string()]
+    };
+    for file in &agent_files {
+        let (level, line) = match file {
+            AgentFile::Created(path) => (Level::Ok, format!("wrote {}", file_name(path))),
+            AgentFile::Updated(path) => {
+                (Level::Ok, format!("added the block to {}", file_name(path)))
+            }
+            AgentFile::Unchanged(path) => (Level::Ok, format!("{} has the block", file_name(path))),
+            AgentFile::Skipped(path, why) => (
+                Level::Warn,
+                format!("left {} alone: {why}", file_name(path)),
+            ),
+        };
+        ui.status(level, "agents", &line)?;
+        if let AgentFile::Created(path) | AgentFile::Updated(path) = file {
+            if !(committed && created.contains(path)) && !project.git_ignores(path).unwrap_or(false)
+            {
+                to_commit.push(file_name(path));
+            }
+        }
+    }
     ui.blank()?;
     ui.status(
         Level::Warn,
@@ -149,8 +195,16 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>) -> Result<()> {
     )?;
     ui.blank()?;
     ui.hint("publish the anchor out-of-band (README/Slack) - the one human trust step")?;
-    if !committed {
-        ui.hint("git add .bitfort && git commit   (pins the anchor in history)")?;
+    if !to_commit.is_empty() {
+        let why = if committed {
+            "the instructions for coding agents"
+        } else {
+            "pins the anchor in history"
+        };
+        ui.hint(&format!(
+            "git add {} && git commit   ({why})",
+            to_commit.join(" ")
+        ))?;
     }
     if !imported && dotenv_path.is_file() {
         ui.hint("import an existing .env:  bitfort import .env")?;
@@ -163,7 +217,7 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>) -> Result<()> {
 /// it offers to commit `.bitfort` + `.gitignore`; outside one it offers `git init` first.
 /// Returns whether a commit was made. Best-effort: a git failure is surfaced but the
 /// project is already usable, so init still succeeds.
-fn offer_initial_commit(ui: &Ui, project: &bitfort_core::Project) -> bool {
+fn offer_initial_commit(ui: &Ui, project: &bitfort_core::Project, created: &[PathBuf]) -> bool {
     let in_repo = project.in_git_work_tree();
     let question = if in_repo {
         "Commit .bitfort to git now?"
@@ -177,7 +231,7 @@ fn offer_initial_commit(ui: &Ui, project: &bitfort_core::Project) -> bool {
         if !in_repo {
             project.init_git()?;
         }
-        project.commit_init("bitfort: initialize project")
+        project.commit_init("bitfort: initialize project", created)
     })();
     match result {
         Ok(()) => true,

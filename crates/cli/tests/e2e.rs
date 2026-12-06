@@ -4,9 +4,14 @@
 mod common;
 
 use std::fs;
+use std::io::Write as _;
+use std::process::Stdio;
+use std::time::Duration;
 
 use bitfort_core::Identity;
-use common::{bf, init_project, invite_for};
+use common::{
+    bf, exit_within, git, git_command, init_project, invite_for, open_pty, raw_bf, read_until,
+};
 use predicates::prelude::*;
 
 #[test]
@@ -325,6 +330,138 @@ fn keygen_is_idempotent_via_env_identity() {
     assert!(out.contains(&invite_for(&id, "ada")), "{out}");
     // The 1,959-character encryption key is printed only inside the invite.
     assert!(!out.contains(&id.enc_pubkey()), "{out}");
+}
+
+/// Coding agents read `AGENTS.md`, and `init` tells them to run commands through `bitfort run`
+/// and never to write a value down. It writes the file off a terminal too, so an agent that
+/// runs `init` gets it, and creates no `CLAUDE.md`.
+#[test]
+fn init_writes_the_agents_md_block() {
+    let id = Identity::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    bf(dir.path(), &id)
+        .args(["init", "--name", "ada"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("wrote AGENTS.md"));
+    let agents = std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap();
+    assert!(agents.starts_with("<!-- bitfort:start -->\n"), "{agents}");
+    assert!(agents.ends_with("<!-- bitfort:end -->\n"), "{agents}");
+    assert!(agents.contains("`bitfort run -- npm test`"), "{agents}");
+    assert!(!dir.path().join("CLAUDE.md").exists());
+}
+
+/// Claude Code reads `CLAUDE.md`, so an existing one gets the block after what it holds.
+#[test]
+fn init_adds_the_block_to_an_existing_claude_md() {
+    let id = Identity::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("CLAUDE.md"), "Use pnpm.\n").unwrap();
+    bf(dir.path(), &id)
+        .args(["init", "--name", "ada"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("added the block to CLAUDE.md"));
+    let claude = std::fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap();
+    assert!(
+        claude.starts_with("Use pnpm.\n\n<!-- bitfort:start -->"),
+        "{claude}"
+    );
+}
+
+#[test]
+fn init_with_no_agents_md_writes_no_agent_file() {
+    let id = Identity::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("CLAUDE.md"), "Use pnpm.\n").unwrap();
+    bf(dir.path(), &id)
+        .args(["init", "--name", "ada", "--no-agents-md"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("agents").not());
+    assert!(!dir.path().join("AGENTS.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap(),
+        "Use pnpm.\n"
+    );
+}
+
+/// A `CLAUDE.md` that is a FIFO is not read: the read would wait for a writer that never
+/// comes, and `init` would never end.
+#[cfg(unix)]
+#[test]
+fn init_does_not_wait_on_a_claude_md_that_is_a_fifo() {
+    let id = Identity::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = std::process::Command::new("mkfifo")
+        .arg(dir.path().join("CLAUDE.md"))
+        .status()
+        .unwrap();
+    assert!(fifo.success());
+    bf(dir.path(), &id)
+        .args(["init", "--name", "ada"])
+        .timeout(Duration::from_secs(10))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "left CLAUDE.md alone: it is not a regular file",
+        ));
+}
+
+/// `git add` refuses a path that git ignores, so the hint does not name an `AGENTS.md` that
+/// git ignores: the hint would fail before its `git commit`.
+#[test]
+fn init_leaves_an_ignored_agents_md_out_of_the_git_add_hint() {
+    let id = Identity::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    fs::write(dir.path().join(".gitignore"), "AGENTS.md\n").unwrap();
+    bf(dir.path(), &id)
+        .args(["init", "--name", "ada"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("wrote AGENTS.md")
+                .and(predicate::str::contains("git add .bitfort && git commit")),
+        );
+}
+
+/// On a terminal `init` offers to commit the project. An `AGENTS.md` it created that git
+/// ignores stays out of that commit, so the commit still pins the anchor in history.
+#[cfg(unix)]
+#[test]
+fn init_commits_the_project_when_git_ignores_agents_md() {
+    let id = Identity::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    fs::write(dir.path().join(".gitignore"), "AGENTS.md\n").unwrap();
+    let (master, slave) = open_pty();
+    let mut child = raw_bf(dir.path(), &id)
+        .args(["init", "--name", "ada"])
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@e.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@e.com")
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave.try_clone().unwrap()))
+        .spawn()
+        .unwrap();
+    let mut master = fs::File::from(master);
+    // The default environment, then yes to the commit.
+    master.write_all(b"\ny\n").unwrap();
+    let seen = read_until(&mut master, "run your app", Duration::from_secs(20));
+    assert!(exit_within(&mut child, Duration::from_secs(10)).success());
+    drop(slave);
+
+    assert!(!seen.contains("git error"), "{seen}");
+    let out = git_command(dir.path())
+        .args(["show", "--name-only", "--format=", "HEAD"])
+        .output()
+        .unwrap();
+    let committed = String::from_utf8_lossy(&out.stdout);
+    assert!(committed.contains(".bitfort/config.toml"), "{committed}");
+    assert!(!committed.contains("AGENTS.md"), "{committed}");
 }
 
 #[test]

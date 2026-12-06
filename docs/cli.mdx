@@ -28,8 +28,17 @@ version 1 with an empty `development` vault. Ensures `.env*` is in `.gitignore`.
 
 `--name <NAME>` records a display name for the initializer.
 
-On a terminal this is a guided setup that offers to import a `.env` it finds and to commit. Off
-a terminal it takes defaults and asks nothing.
+It also writes a short block for coding agents into `AGENTS.md`, which Codex, Cursor and GitHub
+Copilot read, and creates the file when it is missing. When a `CLAUDE.md` exists and does not
+import `AGENTS.md`, the block goes there too, for Claude Code. The block tells an agent to run
+commands through `bitfort run`, to list names but not print values, and never to write a value
+into a file or a commit. It sits between `<!-- bitfort:start -->` and `<!-- bitfort:end -->`. A
+file is left alone with a warning when it is a link, is not a regular file, is not UTF-8 text, or
+has a start marker and no end marker. `--no-agents-md` skips the block.
+
+On a terminal this is a guided setup that offers to import a `.env` it finds and to commit. The
+commit includes an `AGENTS.md` that `init` created, unless git ignores it, and not a file you
+already had. Off a terminal it takes defaults and asks nothing.
 
 ### `bitfort keygen`
 

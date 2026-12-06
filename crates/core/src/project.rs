@@ -125,6 +125,44 @@ const CHAIN_FILE: &str = "chain.json";
 const VAULT_FILE: &str = "vault.enc";
 const SCAN_IGNORE_FILE: &str = "scan-ignore";
 
+/// The instructions `init` gives coding agents, between two markers so a later command can
+/// find the block and replace it (docs/SPEC.md §7.2).
+const AGENT_BLOCK_START: &str = "<!-- bitfort:start -->";
+const AGENT_BLOCK_END: &str = "<!-- bitfort:end -->";
+const AGENT_BLOCK: &str = "\
+<!-- bitfort:start -->
+## Secrets (BitFort)
+
+This project keeps its secrets encrypted in `.bitfort/`.
+There is no `.env` file to read, and you must not create one.
+
+- Run a command that needs secrets through BitFort:
+  `bitfort run -- npm test`. Add `--redact` when you read
+  the output; each value then shows as `[REDACTED:KEY]`.
+- `bitfort list` shows the secret names. Do not print a
+  value (`bitfort get`, `bitfort export`) unless the
+  user asks for it.
+- Never write a secret value into a file, a commit or a
+  log. To add or change a secret, ask the user to run
+  `bitfort set KEY`.
+- Before a commit, `bitfort scan --staged` finds a
+  secret value in the staged files.
+<!-- bitfort:end -->
+";
+
+/// What [`Project::write_agent_instructions`] did to one file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AgentFile {
+    /// The file did not exist; it now holds the block alone.
+    Created(PathBuf),
+    /// The block was added to the file, or replaced the one it held.
+    Updated(PathBuf),
+    /// The file already held this block.
+    Unchanged(PathBuf),
+    /// The file was left alone, for the reason given.
+    Skipped(PathBuf, &'static str),
+}
+
 /// A file written to a staging path and fsynced, waiting for the `rename` that publishes it.
 ///
 /// Splitting the write from the rename is what lets several files land together. Everything
@@ -190,6 +228,65 @@ fn next_seq() -> u64 {
 /// crash. Best-effort - a platform that can't open a directory as a file (Windows) skips it.
 fn sync_dir(dir: &Path) {
     let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+}
+
+/// What [`read_agent_file`] found: the text, `None` when there is no file, or the reason the
+/// file is left alone.
+type AgentRead = std::result::Result<Option<String>, &'static str>;
+
+/// Read the file at `path` for [`put_agent_block`], through a link. Anything but a regular
+/// file is refused before it is opened: a FIFO would wait for a writer, and a device such as
+/// `/dev/zero` would never end. A link to a missing file reads as no file.
+fn read_agent_file(path: &Path) -> AgentRead {
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("it could not be read"),
+        Ok(meta) if !meta.is_file() => Err("it is not a regular file"),
+        Ok(_) => match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err("it is not UTF-8 text"),
+            Err(_) => Err("it could not be read"),
+        },
+    }
+}
+
+/// Put [`AGENT_BLOCK`] into the file at `path`, given what [`read_agent_file`] found there,
+/// creating the file when it is missing.
+fn put_agent_block(path: &Path, read: AgentRead) -> AgentFile {
+    let skipped = |why| AgentFile::Skipped(path.to_path_buf(), why);
+    if path.is_symlink() {
+        return skipped("it is a link");
+    }
+    let existing = match read {
+        Ok(existing) => existing,
+        Err(why) => return skipped(why),
+    };
+    let text = existing.as_deref().unwrap_or("");
+    let updated = match text.find(AGENT_BLOCK_START) {
+        Some(start) => {
+            // With no end marker, where the block ends is unknown. An added block would give
+            // the start marker an end, and the next replace would delete the text between.
+            let Some(len) = text[start..].find(AGENT_BLOCK_END) else {
+                return skipped("it has a start marker and no end marker");
+            };
+            let end = start + len + AGENT_BLOCK_END.len();
+            let end = end + usize::from(text[end..].starts_with('\n'));
+            format!("{}{AGENT_BLOCK}{}", &text[..start], &text[end..])
+        }
+        None if text.is_empty() => AGENT_BLOCK.to_string(),
+        None => {
+            let gap = if text.ends_with('\n') { "\n" } else { "\n\n" };
+            format!("{text}{gap}{AGENT_BLOCK}")
+        }
+    };
+    if updated == text {
+        return AgentFile::Unchanged(path.to_path_buf());
+    }
+    match write_atomic(path, updated.as_bytes()) {
+        Ok(()) if existing.is_none() => AgentFile::Created(path.to_path_buf()),
+        Ok(()) => AgentFile::Updated(path.to_path_buf()),
+        Err(_) => skipped("it could not be written"),
+    }
 }
 
 /// Write `contents` to `path` atomically: stage them, then `rename` over the target.
@@ -498,6 +595,42 @@ impl Project {
         // `.env*` rule, which would silently let a plaintext dotenv become committable
         // (invariant 1 / docs/SPEC.md §6).
         write_atomic(&path, content.as_bytes())
+    }
+
+    /// Put the BitFort block into the files coding agents read at the project root:
+    /// `AGENTS.md`, created when it is missing, and an existing `CLAUDE.md` that does not import
+    /// `AGENTS.md` (Claude Code reads `CLAUDE.md`). A `CLAUDE.md` is never created.
+    ///
+    /// A file that holds the block already gets the block replaced, between its markers, and a
+    /// file that does not gets it after a blank line. A file with a start marker and no end
+    /// marker is left alone. So is a link: the atomic write would replace a `CLAUDE.md` that
+    /// links to `AGENTS.md` with a copy. So is a file that is not a regular file or not UTF-8.
+    /// A file is read through a link, so a `CLAUDE.md` that links to a file that imports
+    /// `AGENTS.md` needs nothing. Nothing here fails `init`.
+    pub fn write_agent_instructions(&self) -> Vec<AgentFile> {
+        let agents = self.root.join("AGENTS.md");
+        let claude = self.root.join("CLAUDE.md");
+        let mut done = vec![put_agent_block(&agents, read_agent_file(&agents))];
+        // A `CLAUDE.md` that is a link to `AGENTS.md` shows the block already. An `AGENTS.md`
+        // that is a link to `CLAUDE.md` was left alone, so there `CLAUDE.md` needs the block.
+        if claude.is_symlink()
+            && matches!(
+                (claude.canonicalize(), agents.canonicalize()),
+                (Ok(a), Ok(b)) if a == b
+            )
+        {
+            return done;
+        }
+        match read_agent_file(&claude) {
+            Ok(None) => {}
+            // `@AGENTS.md` on a line of its own: Claude Code reads the block there already.
+            Ok(Some(text))
+                if text
+                    .lines()
+                    .any(|line| matches!(line.trim(), "@AGENTS.md" | "@./AGENTS.md")) => {}
+            read => done.push(put_agent_block(&claude, read)),
+        }
+        done
     }
 
     /// Whether the repo-root `.gitignore` already ignores `.env*` - the read-only
@@ -860,17 +993,32 @@ impl Project {
     }
 
     /// Commit the initial project - `.bitfort` plus the `.gitignore` that keeps `.env*`
-    /// uncommittable (invariant 1) - for the `init` wizard, so a teammate cloning the repo
-    /// gets both the trust anchor and the dotenv guard. It commits only those paths, so
-    /// unrelated staged work is left alone, and errs outside a git work tree.
-    pub fn commit_init(&self, message: &str) -> Result<()> {
+    /// uncommittable (invariant 1), and the files in `created`, which `init` made - for the
+    /// `init` wizard, so a teammate cloning the repo gets both the trust anchor and the dotenv
+    /// guard. A file in `created` that git ignores stays out: `git add` refuses it, and the
+    /// whole commit would fail with it. It commits only those paths, so unrelated staged work
+    /// is left alone, and errs outside a git work tree.
+    pub fn commit_init(&self, message: &str, created: &[PathBuf]) -> Result<()> {
         let root = self.require_git_root("committing the project")?;
-        let rels = [self.bitfort_dir(), self.root.join(".gitignore")]
+        let mut rels = [self.bitfort_dir(), self.root.join(".gitignore")]
             .iter()
             .map(|t| relativize_under_root(&root, t))
             .collect::<Result<Vec<_>>>()?;
+        for path in created {
+            let rel = relativize_under_root(&root, path)?;
+            if !git::is_ignored(&root, &rel)? {
+                rels.push(rel);
+            }
+        }
         let specs = rels.iter().map(String::as_str).collect::<Vec<_>>();
         git::stage_and_commit(&root, &specs, message)
+    }
+
+    /// Whether git ignores the file at `path`. The `init` wizard leaves such a file out of the
+    /// `git add` it suggests, which git would refuse. Errs outside a git work tree.
+    pub fn git_ignores(&self, path: &Path) -> Result<bool> {
+        let root = self.require_git_root("checking what git ignores")?;
+        git::is_ignored(&root, &relativize_under_root(&root, path)?)
     }
 
     /// The git work-tree root, or an error naming `what` needs one.
@@ -1070,6 +1218,249 @@ mod tests {
     use super::*;
     use crate::config::generate_project_id;
     use crate::roster::{Member, Role};
+
+    /// A project at `dir`, for the tests that need only its root.
+    fn at(dir: &Path) -> Project {
+        Project {
+            root: dir.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn agents_md_is_created_with_the_block_and_claude_md_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let done = at(dir.path()).write_agent_instructions();
+        let agents = dir.path().join("AGENTS.md");
+        assert_eq!(done, [AgentFile::Created(agents.clone())]);
+        assert_eq!(std::fs::read_to_string(&agents).unwrap(), AGENT_BLOCK);
+        assert!(!dir.path().join("CLAUDE.md").exists());
+    }
+
+    #[test]
+    fn the_block_goes_after_what_a_file_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = dir.path().join("AGENTS.md");
+        std::fs::write(&agents, "# Build\nmake test").unwrap();
+        let done = at(dir.path()).write_agent_instructions();
+        assert_eq!(done, [AgentFile::Updated(agents.clone())]);
+        assert_eq!(
+            std::fs::read_to_string(&agents).unwrap(),
+            format!("# Build\nmake test\n\n{AGENT_BLOCK}")
+        );
+    }
+
+    /// The markers let the block be replaced where it is, and a second run changes nothing.
+    #[test]
+    fn a_marked_block_is_replaced_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = dir.path().join("AGENTS.md");
+        let old = format!("before\n{AGENT_BLOCK_START}\nold text\n{AGENT_BLOCK_END}\nafter\n");
+        std::fs::write(&agents, old).unwrap();
+        let project = at(dir.path());
+        assert_eq!(
+            project.write_agent_instructions(),
+            [AgentFile::Updated(agents.clone())]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&agents).unwrap(),
+            format!("before\n{AGENT_BLOCK}after\n")
+        );
+        assert_eq!(
+            project.write_agent_instructions(),
+            [AgentFile::Unchanged(agents)]
+        );
+    }
+
+    /// Claude Code reads `CLAUDE.md`, so an existing one gets the block too, unless it imports
+    /// `AGENTS.md` and so shows the block already.
+    #[test]
+    fn an_existing_claude_md_gets_the_block_unless_it_imports_agents_md() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("CLAUDE.md");
+        std::fs::write(&claude, "Use pnpm.\n").unwrap();
+        let done = at(dir.path()).write_agent_instructions();
+        assert_eq!(done[1], AgentFile::Updated(claude.clone()));
+        assert!(std::fs::read_to_string(&claude)
+            .unwrap()
+            .contains(AGENT_BLOCK));
+
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("CLAUDE.md");
+        std::fs::write(&claude, "@AGENTS.md\nUse pnpm.\n").unwrap();
+        let done = at(dir.path()).write_agent_instructions();
+        assert_eq!(done.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&claude).unwrap(),
+            "@AGENTS.md\nUse pnpm.\n"
+        );
+    }
+
+    /// The atomic write replaces a link with a copy, so a link is left alone: a `CLAUDE.md`
+    /// that links to `AGENTS.md` without a word, any other link with a reason.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("CLAUDE.md");
+        std::os::unix::fs::symlink("AGENTS.md", &claude).unwrap();
+        let done = at(dir.path()).write_agent_instructions();
+        assert_eq!(done, [AgentFile::Created(dir.path().join("AGENTS.md"))]);
+        assert!(claude.symlink_metadata().unwrap().file_type().is_symlink());
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = elsewhere.path().join("notes.md");
+        std::fs::write(&outside, "mine\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let agents = dir.path().join("AGENTS.md");
+        std::os::unix::fs::symlink(&outside, &agents).unwrap();
+        let done = at(dir.path()).write_agent_instructions();
+        assert_eq!(done, [AgentFile::Skipped(agents, "it is a link")]);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "mine\n");
+    }
+
+    /// An existing `CLAUDE.md` that cannot be read is named, not passed over in silence: the
+    /// user would take Claude Code for told.
+    #[test]
+    fn a_claude_md_that_is_not_utf8_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("CLAUDE.md");
+        std::fs::write(&claude, b"caf\xe9\n").unwrap();
+        let done = at(dir.path()).write_agent_instructions();
+        assert_eq!(done[1], AgentFile::Skipped(claude, "it is not UTF-8 text"));
+    }
+
+    /// An empty file gets the block alone, with no blank line in front of it.
+    #[test]
+    fn an_empty_file_gets_the_block_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = dir.path().join("AGENTS.md");
+        std::fs::write(&agents, "").unwrap();
+        let done = at(dir.path()).write_agent_instructions();
+        assert_eq!(done, [AgentFile::Updated(agents.clone())]);
+        assert_eq!(std::fs::read_to_string(&agents).unwrap(), AGENT_BLOCK);
+    }
+
+    #[test]
+    fn a_directory_named_agents_md_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = dir.path().join("AGENTS.md");
+        std::fs::create_dir(&agents).unwrap();
+        let done = at(dir.path()).write_agent_instructions();
+        assert_eq!(
+            done,
+            [AgentFile::Skipped(agents, "it is not a regular file")]
+        );
+    }
+
+    /// A file or a directory this process may not read is named as such, and nothing is
+    /// written. Root reads either way, so there the test has nothing to check.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path, bits| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let agents = dir.path().join("AGENTS.md");
+        std::fs::write(&agents, "mine\n").unwrap();
+        mode(&agents, 0o000);
+        if std::fs::read(&agents).is_ok() {
+            return;
+        }
+        let done = at(dir.path()).write_agent_instructions();
+        mode(&agents, 0o644);
+        assert_eq!(
+            done,
+            [AgentFile::Skipped(agents.clone(), "it could not be read")]
+        );
+        assert_eq!(std::fs::read_to_string(&agents).unwrap(), "mine\n");
+
+        // A directory that cannot be searched: no file's metadata can be read, so whether a
+        // `CLAUDE.md` exists is unknown too, and both are named.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        mode(&root, 0o600);
+        let done = at(&root).write_agent_instructions();
+        mode(&root, 0o755);
+        assert_eq!(
+            done,
+            [
+                AgentFile::Skipped(root.join("AGENTS.md"), "it could not be read"),
+                AgentFile::Skipped(root.join("CLAUDE.md"), "it could not be read"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = dir.path().join("AGENTS.md");
+        std::fs::write(&agents, b"caf\xe9\n").unwrap();
+        let done = at(dir.path()).write_agent_instructions();
+        assert_eq!(
+            done,
+            [AgentFile::Skipped(agents.clone(), "it is not UTF-8 text")]
+        );
+        assert_eq!(std::fs::read(&agents).unwrap(), b"caf\xe9\n");
+    }
+
+    /// With no end marker, where the block ends is unknown. An added block would give the
+    /// start marker an end, and the next replace would delete the user's text between them.
+    #[test]
+    fn a_start_marker_with_no_end_marker_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = dir.path().join("AGENTS.md");
+        let text = format!("intro\n{AGENT_BLOCK_START}\nnotes of the user\n");
+        std::fs::write(&agents, &text).unwrap();
+        let done = at(dir.path()).write_agent_instructions();
+        assert_eq!(
+            done,
+            [AgentFile::Skipped(
+                agents.clone(),
+                "it has a start marker and no end marker"
+            )]
+        );
+        assert_eq!(std::fs::read_to_string(&agents).unwrap(), text);
+    }
+
+    /// An `AGENTS.md` that links to `CLAUDE.md` is left alone, and `CLAUDE.md` gets the block,
+    /// so both names show it.
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_md_that_agents_md_links_to_gets_the_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = dir.path().join("AGENTS.md");
+        let claude = dir.path().join("CLAUDE.md");
+        std::fs::write(&claude, "Use pnpm.\n").unwrap();
+        std::os::unix::fs::symlink("CLAUDE.md", &agents).unwrap();
+        let done = at(dir.path()).write_agent_instructions();
+        assert_eq!(
+            done,
+            [
+                AgentFile::Skipped(agents.clone(), "it is a link"),
+                AgentFile::Updated(claude.clone()),
+            ]
+        );
+        assert!(std::fs::read_to_string(&agents)
+            .unwrap()
+            .contains(AGENT_BLOCK));
+    }
+
+    /// A cloned repository can hold a `CLAUDE.md` that links to a device. Reading it would never
+    /// end, so anything but a regular file is refused before it is read.
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_md_that_links_to_a_device_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("CLAUDE.md");
+        std::os::unix::fs::symlink("/dev/zero", &claude).unwrap();
+        assert_eq!(read_agent_file(&claude), Err("it is not a regular file"));
+        let done = at(dir.path()).write_agent_instructions();
+        assert_eq!(done[1], AgentFile::Skipped(claude, "it is a link"));
+    }
 
     /// A silently dropped component would send `git log` at a different path, and a path with
     /// no commits returns no revisions. The anti-rollback ceiling would then read zero, and a
@@ -1517,7 +1908,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_init_commits_the_project_and_its_gitignore_only() {
+    fn commit_init_commits_the_project_its_gitignore_and_the_created_files_only() {
         // The `init` wizard's path, which only a terminal reaches in the CLI tests.
         let (dir, project, _id) = init_project();
         assert!(!project.in_git_work_tree());
@@ -1528,10 +1919,14 @@ mod tests {
         std::fs::write(dir.path().join("unrelated.txt"), "x").unwrap();
         run_git(dir.path(), &["add", "unrelated.txt"]);
 
-        project.commit_init("init").unwrap();
+        // The path as `write_agent_instructions` gives it: under the canonical project root.
+        let agents = project.root().join("AGENTS.md");
+        std::fs::write(&agents, "block").unwrap();
+        project.commit_init("init", &[agents]).unwrap();
 
         let committed = run_git(dir.path(), &["show", "--name-only", "--format=", "HEAD"]);
         assert!(committed.contains(".gitignore"), "{committed}");
+        assert!(committed.contains("AGENTS.md"), "{committed}");
         assert!(committed.contains(".bitfort/config.toml"), "{committed}");
         assert!(!committed.contains("unrelated.txt"), "{committed}");
         assert_eq!(
@@ -1539,6 +1934,39 @@ mod tests {
             "unrelated.txt",
             "other staged work stays staged"
         );
+    }
+
+    /// `git add` refuses a path that git ignores, and the whole commit would fail with it,
+    /// leaving the anchor out of history. So a created file that git ignores stays out.
+    #[test]
+    fn commit_init_leaves_out_a_created_file_that_git_ignores() {
+        let (dir, project, _id) = init_project();
+        project.init_git().unwrap();
+        run_git(dir.path(), &["config", "user.email", "t@e.com"]);
+        run_git(dir.path(), &["config", "user.name", "t"]);
+        let gitignore = dir.path().join(".gitignore");
+        let mut ignore = std::fs::read_to_string(&gitignore).unwrap();
+        ignore.push_str("AGENTS.md\n");
+        std::fs::write(&gitignore, ignore).unwrap();
+        let agents = project.root().join("AGENTS.md");
+        std::fs::write(&agents, "block").unwrap();
+
+        project.commit_init("init", &[agents]).unwrap();
+
+        let committed = run_git(dir.path(), &["show", "--name-only", "--format=", "HEAD"]);
+        assert!(committed.contains(".bitfort/config.toml"), "{committed}");
+        assert!(!committed.contains("AGENTS.md"), "{committed}");
+    }
+
+    #[test]
+    fn git_ignores_reads_the_rules_and_errs_outside_a_repository() {
+        let (dir, project, _id) = init_project();
+        let agents = project.root().join("AGENTS.md");
+        assert!(project.git_ignores(&agents).is_err());
+        project.init_git().unwrap();
+        assert!(!project.git_ignores(&agents).unwrap());
+        std::fs::write(dir.path().join(".gitignore"), "AGENTS.md\n").unwrap();
+        assert!(project.git_ignores(&agents).unwrap());
     }
 
     #[test]

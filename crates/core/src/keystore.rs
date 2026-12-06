@@ -621,23 +621,24 @@ mod tests {
     }
 
     // Exercises the real OS keyring; skipped by default so `cargo test` stays hermetic
-    // and does not touch the developer's keychain. Run with:
-    //   cargo test -p bitfort-core -- --ignored --test-threads=1 keyring
+    // and does not touch the developer's keychain. CI runs it through scripts/check-keyring.sh.
+    // It uses an account of its own, so it never reads or replaces the user's identity.
     #[test]
     #[ignore]
     fn keyring_roundtrip() {
+        const ACCOUNT: &str = "identity-test";
         // The keyring alone: `find_key` would take an identity from the environment.
-        let stored = || build_identity(&keyring_get(IDENTITY_ACCOUNT).unwrap().unwrap());
+        let stored = || build_identity(&keyring_get(ACCOUNT).unwrap().unwrap());
         let id = Identity::generate().unwrap();
-        store_identity(&id).unwrap();
+        keyring_set(ACCOUNT, serialize_identity(&id).as_str()).unwrap();
         assert_eq!(stored().unwrap().anchor(), id.anchor());
 
         // Rotation overwrites the one item in place; no stale material to clean up.
         let rotated = Identity::generate().unwrap();
-        store_identity(&rotated).unwrap();
+        keyring_set(ACCOUNT, serialize_identity(&rotated).as_str()).unwrap();
         assert_eq!(stored().unwrap().enc_pubkey(), rotated.enc_pubkey());
 
-        delete_identity().unwrap();
-        assert!(keyring_get(IDENTITY_ACCOUNT).unwrap().is_none());
+        keyring_delete(ACCOUNT).unwrap();
+        assert!(keyring_get(ACCOUNT).unwrap().is_none());
     }
 }

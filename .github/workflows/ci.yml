@@ -1,6 +1,7 @@
 # The AGENTS.md verification loop, on every push to main and every pull request. Linux runs
 # step 1, and is the platform invariant 5 is about. macOS runs the tests and check-heap-wipe.sh
-# (invariant 6), which interposes the macOS allocator and runs nowhere else.
+# (invariant 6), which interposes the macOS allocator and runs nowhere else. Both run
+# check-keyring.sh, the OS keyring path that every other test avoids.
 name: ci
 
 on:
@@ -35,6 +36,10 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace
+      # The Secret Service that check-keyring.sh starts: a D-Bus session bus and gnome-keyring.
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends dbus-bin dbus-daemon gnome-keyring
+      - run: scripts/check-keyring.sh
+        timeout-minutes: 10
       - run: scripts/check-cli-build.sh
 
   macos:
@@ -47,5 +52,8 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace
+      # A keychain dialog would wait for a click that never comes; the timeout ends the job.
+      - run: scripts/check-keyring.sh
+        timeout-minutes: 10
       - run: cargo build --workspace
       - run: scripts/check-heap-wipe.sh

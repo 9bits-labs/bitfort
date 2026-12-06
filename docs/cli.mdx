@@ -6,27 +6,19 @@ description: Every bitfort command, argument and flag.
 Commands that work on a project look for a `.bitfort/` directory in the current directory, then
 in each parent directory, and use the first one they find.
 
-## Words this page uses
+## Glossary
 
-- **Secret**: a key and its value, such as `DATABASE_URL` and the address it holds. `<KEY>` in a
-  command means the key.
-- **Environment**: a named set of secrets, such as `development` or `production`. Each
-  environment has its own roster and vault.
-- **Vault**: the encrypted file, `vault.enc`, that holds the secrets of one environment. Only the
-  members of that environment can open it.
-- **Identity**: your own pair of private keys. One opens vaults, and the other signs changes.
-  bitfort keeps them in your operating system's keyring. A machine with no keyring, such as a CI
-  runner, gets them from `BITFORT_IDENTITY` and `BITFORT_SIGN_IDENTITY`.
-- **Invite**: a line that starts with `bfinvite1:` and holds the public half of an identity. You
-  send it to a maintainer, who adds you with `member add`.
-- **Roster**: the signed list of the members of one environment, `keys.json`. Each change to it
-  gets the next version number, the roster version.
-- **Member**: an identity on a roster. A member can open the vault of that environment.
-- **Maintainer**: a member who can also add and remove members. A maintainer signs each change
-  to the roster.
-- **Trust anchor**: a fingerprint of the identity that ran `init`, recorded in `config.toml`.
-  Version 1 of each roster must match it. Publish it outside the repository, so others can check
-  that nobody replaced it. The identity that ran `init` is the trust-anchor holder.
+| Term | Meaning |
+|---|---|
+| Secret | A key and its value, such as `DATABASE_URL` and the address it holds. `<KEY>` in a command means the key. |
+| Environment | A named set of secrets, such as `development` or `production`. Each environment has its own roster and vault. |
+| Vault | The encrypted file, `vault.enc`, that holds the secrets of one environment. Only the members of that environment can open it. |
+| Identity | Your own pair of private keys. One opens vaults, and the other signs changes. bitfort keeps them in your operating system's keyring. A machine with no keyring, such as a CI runner, gets them from `BITFORT_IDENTITY` and `BITFORT_SIGN_IDENTITY`. |
+| Invite | A line that starts with `bfinvite1:` and holds the public half of an identity. You send it to a maintainer, who adds you with `member add`. |
+| Roster | The signed list of the members of one environment, `keys.json`. Each change to it gets the next version number, the roster version. |
+| Member | An identity on a roster. A member can open the vault of that environment. |
+| Maintainer | A member who can also add and remove members. A maintainer signs each change to the roster. |
+| Trust anchor | A fingerprint of the identity that ran `init`, recorded in `config.toml`. Version 1 of each roster must match it. Publish it outside the repository, so others can check that nobody replaced it. The identity that ran `init` is the trust-anchor holder. |
 
 ## Global flags
 

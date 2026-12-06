@@ -42,7 +42,7 @@ and arm64), built by GitHub Actions with a build attestation. Download one and c
 attestation before you run it:
 
 ```bash
-TAG=v0.1.0-rc.2                              # the release you want
+TAG=v0.1.0-rc.3                              # the release you want
 ARCHIVE=bitfort-aarch64-apple-darwin.tar.xz  # or bitfort-x86_64-apple-darwin.tar.xz,
                                              # bitfort-x86_64-unknown-linux-musl.tar.xz,
                                              # bitfort-aarch64-unknown-linux-musl.tar.xz

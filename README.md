@@ -34,9 +34,6 @@ write, and removing the agent re-encrypts the vault without it:
 bitfort --env development member rm claude-web
 ```
 
-Every change to the roster and the vault is signed by a member's key, and `bitfort verify` names
-the member who signed the vault.
-
 ## Install
 
 There is no stable release yet. The [releases page](https://github.com/9bits-labs/bitfort/releases)

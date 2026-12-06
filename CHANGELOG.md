@@ -4,7 +4,7 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
-## Unreleased
+## 0.1.0-rc.3 - 2026-12-06
 
 - `bitfort run --redact` replaces each secret value in the command's piped output with
   `[REDACTED:KEY]`, for output that an AI agent or a log reads. (#18)

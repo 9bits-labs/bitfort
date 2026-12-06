@@ -57,7 +57,9 @@ the output is the same either way. It needs clang (Xcode command line tools); on
 and say so in the report. A new command that handles secrets gets a `watch` line in the script.
 
 **CI.** `.github/workflows/ci.yml` runs step 1 on Linux, and `cargo test` plus
-`check-heap-wipe.sh` on macOS, for each pull request and each push to `main`; `lint.yml` lints
+`check-heap-wipe.sh` on macOS, for each pull request and each push to `main`. Both jobs also run
+`check-keyring.sh`, the OS keyring path that every other test avoids; its header says where it
+is safe to run. `lint.yml` lints
 the workflows. `mutants.yml` runs cargo-mutants on the lines each pull request changes, and on
 the whole scope each week; `.cargo/mutants.toml` sets the scope and says what to do with a
 missed mutant. `release.yml` builds the release archives (macOS and static-musl Linux, arm64 and

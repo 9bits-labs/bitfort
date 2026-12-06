@@ -1,6 +1,7 @@
 //! Shared helpers for the CLI e2e tests. Every test drives `bitfort` with the identity
 //! supplied via `BITFORT_IDENTITY`/`BITFORT_SIGN_IDENTITY`, so the OS keyring is never
-//! touched (the headless/CI path, docs/SPEC.md §3.1) and the suite stays hermetic.
+//! touched (the headless/CI path, docs/SPEC.md §3.1) and the suite stays hermetic. The one
+//! exception is the ignored test in `keyring.rs`, which `scripts/check-keyring.sh` runs.
 //!
 //! Each test binary includes this module but uses only a subset of it, so helpers that
 //! one file doesn't touch would read as dead code in that binary.

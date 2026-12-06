@@ -250,14 +250,14 @@ fn read_agent_file(path: &Path) -> AgentRead {
     }
 }
 
-/// Put [`AGENT_BLOCK`] into the file at `path`, given what [`read_agent_file`] found there,
-/// creating the file when it is missing.
-fn put_agent_block(path: &Path, read: AgentRead) -> AgentFile {
+/// Put [`AGENT_BLOCK`] into the file at `path`, creating the file when it is missing. `read`
+/// gives what [`read_agent_file`] finds there; a link is refused before it runs.
+fn put_agent_block(path: &Path, read: impl FnOnce() -> AgentRead) -> AgentFile {
     let skipped = |why| AgentFile::Skipped(path.to_path_buf(), why);
     if path.is_symlink() {
         return skipped("it is a link");
     }
-    let existing = match read {
+    let existing = match read() {
         Ok(existing) => existing,
         Err(why) => return skipped(why),
     };
@@ -610,7 +610,7 @@ impl Project {
     pub fn write_agent_instructions(&self) -> Vec<AgentFile> {
         let agents = self.root.join("AGENTS.md");
         let claude = self.root.join("CLAUDE.md");
-        let mut done = vec![put_agent_block(&agents, read_agent_file(&agents))];
+        let mut done = vec![put_agent_block(&agents, || read_agent_file(&agents))];
         // A `CLAUDE.md` that is a link to `AGENTS.md` shows the block already. An `AGENTS.md`
         // that is a link to `CLAUDE.md` was left alone, so there `CLAUDE.md` needs the block.
         if claude.is_symlink()
@@ -628,7 +628,7 @@ impl Project {
                 if text
                     .lines()
                     .any(|line| matches!(line.trim(), "@AGENTS.md" | "@./AGENTS.md")) => {}
-            read => done.push(put_agent_block(&claude, read)),
+            read => done.push(put_agent_block(&claude, || read)),
         }
         done
     }
@@ -993,32 +993,56 @@ impl Project {
     }
 
     /// Commit the initial project - `.bitfort` plus the `.gitignore` that keeps `.env*`
-    /// uncommittable (invariant 1), and the files in `created`, which `init` made - for the
-    /// `init` wizard, so a teammate cloning the repo gets both the trust anchor and the dotenv
-    /// guard. A file in `created` that git ignores stays out: `git add` refuses it, and the
+    /// uncommittable (invariant 1), and each file in `agent_files` that `init` created - for
+    /// the `init` wizard, so a teammate cloning the repo gets the trust anchor, the dotenv
+    /// guard and the instructions for coding agents. A file the user already had stays out: it
+    /// may hold changes of theirs. So does a file git ignores: `git add` refuses it, and the
     /// whole commit would fail with it. It commits only those paths, so unrelated staged work
     /// is left alone, and errs outside a git work tree.
-    pub fn commit_init(&self, message: &str, created: &[PathBuf]) -> Result<()> {
+    pub fn commit_init(&self, message: &str, agent_files: &[AgentFile]) -> Result<()> {
         let root = self.require_git_root("committing the project")?;
         let mut rels = [self.bitfort_dir(), self.root.join(".gitignore")]
             .iter()
             .map(|t| relativize_under_root(&root, t))
             .collect::<Result<Vec<_>>>()?;
-        for path in created {
-            let rel = relativize_under_root(&root, path)?;
-            if !git::is_ignored(&root, &rel)? {
-                rels.push(rel);
+        for file in agent_files {
+            if let AgentFile::Created(path) = file {
+                let rel = relativize_under_root(&root, path)?;
+                if !git::is_ignored(&root, &rel)? {
+                    rels.push(rel);
+                }
             }
         }
         let specs = rels.iter().map(String::as_str).collect::<Vec<_>>();
         git::stage_and_commit(&root, &specs, message)
     }
 
-    /// Whether git ignores the file at `path`. The `init` wizard leaves such a file out of the
-    /// `git add` it suggests, which git would refuse. Errs outside a git work tree.
-    pub fn git_ignores(&self, path: &Path) -> Result<bool> {
-        let root = self.require_git_root("checking what git ignores")?;
-        git::is_ignored(&root, &relativize_under_root(&root, path)?)
+    /// The files in `agent_files` that `init` changed and no commit holds, for the `git add`
+    /// it suggests: each one it created or updated, less the ones [`Self::commit_init`] took
+    /// when `committed`, and less the ones git ignores, which `git add` refuses. Outside a git
+    /// work tree, or when git cannot tell, a file counts as not ignored.
+    pub fn agent_files_to_commit<'a>(
+        &self,
+        agent_files: &'a [AgentFile],
+        committed: bool,
+    ) -> Vec<&'a Path> {
+        let root = self.git_root();
+        let ignored = |path: &Path| {
+            root.as_deref().is_some_and(|root| {
+                relativize_under_root(root, path)
+                    .and_then(|rel| git::is_ignored(root, &rel))
+                    .unwrap_or(false)
+            })
+        };
+        agent_files
+            .iter()
+            .filter_map(|file| match file {
+                AgentFile::Created(path) if !committed => Some(path.as_path()),
+                AgentFile::Updated(path) => Some(path.as_path()),
+                _ => None,
+            })
+            .filter(|path| !ignored(path))
+            .collect()
     }
 
     /// The git work-tree root, or an error naming `what` needs one.
@@ -1919,14 +1943,19 @@ mod tests {
         std::fs::write(dir.path().join("unrelated.txt"), "x").unwrap();
         run_git(dir.path(), &["add", "unrelated.txt"]);
 
-        // The path as `write_agent_instructions` gives it: under the canonical project root.
+        // The paths as `write_agent_instructions` gives them: under the canonical project root.
+        // A file the user already had may hold changes of theirs, so it stays out.
         let agents = project.root().join("AGENTS.md");
+        let claude = project.root().join("CLAUDE.md");
         std::fs::write(&agents, "block").unwrap();
-        project.commit_init("init", &[agents]).unwrap();
+        std::fs::write(&claude, "theirs\nblock").unwrap();
+        let files = [AgentFile::Created(agents), AgentFile::Updated(claude)];
+        project.commit_init("init", &files).unwrap();
 
         let committed = run_git(dir.path(), &["show", "--name-only", "--format=", "HEAD"]);
         assert!(committed.contains(".gitignore"), "{committed}");
         assert!(committed.contains("AGENTS.md"), "{committed}");
+        assert!(!committed.contains("CLAUDE.md"), "{committed}");
         assert!(committed.contains(".bitfort/config.toml"), "{committed}");
         assert!(!committed.contains("unrelated.txt"), "{committed}");
         assert_eq!(
@@ -1941,9 +1970,7 @@ mod tests {
     #[test]
     fn commit_init_leaves_out_a_created_file_that_git_ignores() {
         let (dir, project, _id) = init_project();
-        project.init_git().unwrap();
-        run_git(dir.path(), &["config", "user.email", "t@e.com"]);
-        run_git(dir.path(), &["config", "user.name", "t"]);
+        git_init(dir.path());
         let gitignore = dir.path().join(".gitignore");
         let mut ignore = std::fs::read_to_string(&gitignore).unwrap();
         ignore.push_str("AGENTS.md\n");
@@ -1951,22 +1978,43 @@ mod tests {
         let agents = project.root().join("AGENTS.md");
         std::fs::write(&agents, "block").unwrap();
 
-        project.commit_init("init", &[agents]).unwrap();
+        project
+            .commit_init("init", &[AgentFile::Created(agents)])
+            .unwrap();
 
         let committed = run_git(dir.path(), &["show", "--name-only", "--format=", "HEAD"]);
         assert!(committed.contains(".bitfort/config.toml"), "{committed}");
         assert!(!committed.contains("AGENTS.md"), "{committed}");
     }
 
+    /// The `git add` hint names each file `init` changed that no commit holds, and not one
+    /// git ignores. Outside a repository nothing is ignored yet.
     #[test]
-    fn git_ignores_reads_the_rules_and_errs_outside_a_repository() {
+    fn agent_files_to_commit_leaves_out_the_commit_and_what_git_ignores() {
         let (dir, project, _id) = init_project();
         let agents = project.root().join("AGENTS.md");
-        assert!(project.git_ignores(&agents).is_err());
-        project.init_git().unwrap();
-        assert!(!project.git_ignores(&agents).unwrap());
-        std::fs::write(dir.path().join(".gitignore"), "AGENTS.md\n").unwrap();
-        assert!(project.git_ignores(&agents).unwrap());
+        let claude = project.root().join("CLAUDE.md");
+        let files = [
+            AgentFile::Created(agents.clone()),
+            AgentFile::Updated(claude.clone()),
+            AgentFile::Unchanged(agents.clone()),
+            AgentFile::Skipped(claude.clone(), "it is a link"),
+        ];
+        assert_eq!(
+            project.agent_files_to_commit(&files, false),
+            [agents.as_path(), claude.as_path()]
+        );
+        assert_eq!(
+            project.agent_files_to_commit(&files, true),
+            [claude.as_path()]
+        );
+
+        git_init(dir.path());
+        std::fs::write(dir.path().join(".gitignore"), "CLAUDE.md\n").unwrap();
+        assert_eq!(
+            project.agent_files_to_commit(&files, false),
+            [agents.as_path()]
+        );
     }
 
     #[test]

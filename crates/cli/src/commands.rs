@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
@@ -105,20 +105,12 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
     roster.sign(&identity, &name)?;
     project.save_roster(&env, &roster)?;
     project.save_vault(&env, &Vault::new(&env), &roster, &identity)?;
-    // Before the commit offer, so a file this run created goes into that commit. A file the
-    // user already had is not committed: it may hold changes of theirs.
+    // Before the commit offer, so a file this run created goes into that commit.
     let agent_files = if agents_md {
         project.write_agent_instructions()
     } else {
         Vec::new()
     };
-    let created: Vec<PathBuf> = agent_files
-        .iter()
-        .filter_map(|file| match file {
-            AgentFile::Created(path) => Some(path.clone()),
-            _ => None,
-        })
-        .collect();
 
     // Optional guided steps - interactive only; each degrades to nothing off a TTY. Both are
     // best-effort: the project is already on disk, so a failure here warns but never aborts.
@@ -135,7 +127,7 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
             Err(e) => ui.report(&e),
         }
     }
-    let committed = offer_initial_commit(ui, &project, &created);
+    let committed = offer_initial_commit(ui, &project, &agent_files);
 
     // --- summary ---
     ui.blank()?;
@@ -157,15 +149,9 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
     }
     let file_name = |path: &Path| {
         path.file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-    };
-    // Paths this run changed that are not in a commit: the init commit took `.bitfort` and
-    // `created`. A path git ignores is left out, because `git add` refuses it. Outside a
-    // repository the check errs, and the path stays in.
-    let mut to_commit = if committed {
-        Vec::new()
-    } else {
-        vec![".bitfort".to_string()]
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
     };
     for file in &agent_files {
         let (level, line) = match file {
@@ -180,13 +166,19 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
             ),
         };
         ui.status(level, "agents", &line)?;
-        if let AgentFile::Created(path) | AgentFile::Updated(path) = file {
-            if !(committed && created.contains(path)) && !project.git_ignores(path).unwrap_or(false)
-            {
-                to_commit.push(file_name(path));
-            }
-        }
     }
+    // What this run changed that no commit holds.
+    let mut to_commit = if committed {
+        Vec::new()
+    } else {
+        vec![".bitfort".to_string()]
+    };
+    to_commit.extend(
+        project
+            .agent_files_to_commit(&agent_files, committed)
+            .into_iter()
+            .map(file_name),
+    );
     ui.blank()?;
     ui.status(
         Level::Warn,
@@ -217,7 +209,11 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
 /// it offers to commit `.bitfort` + `.gitignore`; outside one it offers `git init` first.
 /// Returns whether a commit was made. Best-effort: a git failure is surfaced but the
 /// project is already usable, so init still succeeds.
-fn offer_initial_commit(ui: &Ui, project: &bitfort_core::Project, created: &[PathBuf]) -> bool {
+fn offer_initial_commit(
+    ui: &Ui,
+    project: &bitfort_core::Project,
+    agent_files: &[AgentFile],
+) -> bool {
     let in_repo = project.in_git_work_tree();
     let question = if in_repo {
         "Commit .bitfort to git now?"
@@ -231,7 +227,7 @@ fn offer_initial_commit(ui: &Ui, project: &bitfort_core::Project, created: &[Pat
         if !in_repo {
             project.init_git()?;
         }
-        project.commit_init("bitfort: initialize project", created)
+        project.commit_init("bitfort: initialize project", agent_files)
     })();
     match result {
         Ok(()) => true,

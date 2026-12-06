@@ -21,8 +21,9 @@
 # identity that Apple did not issue), so a pull request runs the same steps without the real
 # certificate.
 #
-# The keychain is a temporary file, never the default keychain and never in the search list, so
-# a run on a developer's Mac leaves the login keychain alone.
+# The keychain is a temporary file and never the default keychain. While the script signs, it is
+# first on the user's keychain search list, where codesign looks for the private key on a GitHub
+# macOS runner; the old list comes back when the script exits.
 set -euo pipefail
 
 identifier=${CODESIGN_IDENTIFIER:-dev.bitfort.bitfort}
@@ -37,7 +38,17 @@ fi
 manifest=${1:?usage: sign-macos.sh [--test-identity] <dist-manifest.json>}
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+keychain=$work/signing.keychain-db
+# The user's keychain search list before this script changed it, one path per element.
+search_list=()
+cleanup() {
+  if [ -f "$keychain" ]; then
+    security list-keychains -d user -s ${search_list[@]+"${search_list[@]}"} || true
+    security delete-keychain "$keychain" || true
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
 
 if [ "$test_identity" = 1 ]; then
   /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
@@ -63,11 +74,19 @@ if [ -z "${CODESIGN_IDENTITY:-}" ] || [ -z "${CODESIGN_CERTIFICATE:-}" ] ||
   exit 0
 fi
 
-keychain=$work/signing.keychain-db
+echo "sign-macos: creating a temporary keychain"
 keychain_password=$(/usr/bin/openssl rand -hex 16)
 security create-keychain -p "$keychain_password" "$keychain"
 security set-keychain-settings -lut 3600 "$keychain"
 security unlock-keychain -p "$keychain_password" "$keychain"
+while IFS= read -r line; do
+  line=${line#"${line%%[![:space:]]*}"}
+  line=${line#\"}
+  line=${line%\"}
+  [ -n "$line" ] && search_list+=("$line")
+done < <(security list-keychains -d user)
+security list-keychains -d user -s "$keychain" ${search_list[@]+"${search_list[@]}"}
+echo "sign-macos: importing the signing identity"
 printf %s "$CODESIGN_CERTIFICATE" | base64 --decode >"$work/identity.p12"
 security import "$work/identity.p12" -k "$keychain" -P "$CODESIGN_CERTIFICATE_PASSWORD" \
   -f pkcs12 -T /usr/bin/codesign >/dev/null
@@ -116,4 +135,3 @@ for name in $archives; do
   echo "sign-macos: $name is now $sum"
 done
 
-security delete-keychain "$keychain"

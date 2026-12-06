@@ -26,7 +26,10 @@
 # macOS runner; the old list comes back when the script exits.
 set -euo pipefail
 
-identifier=${CODESIGN_IDENTIFIER:-dev.bitfort.bitfort}
+# The identifier names the company that signs (9bits.dev). It is part of the designated
+# requirement that a keychain item trusts, so a change after a stable release makes some macOS
+# versions ask again before `bitfort` reads the identity.
+identifier=${CODESIGN_IDENTIFIER:-dev.9bits.bitfort}
 timestamp=--timestamp
 test_identity=0
 if [ "${1:-}" = --test-identity ]; then

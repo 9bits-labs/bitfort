@@ -15,6 +15,8 @@
 set -euo pipefail
 
 manifest=${1:?usage: notarize-macos.sh <dist-manifest.json>}
+# Where `dist build` leaves the archives. The manifest names them; in CI it gives no path.
+dist_dir=${DIST_DIR:-target/distrib}
 
 if [ -z "${NOTARY_KEY:-}" ] || [ -z "${NOTARY_KEY_ID:-}" ] || [ -z "${NOTARY_ISSUER:-}" ]; then
   if [ "${REQUIRE_SIGNING:-0}" = 1 ]; then
@@ -40,7 +42,11 @@ archives=$(jq -r '.artifacts | to_entries[]
   | .key' "$manifest")
 
 for name in $archives; do
-  archive=$(jq -r --arg n "$name" '.artifacts[$n].path' "$manifest")
+  archive=$dist_dir/$name
+  if [ ! -f "$archive" ]; then
+    echo "FAIL: the manifest lists $name, and $archive does not exist" >&2
+    exit 1
+  fi
   top=${name%.tar.xz}
   tar -xJf "$archive" -C "$work"
   while IFS= read -r exe; do

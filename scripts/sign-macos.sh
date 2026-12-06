@@ -26,6 +26,8 @@
 set -euo pipefail
 
 identifier=${CODESIGN_IDENTIFIER:-dev.bitfort.bitfort}
+# Where `dist build` leaves the archives. The manifest names them; in CI it gives no path.
+dist_dir=${DIST_DIR:-target/distrib}
 timestamp=--timestamp
 test_identity=0
 if [ "${1:-}" = --test-identity ]; then
@@ -84,7 +86,11 @@ if [ -z "$archives" ]; then
 fi
 
 for name in $archives; do
-  archive=$(jq -r --arg n "$name" '.artifacts[$n].path' "$manifest")
+  archive=$dist_dir/$name
+  if [ ! -f "$archive" ]; then
+    echo "FAIL: the manifest lists $name, and $archive does not exist" >&2
+    exit 1
+  fi
   top=${name%.tar.xz}
   unpacked=$work/$top
   rm -rf "$unpacked"

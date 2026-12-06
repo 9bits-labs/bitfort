@@ -100,4 +100,4 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md). Report a security problem to
 
 Apache-2.0. See [`LICENSE`](LICENSE).
 
-BitFort is a trademark of 9bits LLC.
+BitFort is a trademark of 9bits LLC. [`TRADEMARK.md`](TRADEMARK.md) says how you may use the name.

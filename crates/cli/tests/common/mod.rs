@@ -7,8 +7,12 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use bitfort_core::{clock, Identity, Member, Project, Role, Roster, Vault};
@@ -291,4 +295,39 @@ pub fn open_pty() -> (OwnedFd, OwnedFd) {
 
         (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
     }
+}
+
+/// Wait for `child` to exit, and fail the test if it still runs after `budget`.
+pub fn exit_within(child: &mut Child, budget: Duration) -> ExitStatus {
+    let deadline = Instant::now() + budget;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "bitfort did not exit in time");
+        sleep(Duration::from_millis(50));
+    }
+}
+
+/// Read from the non-blocking pty master until `needle` appears or `budget` runs out.
+pub fn read_until(master: &mut std::fs::File, needle: &str, budget: Duration) -> String {
+    let deadline = Instant::now() + budget;
+    let mut seen = String::new();
+    let mut buf = [0u8; 512];
+    while Instant::now() < deadline {
+        match master.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if seen.contains(needle) {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                sleep(Duration::from_millis(20))
+            }
+            Err(e) => panic!("reading the pty master failed: {e}"),
+        }
+    }
+    seen
 }

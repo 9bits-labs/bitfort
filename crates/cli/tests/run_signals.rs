@@ -6,13 +6,13 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use common::{init_project, open_pty};
+use common::{exit_within, init_project, open_pty, read_until};
 
 /// A process terminated by a signal exits as `128 + signal`. Here the child signals
 /// itself, so no delivery to `bitfort` is involved - this isolates the mapping.
@@ -212,21 +212,6 @@ fn transcript_on_terminal(mut cmd: Command, input: &[u8], needle: &str) -> Strin
     transcript
 }
 
-/// Wait for `child` to exit, and fail the test if it still runs after `budget`.
-fn exit_within(child: &mut Child, budget: Duration) -> ExitStatus {
-    let deadline = Instant::now() + budget;
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "bitfort did not exit after being signaled"
-        );
-        sleep(Duration::from_millis(50));
-    }
-}
-
 /// Off a terminal there is no job control to join. Nothing put `bitfort` in a job and
 /// nothing will continue it, so stopping alongside a stopped child would strand a stopped
 /// child holding every secret, take the signal forwarder down with it, and leave
@@ -305,27 +290,4 @@ fn process_state(pid: u32) -> String {
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-/// Read from the non-blocking pty master until `needle` appears or `budget` runs out.
-fn read_until(master: &mut std::fs::File, needle: &str, budget: Duration) -> String {
-    let deadline = Instant::now() + budget;
-    let mut seen = String::new();
-    let mut buf = [0u8; 512];
-    while Instant::now() < deadline {
-        match master.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
-                if seen.contains(needle) {
-                    break;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                sleep(Duration::from_millis(20))
-            }
-            Err(e) => panic!("reading the pty master failed: {e}"),
-        }
-    }
-    seen
 }

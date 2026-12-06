@@ -1,9 +1,10 @@
 # BitFort
 
-Commit your secrets, encrypted.
+Encrypted secrets for your team and your AI agents.
 
-BitFort™ encrypts your `.env` into a file only your team's keys can open. You commit that file.
-BitFort decrypts it when you run your app, so no plaintext copy is ever stored.
+BitFort™ encrypts your `.env` into a file that you commit. Each person and each agent has its own
+key. An agent's key reads one environment, and one command removes it. BitFort decrypts the file
+when you run your app, so no plaintext copy is ever stored.
 
 ```bash
 bitfort init                      # create .bitfort/, pin the trust anchor, sign roster v1
@@ -25,9 +26,39 @@ bitfort member add bfinvite1:...  # a maintainer adds them and re-encrypts
 bitfort verify                    # anyone: the roster verifies against the pinned anchor
 ```
 
+An AI agent gets a key of its own, for one environment. By default the key reads and cannot
+write, and removing the agent re-encrypts the vault without it:
+
+```bash
+(umask 077; bitfort --env development member add --agent claude-web > ~/agent.key)
+bitfort --env development member rm claude-web
+```
+
 ## Install
 
-There are no packaged installers yet. Build it from source with Rust 1.96 or newer:
+There is no stable release yet. The [releases page](https://github.com/9bits-labs/bitfort/releases)
+has release candidates: a static binary for macOS (Apple silicon and Intel) and for Linux (x86_64
+and arm64), built by GitHub Actions with a build attestation. Download one and check the
+attestation before you run it:
+
+```bash
+TAG=v0.1.0-rc.2                              # the release you want
+ARCHIVE=bitfort-aarch64-apple-darwin.tar.xz  # or bitfort-x86_64-apple-darwin.tar.xz,
+                                             # bitfort-x86_64-unknown-linux-musl.tar.xz,
+                                             # bitfort-aarch64-unknown-linux-musl.tar.xz
+gh release download "$TAG" -R 9bits-labs/bitfort -p "$ARCHIVE"
+gh attestation verify "$ARCHIVE" --repo 9bits-labs/bitfort \
+  --signer-workflow 9bits-labs/bitfort/.github/workflows/release.yml \
+  --source-ref "refs/tags/$TAG"
+tar -xJf "$ARCHIVE"                          # the binary is ${ARCHIVE%.tar.xz}/bitfort
+```
+
+`gh attestation verify` refuses a file that changed after the build, or that another workflow or
+another tag built. Without `gh`, check the archive against its `.sha256` file from the same
+release; that catches only a damaged download, because both files come from the same place.
+Homebrew (`brew install 9bits-labs/tap/bitfort`) comes with the first stable release.
+
+To build from source, use Rust 1.96 or newer:
 
 ```bash
 cargo build --release             # target/release/bitfort
@@ -66,4 +97,4 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md). Report a security problem to
 
 Apache-2.0. See [`LICENSE`](LICENSE).
 
-BitFort is a trademark of 9bits LLC.
+BitFort is a trademark of 9bits LLC. [`TRADEMARK.md`](TRADEMARK.md) says how you may use the name.

@@ -3,170 +3,213 @@ title: CLI reference
 description: Every bitfort command, argument and flag.
 ---
 
-Every command works on the `.bitfort/` directory found by walking up from the current
-directory.
+Commands that work on a project look for a `.bitfort/` directory in the current directory, then
+in each parent directory, and use the first one they find.
+
+## Words this page uses
+
+- **Secret**: a key and its value, such as `DATABASE_URL` and the address it holds. `<KEY>` in a
+  command means the key.
+- **Environment**: a named set of secrets, such as `development` or `production`. Each
+  environment has its own roster and vault.
+- **Vault**: the encrypted file, `vault.enc`, that holds the secrets of one environment. Only the
+  members of that environment can open it.
+- **Identity**: your own pair of private keys. One opens vaults, and the other signs changes.
+  bitfort keeps them in your operating system's keyring. A machine with no keyring, such as a CI
+  runner, gets them from `BITFORT_IDENTITY` and `BITFORT_SIGN_IDENTITY`.
+- **Invite**: a line that starts with `bfinvite1:` and holds the public half of an identity. You
+  send it to a maintainer, who adds you with `member add`.
+- **Roster**: the signed list of the members of one environment, `keys.json`. Each change to it
+  gets the next version number, the roster version.
+- **Member**: an identity on a roster. A member can open the vault of that environment.
+- **Maintainer**: a member who can also add and remove members. A maintainer signs each change
+  to the roster.
+- **Trust anchor**: a fingerprint of the identity that ran `init`, recorded in `config.toml`.
+  Version 1 of each roster must match it. Publish it outside the repository, so others can check
+  that nobody replaced it. The identity that ran `init` is the trust-anchor holder.
 
 ## Global flags
 
-These apply to every command.
+You can use these with every command.
 
 | Flag | Meaning |
 |---|---|
-| `--env <ENV>` | Environment to act on. Defaults to `default_env` in `config.toml`. |
-| `--dir <DIR>` | Directory to start the search for `.bitfort/` from. |
-| `--json` | Machine-readable output. Honored by `status`, `list`, `verify`, `anchor`, `member list`, `env list`, `identity new`, `member add --agent` and `scan`. Other commands keep their text output. Under `--json` no command asks a question: a confirmation needs `--yes`, and `init` takes its defaults. The terminal guards on `export`, `identity new` and `member add --agent` still refuse a terminal. Errors, except argument errors, become `{"error": .., "try": ..}` on standard error. |
-| `-y`, `--yes` | Skip the confirmation on `unset`, `member rm`, and a `set` that overwrites. Required when there is no terminal to answer the prompt. |
-| `-q`, `--quiet` | Drop titles, hints and spacer lines. Keeps facts, data and errors. |
+| `--env <ENV>` | The environment to act on. The default is `default_env` in `config.toml`. |
+| `--dir <DIR>` | Look for `.bitfort/` from this directory instead of the current one. |
+| `--json` | Print JSON instead of text. `status`, `list`, `verify`, `anchor`, `member list`, `env list`, `identity new`, `member add --agent` and `scan` support it. Other commands still print text. With `--json`, no command asks a question: a confirmation needs `--yes`, and `init` uses its defaults. `export`, `identity new` and `member add --agent` still refuse to print to a terminal. Errors go to standard error as `{"error": .., "try": ..}`, except argument errors. |
+| `-y`, `--yes` | Skip the confirmation in `unset`, in `member rm`, and in a `set` that replaces a value. With no terminal to answer, these commands need this flag. |
+| `-q`, `--quiet` | Print no titles, hints or blank lines. Facts, data and errors still print. |
 | `-V`, `--version` | Print the version. |
 
 ## Getting started
 
 ### `bitfort init`
 
-Create `.bitfort/`, generate the initializer identity, pin the trust anchor, and write roster
-version 1 with an empty `development` vault. Ensures `.env*` is in `.gitignore`.
+Set up BitFort in the current directory. `init`:
 
-`--name <NAME>` records a display name for the initializer.
+- creates `.bitfort/`
+- uses your identity, or creates one if you have none
+- records your identity as the trust anchor
+- writes roster version 1, with you as its only maintainer, and an empty `development` vault
+- adds `.env*` to `.gitignore` if it is not there
 
-It also writes a short block for coding agents into `AGENTS.md`, which Codex, Cursor and GitHub
-Copilot read, and creates the file when it is missing. When a `CLAUDE.md` exists and does not
-import `AGENTS.md`, the block goes there too, for Claude Code. The block tells an agent to run
-commands through `bitfort run`, to list names but not print values, and never to write a value
-into a file or a commit. It sits between `<!-- bitfort:start -->` and `<!-- bitfort:end -->`. A
-file is left alone with a warning when it is a link, is not a regular file, is not UTF-8 text, or
-has a start marker and no end marker. `--no-agents-md` skips the block.
+`--name <NAME>` sets your display name on the roster.
 
-On a terminal this is a guided setup that offers to import a `.env` it finds and to commit. The
-commit includes an `AGENTS.md` that `init` created, unless git ignores it, and not a file you
-already had. Off a terminal it takes defaults and asks nothing.
+`init` also writes a short block for coding agents into `AGENTS.md`, which Codex, Cursor and
+GitHub Copilot read. If `AGENTS.md` does not exist, `init` creates it. If a `CLAUDE.md` exists and
+does not import `AGENTS.md`, the block goes into `CLAUDE.md` too, for Claude Code. The block tells
+an agent to run commands through `bitfort run`, to list keys but not print values, to never write
+a value into a file or a commit, and to run `bitfort scan --staged` before a commit. It sits
+between `<!-- bitfort:start -->` and `<!-- bitfort:end -->`. `init` does not change a file, and
+prints a warning, when the file is a link, is not a regular file, is not UTF-8 text, or has a
+start marker and no end marker. `--no-agents-md` skips the block.
+
+In a terminal, `init` asks you questions. It offers to import a `.env` file it finds,
+and to make a commit. The commit includes `AGENTS.md` if `init` created it and Git does not
+ignore it. It leaves out an `AGENTS.md` that you already had. With no terminal, `init` uses the
+defaults and asks nothing.
 
 ### `bitfort keygen`
 
-Generate a local identity if you do not have one, and print the `bfinvite1:` invite blob.
-Running it again does not replace an existing identity.
+Create your identity if you do not have one, and print your invite. Send the invite to a
+maintainer. If you already have an identity, `keygen` keeps it and prints its invite again.
 
-`--name <NAME>` suggests a display name inside the invite.
+`--name <NAME>` puts a display name in the invite, which the maintainer can change.
 
 ### `bitfort identity new`
 
-Mint a fresh identity and print both secrets, to provision a machine that has no keyring: a CI
-runner or a container. This command and `member add --agent` are the only two that print private
-key material.
+Create a new identity and print its two private keys. Use it for a machine that has no keyring,
+such as a CI runner or a container. Only this command and `member add --agent` print private
+keys.
 
-`--name <NAME>` sets the display name in the invite blob. `--force` prints to a terminal
-anyway; without it the command refuses one, so the key does not land in your scrollback.
+`--name <NAME>` sets the display name in the invite. Without `--force`, the command will not
+print to a terminal, so the keys do not stay in your terminal's scrollback. `--force` prints them
+to the terminal anyway.
 
 ```bash
 (umask 077; bitfort identity new --name ci > ~/ci.key)
 ```
 
-The block it writes is also a valid `BITFORT_IDENTITY_FILE`, so it needs no editing. The file
-must be mode 600, because the loader refuses a wider mode. `umask 077` sets that mode on a new
-file only, so run `chmod 600` when you write over a file that exists. It holds
-`BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY`, and the `bfinvite1:` blob as a comment for a
+You can use this file as `BITFORT_IDENTITY_FILE` with no changes. bitfort will not read an
+identity file that other users or the group can access, so the file needs mode 600. `umask 077`
+gives that mode to a new file only. When you write over a file that exists, run `chmod 600` on it.
+The file holds `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY`, and, in a comment, the invite for a
 maintainer to add.
 
-With `--json` it prints one object instead, with the same three values. The keys
-`BITFORT_IDENTITY` and `BITFORT_SIGN_IDENTITY` are the variable names, and `invite` holds the
-blob. This form is not an identity file.
+With `--json`, the command prints one JSON object with the same three values:
+`BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY` and `invite`. You cannot use this output as an
+identity file.
 
 ```bash
 (umask 077; bitfort identity new --name ci --json > ~/ci.json)
 ```
 
-Write either file outside the repository: `.gitignore` covers only `.env*`, so `git add` would
-pick it up. Delete the file after you put the values in your CI secret store. Both forms also
-print a warning on standard error.
+Write either file outside the repository. `.gitignore` covers only `.env*`, so `git add` would
+include the file. Delete the file after you put the values in your CI secret store. Both forms
+also print a warning on standard error.
 
-A machine that only reads secrets needs `BITFORT_IDENTITY` alone. Without
+A machine that only reads secrets needs only `BITFORT_IDENTITY`. Without
 `BITFORT_SIGN_IDENTITY`, the identity is read-only: `run`, `get`, `list`, `export`, `status` and
 `verify` work, and every command that writes refuses it.
 
-The minted identity is not stored in your keyring and is a member of nothing until a maintainer
-runs `member add` with that invite. See [CI and headless use](/docs/ci).
+`identity new` does not store the identity in your keyring. The identity can open nothing until a
+maintainer adds its invite with `member add`. See [CI and headless use](/docs/ci).
 
 ### `bitfort status`
 
-One screen covering the roster, the vault, the Git state, the plaintext `.env` files, and the
-next step to take.
+Show the state of the project on one screen: the roster, the vault, Git, any plain-text `.env`
+files, and the next step to take.
 
-It checks `.env` and each `.env.<name>` in the project root against the vault of every
-environment you can open. A file that still holds a vault value is a warning, and a failure when
-Git tracks the file, because history keeps the value. A key that a file has and no vault holds
-is named, with `bitfort import` as the next step; a template such as `.env.example` is left out
-of that. Only key names are shown, never a value. Like `scan`, it matches exact bytes, values of
-8 bytes or more, and not the keys in `.bitfort/scan-ignore`.
+`status` compares `.env` and each `.env.<name>` file in the project root with the vault of each
+environment you can open. When a file still holds a value from a vault, `status` warns you. When
+Git also tracks that file, `status` marks it as a failure, because Git history keeps the value.
+These results do not change the exit code of `status`.
+
+When a file has a key that no vault holds, `status` names the key and suggests `bitfort import`.
+It skips this check for a template such as `.env.example`. `status` shows keys only, never a
+value. It matches values as `scan` does: exact bytes only, values of 8 bytes or more, and not the
+keys in `.bitfort/scan-ignore`.
 
 ## Secrets
 
 ### `bitfort set <KEY[=VALUE]>`
 
-Add or update a secret, then re-encrypt.
+Add or change a secret, then re-encrypt the vault.
 
-With no `=VALUE`, the value is read from the terminal without echo, which keeps it out of shell
-history. When standard input is not a terminal the value is read from there instead, with one
-trailing newline removed:
+Without `=VALUE`, `set` asks for the value in the terminal and does not show what you type, so the
+value stays out of your shell history. When standard input is not a terminal, `set` reads the
+value from standard input and removes one trailing newline:
 
 ```bash
 printf %s "$SECRET" | bitfort set STRIPE_KEY
 ```
 
-Overwriting an existing name asks for confirmation. Pass `-y` to skip it.
+When the key already exists, `set` asks before it replaces the value. Pass `-y` to skip the
+question.
 
 ### `bitfort get <KEY>`
 
-Decrypt and print one value. This puts plain text on your screen and warns you so.
+Decrypt one secret and print its value. The value is then on your screen in plain text, so `get`
+also prints a warning on standard error.
 
 ### `bitfort unset <KEY>`
 
-Remove a secret and re-encrypt. Asks for confirmation.
+Remove a secret and re-encrypt the vault. `unset` asks you to confirm first.
 
 ### `bitfort list`
 
-List the names in the vault. Never prints a value.
+Print the key of each secret in the vault. `list` never prints a value.
 
 ### `bitfort import <PATH>`
 
-Read a dotenv-format file into the vault. `--delete-source` removes the file after a successful
-import. See [Migrate from .env](/docs/migrate) for how quoting is handled.
+Add the secrets from a dotenv file, such as `.env`, to the vault. When the vault already has a
+key, `import` replaces its value with the value from the file, and does not ask first.
+`--delete-source` deletes the file after the import succeeds. See [Migrate from .env](/docs/migrate) for how `import` reads
+quoted values.
 
 ### `bitfort export`
 
-Decrypt and print every secret. Refuses to write to a terminal without `--force`.
+Decrypt every secret and print it to standard output. `export` refuses to print to a terminal
+without `--force`.
 
 `--format <FORMAT>` accepts:
 
 | Value | Output |
 |---|---|
-| `dotenv` | `KEY=VALUE`, the exact inverse of `import`. This is the default. |
-| `shell` | `export KEY=VALUE` for `eval` or `source`. |
+| `dotenv` | `KEY=VALUE` lines. `import` reads them back to the same values. This is the default. |
+| `shell` | `export KEY=VALUE` lines, for `eval` or `source`. |
 | `json` | One `{ "KEY": "VALUE" }` object. |
 
-`dotenv` and `json` escape every control character. `shell` cannot, because its output is
-evaluated and has to reproduce the value byte for byte in POSIX `sh`, which has no escape
-inside single quotes. Use `dotenv` or `json` when a person will read the output.
+`dotenv` and `json` escape every control character. `shell` does not escape them: a shell runs
+this output and must get back each value byte for byte, and POSIX `sh` has no escapes inside
+single quotes. Use `dotenv` or `json` when a person reads the output.
 
 ## Running
 
 ### `bitfort run -- <COMMAND>`
 
-Decrypt in memory, add the values to the child's environment, and run the command. Passes on
-the child's exit code, and maps a signal death to `128 + signal`.
+Decrypt the vault in memory, add the secrets to the environment of the command, and run the
+command. `run` exits with the exit code of the command. When a signal ends the command, `run`
+exits with 128 plus the signal number.
 
-`--clean` starts from a minimal environment rather than inheriting the parent's.
+`--clean` gives the command only `PATH`, `HOME` and the secrets, instead of a copy of your
+environment.
 
-The parent's plain-text buffers are wiped after the child starts. `BITFORT_IDENTITY`,
-`BITFORT_SIGN_IDENTITY` and `BITFORT_IDENTITY_FILE` are removed from the child.
+After the command starts, `run` clears its own copies of the plain-text values from memory.
+`run` removes `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY` and `BITFORT_IDENTITY_FILE` from the
+environment of the command.
 
-On Unix the child gets its own process group and the terminal is handed to it for the duration,
-so one Ctrl-C reaches it once.
+On Unix, the command runs in its own process group and controls the terminal until it exits. So
+each Ctrl-C reaches the command one time, as it does without bitfort.
 
-`--redact` replaces each secret value in the child's stdout and stderr with `[REDACTED:KEY]`, for
-output that an AI agent or a log reads. It replaces the values that `scan` looks for: values of 8
-bytes or more, except the keys in `.bitfort/scan-ignore`. A warning names the shorter keys and
-the ignored ones. Where values overlap, the whole run is replaced. Only exact copies match, so an
-encoded copy, such as base64, passes. A stream that is a terminal passes through unchanged, with
-a warning. With the flag, `run` returns when the child has exited and its output has closed.
+`--redact` replaces each secret value in the standard output and standard error of the command
+with `[REDACTED:KEY]`. Use it when an AI agent or a log reads the output. It replaces the values
+that `scan` looks for: values of 8 bytes or more, except the keys in `.bitfort/scan-ignore`. A
+warning names the keys it does not replace: the short ones and the ignored ones. When two values
+overlap in the output, `run` replaces all of the overlapping text. It finds exact copies only, so
+it does not replace an encoded copy, such as base64. It does not redact a stream that goes to a
+terminal, and prints a warning about that stream. With `--redact`, `run` keeps the values until
+the command has exited and its output has closed, and only then returns.
 
 ```bash
 bitfort run --redact -- npm test
@@ -176,140 +219,167 @@ bitfort run --redact -- npm test
 
 ### `bitfort scan --staged`
 
-Find vault values in the files staged for the next commit. Prints the file, the line and the
-key, never the value. It reads what the commit would hold, not the working tree, one file at a
-time.
+Look for vault values in the files you staged for the next commit. `scan` prints the file, the
+line and the key, never the value. It reads the staged content of each file, one file at a time,
+so changes you did not stage do not count.
 
 It exits 0 when it finds nothing, 1 when it finds a value, and 2 when it cannot scan, for
-example when a roster does not verify or no identity is configured.
+example when a roster does not verify or bitfort finds no identity.
 
-It looks in every environment your identity can open, or only in `--env`. That includes an
-environment with files in `.bitfort/environments/` that `config.toml` does not list. An environment whose
-roster does not list you is named and skipped, and so is one that `config.toml` lists with no
-files. A roster or vault that does not verify stops the scan, and so does a vault your roster
-entry should open and cannot. `--env` accepts any of these names.
+It looks in each environment that your identity can open, or only in the one you name with
+`--env`. That includes an environment that has files in `.bitfort/environments/` but is not in
+`config.toml`. `scan` names and skips an environment whose roster does not list you. It also
+names and skips an environment that `config.toml` lists but that has no files. The scan stops
+when a roster or vault does not verify, or when your identity cannot open a vault that its
+roster says it can open. `--env` accepts any of these names.
 
-The match is on exact bytes. A base64, URL-encoded or otherwise transformed copy of a value is
-not found. Values shorter than 8 bytes are not matched, and neither are the keys listed in
-`.bitfort/scan-ignore`, one name on each line, for values that are config rather than secrets.
-Each scan prints the keys it did not look for, with the environments of each short value.
+It finds exact copies only. It does not find a copy that is base64, URL-encoded or changed in any
+other way. It skips values shorter than 8 bytes, and the keys in `.bitfort/scan-ignore`. Put one
+key on each line of that file, for values that are settings and not secrets. Each scan prints the
+keys it skipped, with the environments of each short value.
 
 `--json` prints one object: `files`, `findings` (each with `path`, `line`, `key` and
 `environments`), `environments`, `not_recipient`, `no_files`, `short_keys` (each with `key` and
 `environments`) and `ignored_keys`.
 
-The scan covers what a commit adds against `HEAD`. A value already in a commit that
-`git commit --amend` rewrites is not scanned again, and a merge with no conflict does not run
-the pre-commit hook.
+The scan reads only the files that the commit adds or changes, compared with `HEAD`. So with
+`git commit --amend`, it does not look again at a value that is already in the commit you amend.
+A merge with no conflict does not run the pre-commit hook at all.
 
 ### `bitfort hook install`
 
-Write a Git pre-commit hook that runs `bitfort scan --staged`. The hook runs the binary that
-installed it while that file is there, so an older `bitfort` on `PATH` cannot stand in for it,
-and else `bitfort` from `PATH`. With neither, it refuses the commit and says why.
+Write a Git pre-commit hook that runs `bitfort scan --staged`. The hook runs the `bitfort` binary
+that installed it, so an older `bitfort` on `PATH` cannot take its place. If that binary is gone,
+the hook runs `bitfort` from `PATH`. If it finds neither, it stops the commit and says why.
 
-When a pre-commit hook already exists, or a hook manager such as husky sets `core.hooksPath`, it
-changes nothing and prints the line to add to that hook. When the existing hook is one that an
-earlier `bitfort hook install` wrote for another command, it says so and asks you to delete it
-first. `git commit --no-verify` skips the hook.
+When a pre-commit hook already exists, or a hook manager such as husky sets `core.hooksPath`,
+`hook install` changes nothing. It prints the line to add to that hook. When an earlier
+`bitfort hook install` wrote the hook and its script is now different, `hook install` says so and
+asks you to delete the hook first. `git commit --no-verify` skips the hook.
 
 ## Trust
 
 ### `bitfort verify`
 
-Check the roster: the signature chain, the anchor pin, the environment match, and
-anti-rollback. Prints the trust anchor for out-of-band comparison.
+Check that the roster is genuine, and print the trust anchor. Compare the anchor with the copy
+published outside the repository. `verify` checks that:
 
-`--strict` exits non-zero on any failure, including a protection that could only be applied on
-a best-effort basis, such as anti-rollback in a shallow clone. Use it in CI.
+- each roster version carries the signature of a maintainer from the version before it, back to
+  version 1
+- version 1 matches the trust anchor in `config.toml`
+- the roster belongs to this project and this environment
+- the roster version is not lower than the highest version in the Git history
 
-The vault signature needs a local identity to check, and a read-only one is enough. With no
-identity, `verify` reports the vault as not checked, and `--strict` still passes. An identity
-that is configured but does not load is different: a malformed key, `BITFORT_SIGN_IDENTITY`
-without `BITFORT_IDENTITY`, an identity file that cannot be read, or a damaged keyring entry. `--strict` fails on it, because in CI it is a
-broken secret. An empty
-variable counts as unset, so a CI job that gets empty secrets, such as a pull request from a
-fork, has no identity and passes.
+The last check stops an old roster from coming back, because an old roster can still list a
+member that a maintainer removed. `verify` exits non-zero when a check fails.
 
-An identity the roster does not list holds no seat, so its vault is reported as locked and
-`verify` passes. An identity the roster lists must be able to open the vault: if it cannot,
-the file was replaced or predates that member, and `verify` fails.
+The last check needs the Git history. Outside a Git repository, or in a shallow clone, `verify`
+cannot run it, so it prints a warning and passes. `--strict` fails in that case. Use
+`--strict` in CI.
+
+`verify` also checks that a member of the roster signed the vault. The signature is inside the
+encrypted vault, so this check needs an identity that can open it. A read-only identity is
+enough. With no identity, `verify` reports the vault as not checked, and `--strict` still passes.
+
+`--strict` fails when an identity is set but does not load, because in CI that means a secret is
+broken. This covers a malformed key, `BITFORT_SIGN_IDENTITY` without `BITFORT_IDENTITY`, an
+identity file that bitfort cannot read, and a damaged keyring entry. An empty variable counts as
+not set. A CI job that gets empty secrets, such as a pull request from a fork, has no identity,
+so `--strict` passes.
+
+If the roster does not list your identity, `verify` reports the vault as locked and passes. If
+the roster lists your identity, your identity must be able to open the vault. If it cannot,
+someone replaced the file, or the file is older than your membership, and `verify` fails.
 
 ### `bitfort anchor`
 
-Print the trust anchor as hex and as a six-word phrase, to publish outside the repository.
+Print the trust anchor as hex and as six words. Publish it outside the repository, so a new
+member can compare it with what `verify` prints.
 
-`--share` emits a plain block to paste into a README or a message.
+`--share` prints a short text block to paste into a README or a message.
 
 ### `bitfort member add <INVITE>`
 
-Add the identity from a `bfinvite1:` blob, count the roster version up, re-sign, and
-re-encrypt. Maintainers only.
+Add the identity in an invite to the roster. `member add` raises the roster version by one, signs
+the roster, and re-encrypts the vault so the new member can open it. Only a maintainer can run
+it.
 
-`--maintainer` adds them with the right to sign roster changes. `--name <NAME>` overrides the
-name suggested in the invite.
+`--maintainer` makes the new member a maintainer. `--name <NAME>` replaces the display name that
+the invite suggests.
 
-`--agent <NAME>` takes no invite. It mints an identity for an AI agent, adds it to the target
-environment as a plain member, and prints the `BITFORT_IDENTITY` that the agent's launcher needs.
-The agent is a recipient of that environment only, and `bitfort member rm <NAME>` revokes it. The
-output has the guards of `identity new`: it refuses a terminal without `--force`, and the block
-it writes is a valid `BITFORT_IDENTITY_FILE`. With `--json` it prints one object with
-`BITFORT_IDENTITY`, `name`, `env`, `roster_version` and `read_only`.
+`--agent <NAME>` needs no invite. It creates an identity for an AI agent and adds it to the
+environment as a member who is not a maintainer. Then it prints the `BITFORT_IDENTITY` that the
+agent's launcher needs. The agent can open the vault of this environment only, and
+`bitfort member rm <NAME>` removes it. The output follows the rules of `identity new`: it refuses
+a terminal without `--force`, and you can use the output file as `BITFORT_IDENTITY_FILE`. With
+`--json` it prints one object with `BITFORT_IDENTITY`, `name`, `env`, `roster_version` and
+`read_only`.
 
 ```bash
 (umask 077; bitfort --env development member add --agent claude-web > ~/agent.key)
 ```
 
-Put the value in the agent platform's secret store, then delete the file. The agent can read the
-secrets of its environment and cannot sign a vault: its signing key is destroyed, and a vault
-that no member signed is refused, so a vault the agent writes fails `verify`. The agent can
-still put back an older `vault.enc` that a member signed for the current roster version, and
-that file passes `verify`. Reject a change to `vault.enc` from the agent that you did not ask for.
+Put the value in the secret store of the agent platform, then delete the file. The agent can read
+the secrets of its environment, but it cannot sign a vault. `member add --agent` does not print or
+keep the signing key of the agent. bitfort refuses a vault that no member signed, so a vault that
+the agent writes fails `verify`. The agent can still put back an older `vault.enc` that a member
+signed for the current roster version, and that file passes `verify`. Reject a change to
+`vault.enc` from the agent that you did not ask for.
 
-`--read-write` also prints `BITFORT_SIGN_IDENTITY`, and `"read_only": false` with it under
-`--json`. With both values the agent can change secrets in its environment, as any member can,
-and each vault it writes carries its signature.
+`--read-write` also prints `BITFORT_SIGN_IDENTITY`, and with `--json` it prints
+`"read_only": false`. With both values, the agent can change the secrets of its environment as any
+member can, and each vault it writes carries its signature.
 
-A display name must be printable ASCII (U+0020 to U+007E) of at most 64 characters. The name
-sits inside the signed roster and `member list` prints it back, so a newline would show one
-member as two rows, and an invisible character would make two members look the same, which
-sends `member rm` at the wrong one.
+A display name can have at most 64 characters, all printable ASCII (U+0020 to U+007E).
+`member list` prints the names from the signed roster, and `member rm` finds a member by name. A
+newline in a name could show one member as two rows. An invisible character could make two
+members look the same, and `member rm` could then remove the wrong one.
 
 ### `bitfort member rm <NAME>`
 
-Remove a member by display name, then re-sign and re-encrypt. Asks for confirmation. Refuses to
-remove the last maintainer, and refuses to remove you.
+Remove a member by display name. `member rm` signs the new roster version and re-encrypts the
+vault without that member. It asks you to confirm first.
+
+You cannot remove yourself. Ask another maintainer to do it, so that a member who stays signs the
+new vault. You also cannot remove the last maintainer.
+
+The removed member may still know the values they saw. Run `bitfort rotate`, and change those
+credentials where they were issued.
 
 ### `bitfort member list`
 
-The roster of the target environment, once it verifies. A roster that does not verify is refused,
-not listed: anyone can edit `keys.json`, and only the signature shows who wrote it.
+Print the members on the roster, after the roster verifies. If the roster does not verify,
+`member list` stops with an error and lists nobody. Anyone can edit `keys.json` without a key,
+and only the signatures show who wrote it.
 
 ### `bitfort rotate`
 
-Re-encrypt the vault to the current roster with fresh ciphertext, and record `rotated_at`.
-Advises changing the underlying credentials, which it cannot do for you.
+Re-encrypt the vault for the current roster, with new ciphertext, and record the time in
+`rotated_at` in `config.toml`. `rotate` cannot change the real credentials, such as an API key at
+its provider. It tells you to change them yourself and to store the new values with
+`bitfort set`.
 
 ## Environments
 
 ### `bitfort env add <NAME>`
 
-Create an environment with its own roster and vault, rooted at the same trust anchor. Anchor
-holders only.
+Create an environment with its own roster and vault, under the same trust anchor as the other
+environments. Only the trust-anchor holder, the identity that ran `init`, can create one.
 
 ### `bitfort env list`
 
-Every environment with its roster and verification status.
+List every environment, with its number of members and whether its roster verifies.
 
 ## Merges
 
 ### `bitfort resolve`
 
-Merge a Git-conflicted vault into one clean re-encrypted vault. All three sides are read from
-the Git index rather than from the conflict markers in the file.
+Fix a Git merge conflict in a vault. `resolve` reads three versions of the vault from the Git
+index: the common ancestor, yours and theirs. It does not use the conflict markers in the file.
+It merges the three and writes one re-encrypted vault.
 
-A name changed on both sides needs a choice: `--ours` keeps your value, `--theirs` keeps
-theirs. `resolve` names every secret the merge adds or removes, and warns when there is no
+When both sides changed the same key, choose one value: `--ours` keeps your value, and `--theirs`
+keeps theirs. `resolve` names every secret the merge adds or removes. It warns when there is no
 common ancestor to merge against.
 
 ## Shell integration

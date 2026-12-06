@@ -88,6 +88,7 @@ watch "export shell" 0 "" export --format shell
 watch "export json" 0 "" export --format json
 watch "run" 0 "" run -- /usr/bin/true
 watch "run --clean" 0 "" run --clean -- /usr/bin/true
+watch "run --redact" 0 "" run --redact -- /bin/sh -c '/usr/bin/printenv A; /usr/bin/printenv A >&2'
 watch "set (argument)" 0 "" set "B=$ours"
 printf 'C=%s\n' "$ours" >"$work/import.env"
 watch "import" 0 "" import "$work/import.env"

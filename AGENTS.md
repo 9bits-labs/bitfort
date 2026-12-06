@@ -133,8 +133,11 @@ Load-bearing. A change that breaks one is a regression even if tests pass. Detai
    token-signing code.
 6. **Runtime secret hygiene.** Never log secret values or age identities; zeroize the parent's
    plaintext buffers after spawn (and on the error paths); `run` propagates the child's exit code
-   and forwards signals. The `bitfort` binary's global allocator (`heap::WipeOnFree` in
-   `crates/cli/src/heap.rs`) wipes every heap block before it is freed. It is the only thing that
+   and forwards signals. One deliberate exception: `run --redact` keeps the values it replaces
+   until the child has exited and its output has closed, because it matches them in that output;
+   the child holds the same values in its environment for that time. The `bitfort` binary's
+   global allocator (`heap::WipeOnFree` in `crates/cli/src/heap.rs`) wipes every heap block
+   before it is freed. It is the only thing that
    reaches the copies dependencies make (`serde_jcs`, `std::process::Command`) and the block a
    moving reallocation leaves, so removing or bypassing it is a regression even though every test
    still passes; `scripts/check-heap-wipe.sh` is what catches it. Any other binary that decrypts a

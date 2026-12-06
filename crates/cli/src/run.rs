@@ -9,10 +9,21 @@
 //! `kill <bitfort>` still stops the child.
 
 use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
 use std::process::{Child, Command, Stdio};
 
 use anyhow::{anyhow, Context, Result};
+use bitfort_core::scan::{Matcher, Redactor};
 use bitfort_core::{keystore, Vault};
+use zeroize::Zeroizing;
+
+/// What `run --redact` filters: the values, and which of the child's output streams pass
+/// through them. A stream that is not filtered is inherited, byte for byte.
+pub struct Redaction<'m> {
+    pub matcher: &'m Matcher,
+    pub stdout: bool,
+    pub stderr: bool,
+}
 
 /// Build the child command, inject the vault's secrets, run it, and return the code the CLI
 /// should exit with. `clean` starts from a minimal environment (PATH + HOME) instead of
@@ -23,36 +34,116 @@ use bitfort_core::{keystore, Vault};
 /// value, so no caller keeps a copy, and a [`Vault`] wipes its values when it drops, on every
 /// path out of here, error paths included (invariant 6). The copies `Command` makes for the
 /// child are freed when `spawn` returns, and the allocator in `main.rs` wipes them.
-pub fn exec(vault: Vault, clean: bool, command: &[String]) -> Result<i32> {
+///
+/// With a [`Redaction`], each filtered stream goes through a pipe to a thread that writes it on
+/// with every value replaced, and `run` returns once the child has exited and its output has
+/// closed. The child keeps the terminal on stdin, so signals and job control are unchanged.
+pub fn exec(
+    vault: Vault,
+    clean: bool,
+    redaction: Option<Redaction>,
+    command: &[String],
+) -> Result<i32> {
     // Opened before anything is spawned. Handlers used to be installed after `spawn`
     // returned, leaving a window - measured at 16 to 54 us - in which a SIGTERM took
     // bitfort's default action, killed it, and orphaned a child holding every secret.
-    let session = Session::open()?;
+    let mut session = Session::open()?;
 
-    let spawned = spawn(vault.vars(), clean, command, session.child_terminal());
+    let piped = redaction
+        .as_ref()
+        .map_or((false, false), |r| (r.stdout, r.stderr));
+    let spawned = spawn(
+        vault.vars(),
+        clean,
+        command,
+        session.child_terminal(),
+        piped,
+    );
     // The child holds its own copy of the environment by now, and on a failure it never
     // will - either way this process is finished with the plaintext. Dropping here rather
     // than at the end of the function keeps the scrub as early as it has always been.
     drop(vault);
-    session.supervise(spawned?)
+    let mut child = spawned?;
+    let Some(Redaction { matcher, .. }) = redaction else {
+        return session.supervise(child);
+    };
+    std::thread::scope(|scope| {
+        let pumps = [
+            child
+                .stdout
+                .take()
+                .map(|from| scope.spawn(move || pump(matcher, from, io::stdout()))),
+            child
+                .stderr
+                .take()
+                .map(|from| scope.spawn(move || pump(matcher, from, io::stderr()))),
+        ];
+        let code = session.supervise(child);
+        for pump in pumps.into_iter().flatten() {
+            match pump
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            {
+                // A reader that went away (`| head`) is the ordinary end of a pipeline.
+                Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
+                    // Not `eprintln!`, which panics when stderr is gone too.
+                    let _ = writeln!(
+                        io::stderr(),
+                        "warning: could not pass on the child's output: {e}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        code
+    })
 }
 
-/// Build the command and start the child.
+/// Copy one of the child's output streams to this process's, with each value replaced. A
+/// failed write ends the copy and closes the child's pipe (see `Session::open`).
+fn pump(matcher: &Matcher, mut from: impl Read, to: impl Write) -> io::Result<()> {
+    const CHUNK: usize = 65_536;
+    // The redactor flushes after each push, so this only joins its pieces into one write.
+    let mut to = io::BufWriter::with_capacity(CHUNK, to);
+    let mut redactor = Redactor::new(matcher, CHUNK);
+    // The raw bytes can hold a value, so this buffer is wiped too.
+    let mut buf = Zeroizing::new(vec![0u8; CHUNK]);
+    loop {
+        let n = match from.read(buf.as_mut_slice()) {
+            Ok(0) => return redactor.finish(&mut to),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        redactor.push(&buf[..n], &mut to)?;
+    }
+}
+
+/// Build the command and start the child. `piped` says which of stdout and stderr go to a
+/// pipe for `--redact`; the others are inherited.
 fn spawn(
     vars: &BTreeMap<String, String>,
     clean: bool,
     command: &[String],
     terminal: Option<Handover>,
+    (stdout, stderr): (bool, bool),
 ) -> Result<Child> {
     let (program, args) = command
         .split_first()
         .ok_or_else(|| anyhow!("no command given to `run`"))?;
+    let stream = |piped: bool| {
+        if piped {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        }
+    };
 
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stdout(stream(stdout))
+        .stderr(stream(stderr));
 
     if clean {
         // Minimal env: keep PATH (so the program resolves) and HOME, then secrets.
@@ -131,11 +222,19 @@ struct Handover {
 #[derive(Clone, Copy)]
 struct Handover;
 
-/// What `run` sets up around the child: the installed signal handlers, and the terminal
-/// the child is given for the duration.
+/// What `run` sets up around the child: the installed signal handlers, and the terminal the
+/// child is given while it runs.
+///
+/// The two last different times. The terminal goes back when the child exits. The thread
+/// that forwards signals runs until the process exits: under `--redact` the child's output can
+/// stay open after the child exits, held by a process it started in its group, and a signal
+/// aimed at bitfort must still reach that group. Stopped at the child's exit, it would leave
+/// bitfort ignoring SIGTERM while it holds the values, because signal-hook does not put the
+/// default action back when it unregisters.
 #[cfg(unix)]
 struct Session {
-    signals: signal_hook::iterator::Signals,
+    /// Taken by the forwarder when the child starts.
+    signals: Option<signal_hook::iterator::Signals>,
     terminal: Option<Terminal>,
 }
 
@@ -225,8 +324,16 @@ impl Session {
         // disposition it replaces travels to the child, which must not inherit the ignore.
         // SAFETY: setting a disposition on this process, before any thread is started.
         let sigttou = unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
+        // `main` restores the default SIGPIPE, which kills the process on a write to a closed
+        // reader. Under `--redact` bitfort writes the child's output on, and dying there would
+        // leave the child running with every secret. Ignored, the write fails with EPIPE, the
+        // pump closes the child's pipe, and the child gets the signal on its own next write, as
+        // it would with no bitfort between. The child still starts with the default:
+        // `std::process::Command` resets SIGPIPE before `exec`, and run_redact.rs checks it.
+        // SAFETY: as above.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
         Ok(Self {
-            signals,
+            signals: Some(signals),
             terminal: Terminal::claimable(sigttou),
         })
     }
@@ -236,12 +343,13 @@ impl Session {
         self.terminal.as_ref().map(Terminal::handover)
     }
 
-    /// Run the child to completion and return the code the CLI should exit with.
-    fn supervise(self, child: Child) -> Result<i32> {
-        let Self {
-            mut signals,
-            terminal,
-        } = self;
+    /// Run the child to completion and return the code the CLI should exit with. `drain`
+    /// runs once the child has exited, while signals are still forwarded (see below).
+    fn supervise(&mut self, child: Child) -> Result<i32> {
+        let mut signals = self
+            .signals
+            .take()
+            .context("the child was already supervised")?;
         let pid = child.id() as libc::pid_t;
 
         // The parent half of the move the child also makes; see `enter_own_process_group`.
@@ -254,12 +362,11 @@ impl Session {
         } else {
             pid
         };
-        if let Some(t) = &terminal {
+        if let Some(t) = &self.terminal {
             t.give_to(pid);
         }
 
-        let handle = signals.handle();
-        let forwarder = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             for sig in signals.forever() {
                 // A terminal signal reached the child directly - it is the foreground
                 // group. What arrives here is aimed at bitfort itself (`kill <pid>`, or a
@@ -270,9 +377,9 @@ impl Session {
             }
         });
 
-        let outcome = wait_for(pid, target, terminal.as_ref());
-        handle.close();
-        let _ = forwarder.join();
+        let outcome = wait_for(pid, target, self.terminal.as_ref());
+        // The child has exited: the terminal goes back now, and dropping it restores it.
+        self.terminal = None;
         outcome
     }
 }
@@ -349,7 +456,7 @@ impl Session {
         None
     }
 
-    fn supervise(self, mut child: Child) -> Result<i32> {
+    fn supervise(&mut self, mut child: Child) -> Result<i32> {
         let status = child.wait().context("failed to wait for child")?;
         Ok(status.code().unwrap_or(1))
     }

@@ -22,7 +22,18 @@
 #   and `publish-homebrew-formula` downloads only the artifact that holds the formula;
 # - no `musl-tools` install: no dependency compiles C, and the Rust musl targets link without
 #   musl-gcc (add the step back with the first C dependency);
-# - pull requests to main only, and a newer push to a pull request cancels the older run.
+# - pull requests to main only, and a newer push to a pull request cancels the older run;
+# - the macOS jobs sign and notarize the binaries with scripts/sign-macos.sh and
+#   scripts/notarize-macos.sh, between `dist build` and the upload. dist-workspace.toml does not
+#   set `macos-sign`: dist 0.33.1 does not pass `--timestamp`, and notarization needs a secure
+#   timestamp, which codesign(1) does not promise without it.
+#
+# Signing on a version tag needs six secrets: CODESIGN_IDENTITY (the Developer ID Application
+# certificate's name), CODESIGN_CERTIFICATE (its .p12 file, base64), CODESIGN_CERTIFICATE_PASSWORD,
+# and for notarization an App Store Connect API key: NOTARY_KEY (the .p8 file, base64),
+# NOTARY_KEY_ID and NOTARY_ISSUER. A pre-release tag (`v0.1.0-rc.3`) without them keeps the
+# linker's ad-hoc signature; a stable tag without them fails before anything is released. A pull
+# request signs with a throwaway identity instead, so every pull request runs the signing steps.
 name: release
 
 on:
@@ -108,6 +119,26 @@ jobs:
         run: |
           read -ra dist_args <<< "$DIST_ARGS"
           dist build ${TAG:+"--tag=$TAG"} --print=linkage --output-format=json "${dist_args[@]}" > dist-manifest.json
+      - name: Sign the macOS binaries with a throwaway identity
+        if: runner.os == 'macOS' && github.event_name == 'pull_request'
+        run: scripts/sign-macos.sh --test-identity dist-manifest.json
+      - name: Sign the macOS binaries
+        if: runner.os == 'macOS' && github.event_name == 'push'
+        env:
+          CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY }}
+          CODESIGN_CERTIFICATE: ${{ secrets.CODESIGN_CERTIFICATE }}
+          CODESIGN_CERTIFICATE_PASSWORD: ${{ secrets.CODESIGN_CERTIFICATE_PASSWORD }}
+          # A stable tag has no `-`: it must be signed, because a release cannot be changed.
+          REQUIRE_SIGNING: ${{ !contains(needs.plan.outputs.tag, '-') && '1' || '0' }}
+        run: scripts/sign-macos.sh dist-manifest.json
+      - name: Notarize the macOS binaries
+        if: runner.os == 'macOS' && github.event_name == 'push'
+        env:
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+          REQUIRE_SIGNING: ${{ !contains(needs.plan.outputs.tag, '-') && '1' || '0' }}
+        run: scripts/notarize-macos.sh dist-manifest.json
       - id: cargo-dist
         name: Post-build
         run: |

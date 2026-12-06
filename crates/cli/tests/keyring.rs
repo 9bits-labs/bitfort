@@ -2,9 +2,11 @@
 //! keyring, and `set`, `run`, `get` and `keygen` load it from there. Every other CLI test gives
 //! the identity in the environment, so none of them reaches the keyring.
 //!
-//! Ignored by default, because it writes and then deletes the real `bitfort`/`identity` keyring
-//! item, the item that holds a developer's own identity. `scripts/check-keyring.sh` runs it, and
-//! says where that is safe.
+//! Ignored by default, because it writes the real `bitfort`/`identity` keyring item, the item
+//! that holds a developer's own identity. It leaves the item behind: on macOS 26 a program other
+//! than the one that wrote the item cannot read or delete it without a keychain dialog, and on a
+//! runner nobody answers the dialog. `scripts/check-keyring.sh` runs it, and says where that is
+//! safe.
 
 mod common;
 
@@ -25,16 +27,6 @@ fn keyring_bf(dir: &Path) -> Command {
     cmd
 }
 
-/// Deletes the keyring item when the test ends, also when an assertion fails.
-struct DeleteIdentity;
-
-impl Drop for DeleteIdentity {
-    fn drop(&mut self) {
-        // There is no item to delete when `init` failed before it stored one.
-        let _ = keystore::delete_identity();
-    }
-}
-
 #[test]
 #[ignore = "writes the real OS keyring item; CI runs it through scripts/check-keyring.sh"]
 fn init_stores_the_identity_and_later_commands_load_it() {
@@ -43,8 +35,6 @@ fn init_stores_the_identity_and_later_commands_load_it() {
         "an identity is already configured (environment or keyring), and this test would \
          replace it; run it on an account that has none"
     );
-    // Only after the check: the item deleted at the end is the one this test makes.
-    let _delete = DeleteIdentity;
     let dir = tempfile::tempdir().unwrap();
 
     keyring_bf(dir.path())

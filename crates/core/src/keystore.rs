@@ -233,15 +233,12 @@ fn serialize_identity(identity: &Identity) -> Zeroizing<String> {
     ))
 }
 
-/// Remove the local identity from the keyring.
-pub fn delete_identity() -> Result<()> {
-    keyring_delete(IDENTITY_ACCOUNT)
-}
-
 fn entry(account: &str) -> Result<keyring::Entry> {
     keyring::Entry::new(KEYRING_SERVICE, account).map_err(|e| Error::Keyring(e.to_string()))
 }
 
+// No command removes the identity; the keyring round-trip test cleans up with this.
+#[cfg(test)]
 fn keyring_delete(account: &str) -> Result<()> {
     entry(account)?
         .delete_credential()

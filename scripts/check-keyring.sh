@@ -8,9 +8,9 @@
 # gnome-keyring keeps its collection and its control socket in a temporary XDG_DATA_HOME and
 # XDG_RUNTIME_DIR, so the user's own keyring and its daemon are never opened or replaced.
 #
-# macOS: the tests use the login keychain. The CLI test writes and deletes the real
-# `bitfort`/`identity` item, so it refuses to start when an identity already exists. Run the
-# script on an account with no identity, such as a CI runner.
+# macOS: the tests use the login keychain. The CLI test writes the real `bitfort`/`identity`
+# item and leaves it there, so it refuses to start when an identity already exists. Run the
+# script on an account with no identity that you can throw away, such as a CI runner.
 #
 #   ./scripts/check-keyring.sh
 set -euo pipefail

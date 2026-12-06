@@ -27,8 +27,6 @@
 set -euo pipefail
 
 identifier=${CODESIGN_IDENTIFIER:-dev.bitfort.bitfort}
-# Where `dist build` leaves the archives. The manifest names them; in CI it gives no path.
-dist_dir=${DIST_DIR:-target/distrib}
 timestamp=--timestamp
 test_identity=0
 if [ "${1:-}" = --test-identity ]; then
@@ -94,22 +92,21 @@ rm "$work/identity.p12"
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" \
   "$keychain" >/dev/null
 
-# Each macOS archive in the manifest: its name, its path, and the executables inside it.
-archives=$(jq -r '.artifacts | to_entries[]
-  | select(.value.kind == "executable-zip")
-  | select(any(.value.target_triples[]; endswith("-apple-darwin")))
-  | .key' "$manifest")
+# The macOS archives that this `dist build` made: in CI the manifest lists the archives of every
+# target, and `upload_files` names the ones this job built, by path.
+archives=$(jq -r '.artifacts as $artifacts | .upload_files[]
+  | select(endswith(".tar.xz"))
+  | . as $path | ($path | split("/") | last) as $name
+  | select($artifacts[$name].kind == "executable-zip")
+  | select(any($artifacts[$name].target_triples[]; endswith("-apple-darwin")))
+  | $path' "$manifest")
 if [ -z "$archives" ]; then
   echo "sign-macos: the manifest lists no macOS archive"
   exit 0
 fi
 
-for name in $archives; do
-  archive=$dist_dir/$name
-  if [ ! -f "$archive" ]; then
-    echo "FAIL: the manifest lists $name, and $archive does not exist" >&2
-    exit 1
-  fi
+for archive in $archives; do
+  name=$(basename "$archive")
   top=${name%.tar.xz}
   unpacked=$work/$top
   rm -rf "$unpacked"

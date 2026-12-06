@@ -15,8 +15,6 @@
 set -euo pipefail
 
 manifest=${1:?usage: notarize-macos.sh <dist-manifest.json>}
-# Where `dist build` leaves the archives. The manifest names them; in CI it gives no path.
-dist_dir=${DIST_DIR:-target/distrib}
 
 if [ -z "${NOTARY_KEY:-}" ] || [ -z "${NOTARY_KEY_ID:-}" ] || [ -z "${NOTARY_ISSUER:-}" ]; then
   if [ "${REQUIRE_SIGNING:-0}" = 1 ]; then
@@ -36,17 +34,17 @@ key=$work/notary-key.p8
   printf %s "$NOTARY_KEY" | base64 --decode >"$key"
 )
 
-archives=$(jq -r '.artifacts | to_entries[]
-  | select(.value.kind == "executable-zip")
-  | select(any(.value.target_triples[]; endswith("-apple-darwin")))
-  | .key' "$manifest")
+# The macOS archives that this `dist build` made: in CI the manifest lists the archives of every
+# target, and `upload_files` names the ones this job built, by path.
+archives=$(jq -r '.artifacts as $artifacts | .upload_files[]
+  | select(endswith(".tar.xz"))
+  | . as $path | ($path | split("/") | last) as $name
+  | select($artifacts[$name].kind == "executable-zip")
+  | select(any($artifacts[$name].target_triples[]; endswith("-apple-darwin")))
+  | $path' "$manifest")
 
-for name in $archives; do
-  archive=$dist_dir/$name
-  if [ ! -f "$archive" ]; then
-    echo "FAIL: the manifest lists $name, and $archive does not exist" >&2
-    exit 1
-  fi
+for archive in $archives; do
+  name=$(basename "$archive")
   top=${name%.tar.xz}
   tar -xJf "$archive" -C "$work"
   while IFS= read -r exe; do

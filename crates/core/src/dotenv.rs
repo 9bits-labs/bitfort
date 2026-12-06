@@ -6,6 +6,7 @@
 //! but a value wrapped across real lines in a hand-written `.env` is not supported - add
 //! those with `bitfort set`.
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -308,6 +309,35 @@ fn is_bare_safe(value: &str) -> bool {
     value.chars().all(|c| {
         c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '+' | ',')
     })
+}
+
+/// Whether a dotenv file name is a template, such as `.env.example`: a file that lists keys
+/// with placeholder values for a new checkout to fill in. Its keys are not ones to import.
+pub fn is_template(name: &[u8]) -> bool {
+    [&b".example"[..], b".sample", b".template", b".dist"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
+/// A file name as one shell word, for a command a user pastes or an agent runs: bare when it
+/// is plain, else in single quotes ([`shell_quote`]), so nothing in the name runs. `None` for a
+/// name that holds a control character or is not UTF-8, which no command shown on a terminal
+/// can hold.
+pub fn shell_word(name: &OsStr) -> Option<String> {
+    let name = name.to_str()?;
+    if name.chars().any(char::is_control) {
+        return None;
+    }
+    if !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Some(name.to_string());
+    }
+    let mut word = String::new();
+    shell_quote(&mut word, name);
+    Some(word)
 }
 
 /// Environment variable name rule: non-empty, `[A-Za-z_][A-Za-z0-9_]*`. Enforced here
@@ -631,5 +661,35 @@ WITH_HASH=abc#notacomment
         assert!(!is_valid_key(""));
         assert!(!is_valid_key("9lives"));
         assert!(!is_valid_key("a b"));
+    }
+
+    #[test]
+    fn a_template_is_named_by_its_suffix() {
+        for name in [".env.example", ".env.sample", ".env.template", ".env.dist"] {
+            assert!(is_template(name.as_bytes()), "{name}");
+        }
+        for name in [".env", ".env.local", ".env.production", ".env.examples"] {
+            assert!(!is_template(name.as_bytes()), "{name}");
+        }
+    }
+
+    /// A plain name is bare, any other is quoted so the shell runs nothing in it, and a name
+    /// with a control character or one that is not UTF-8 is no word at all.
+    #[test]
+    fn a_shell_word_is_bare_quoted_or_refused() {
+        let word = |name: &str| shell_word(OsStr::new(name));
+        assert_eq!(word(".env.local").as_deref(), Some(".env.local"));
+        assert_eq!(
+            word(".env.$(touch pwned)").as_deref(),
+            Some("'.env.$(touch pwned)'")
+        );
+        assert_eq!(word(".env.it's").as_deref(), Some("'.env.it'\\''s'"));
+        assert_eq!(word("").as_deref(), Some("''"));
+        assert_eq!(word(".env.\x1b[31m"), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert_eq!(shell_word(OsStr::from_bytes(b".env.\xff")), None);
+        }
     }
 }

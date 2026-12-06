@@ -117,7 +117,12 @@ fn cases(invite: &str) -> Vec<Case> {
             Refuse,
             &["unset", "API_KEY", "--yes"],
         ),
-        case("import", RosterAndVault, Refuse, &["import", ".env.import"]),
+        case(
+            "import",
+            RosterAndVault,
+            Refuse,
+            &["import", "migrate/.env.import"],
+        ),
         case("rotate", RosterAndVault, Refuse, &["rotate"]),
         case(
             "member add",
@@ -419,9 +424,11 @@ fn base() -> Base {
     // Staged, not committed: `scan --staged` decrypts nothing when nothing is staged.
     fs::write(f.dir.path().join("notes.txt"), "no secret here\n").unwrap();
     git(f.dir.path(), &["add", "notes.txt"]);
-    // Gitignored by `init`, like the file a real migration starts from.
+    // Gitignored by `init`, like the file a real migration starts from. It is below the root:
+    // there `status` would report it as a file still to import, not the healthy project.
+    fs::create_dir(f.dir.path().join("migrate")).unwrap();
     fs::write(
-        f.dir.path().join(".env.import"),
+        f.dir.path().join("migrate/.env.import"),
         "IMPORTED=imported-value\n",
     )
     .unwrap();

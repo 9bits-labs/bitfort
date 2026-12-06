@@ -87,7 +87,15 @@ runs `member add` with that invite. See [CI and headless use](/docs/ci).
 
 ### `bitfort status`
 
-One screen covering the roster, the vault, the Git state, and the next step to take.
+One screen covering the roster, the vault, the Git state, the plaintext `.env` files, and the
+next step to take.
+
+It checks `.env` and each `.env.<name>` in the project root against the vault of every
+environment you can open. A file that still holds a vault value is a warning, and a failure when
+Git tracks the file, because history keeps the value. A key that a file has and no vault holds
+is named, with `bitfort import` as the next step; a template such as `.env.example` is left out
+of that. Only key names are shown, never a value. Like `scan`, it matches exact bytes, values of
+8 bytes or more, and not the keys in `.bitfort/scan-ignore`.
 
 ## Secrets
 

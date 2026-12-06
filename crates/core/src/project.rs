@@ -150,6 +150,16 @@ There is no `.env` file to read, and you must not create one.
 <!-- bitfort:end -->
 ";
 
+/// A plaintext dotenv file in the project root, as [`Project::dotenv_files`] lists it.
+#[derive(Debug)]
+pub struct DotenvFile {
+    pub path: PathBuf,
+    /// Whether git tracks the file, so that its content is in history.
+    pub tracked: bool,
+    /// Whether the name is a template's, such as `.env.example` ([`dotenv::is_template`]).
+    pub template: bool,
+}
+
 /// What [`Project::write_agent_instructions`] did to one file.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AgentFile {
@@ -644,6 +654,51 @@ impl Project {
 
     fn ignores_dotenv(gitignore: &str) -> bool {
         gitignore.lines().any(|l| l.trim() == ".env*")
+    }
+
+    /// The plaintext dotenv files in the project root, `.env` and each `.env.<name>`, sorted,
+    /// for `status` to check. A link counts by what it points to: one to nothing is left out,
+    /// and one whose target cannot be examined is kept, for the read to report. Anything else
+    /// that is not a regular file is left out: reading a FIFO or a device would never end.
+    pub fn dotenv_files(&self) -> Result<Vec<DotenvFile>> {
+        let mut paths = Vec::new();
+        for entry in
+            std::fs::read_dir(&self.root).map_err(|e| Error::file("read", &self.root, e))?
+        {
+            let path = entry
+                .map_err(|e| Error::file("read", &self.root, e))?
+                .path();
+            let name = path.file_name().unwrap_or_default().as_encoded_bytes();
+            if !(name == b".env" || name.starts_with(b".env.")) {
+                continue;
+            }
+            let keep = match path.metadata() {
+                Ok(meta) => meta.is_file(),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            };
+            if keep {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        // One git call for every file, compared by the bytes of the name, so a name that is not
+        // UTF-8 needs no pathspec. Outside a git work tree nothing is tracked.
+        let tracked = if paths.is_empty() || !self.in_git_work_tree() {
+            Vec::new()
+        } else {
+            git::tracked(&self.root, &[".env", ".env.*"])?
+        };
+        Ok(paths
+            .into_iter()
+            .map(|path| {
+                let name = path.file_name().unwrap_or_default().as_encoded_bytes();
+                DotenvFile {
+                    tracked: tracked.iter().any(|t| t == name),
+                    template: dotenv::is_template(name),
+                    path,
+                }
+            })
+            .collect())
     }
 
     /// The directory containing `.bitfort/`.
@@ -1985,6 +2040,91 @@ mod tests {
         let committed = run_git(dir.path(), &["show", "--name-only", "--format=", "HEAD"]);
         assert!(committed.contains(".bitfort/config.toml"), "{committed}");
         assert!(!committed.contains("AGENTS.md"), "{committed}");
+    }
+
+    /// `.env` and each `.env.<name>` in the root, sorted. Not `.envrc`, a directory, a FIFO or a
+    /// file below the root. A link counts by what it points to.
+    #[cfg(unix)]
+    #[test]
+    fn dotenv_files_are_the_regular_env_files_in_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in [".env", ".env.production", ".envrc", "env", "sub/.env"] {
+            std::fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+            std::fs::write(root.join(name), "A=1\n").unwrap();
+        }
+        std::fs::create_dir(root.join(".env.d")).unwrap();
+        std::os::unix::fs::symlink(".env", root.join(".env.link")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join(".env.dangling")).unwrap();
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(root.join(".env.fifo"))
+            .status()
+            .unwrap();
+        assert!(fifo.success());
+
+        let paths: Vec<_> = at(root)
+            .dotenv_files()
+            .unwrap()
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+        assert_eq!(
+            paths,
+            [".env", ".env.link", ".env.production"].map(|name| root.join(name))
+        );
+    }
+
+    /// A link whose target cannot be examined is kept, so `status` names it as unreadable
+    /// instead of leaving it out, and a template is marked as one.
+    #[cfg(unix)]
+    #[test]
+    fn dotenv_files_keep_a_link_they_cannot_examine_and_mark_a_template() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let locked = root.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("env"), "A=1\n").unwrap();
+        std::os::unix::fs::symlink(locked.join("env"), root.join(".env.locked")).unwrap();
+        std::fs::write(root.join(".env.example"), "A=\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let files = at(root).dotenv_files();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Root examines the target either way, and then it is a regular file: the same list.
+        let listed: Vec<_> = files
+            .unwrap()
+            .into_iter()
+            .map(|file| (file.path.file_name().unwrap().to_owned(), file.template))
+            .collect();
+        assert_eq!(
+            listed,
+            [(".env.example".into(), true), (".env.locked".into(), false)]
+        );
+    }
+
+    /// Each file says whether git tracks it, in a project below the root of its repository too.
+    #[test]
+    fn dotenv_files_say_which_ones_git_tracks() {
+        let (repo, project) = project_in_repo("app");
+        for name in [".env", ".env.production"] {
+            std::fs::write(project.root().join(name), "A=1\n").unwrap();
+        }
+        run_git(repo.path(), &["add", "-f", "app/.env.production"]);
+        let tracked: Vec<_> = project
+            .dotenv_files()
+            .unwrap()
+            .into_iter()
+            .map(|file| (file.path.file_name().unwrap().to_owned(), file.tracked))
+            .collect();
+        assert_eq!(
+            tracked,
+            [(".env".into(), false), (".env.production".into(), true)]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "A=1\n").unwrap();
+        assert!(!at(dir.path()).dotenv_files().unwrap()[0].tracked);
     }
 
     /// The `git add` hint names each file `init` changed that no commit holds, and not one

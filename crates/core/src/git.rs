@@ -668,6 +668,19 @@ pub fn is_ignored(repo_dir: &Path, rel_path: &str) -> Result<bool> {
     }
 }
 
+/// The files the index holds below `dir` that match `pathspecs`, each relative to `dir`, as
+/// the raw bytes of its path. Errs outside a git work tree.
+pub fn tracked(dir: &Path, pathspecs: &[&str]) -> Result<Vec<Vec<u8>>> {
+    let mut args = vec!["ls-files", "-z", "--"];
+    args.extend_from_slice(pathspecs);
+    let out = git_checked(dir, &args, "git ls-files failed")?;
+    Ok(out
+        .split(|&b| b == 0)
+        .filter(|path| !path.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
 /// A staging file left by a hard crash between a write and its rename. Excluded from every
 /// commit this module makes: `.bitfort` is staged whole, so a leftover would otherwise be
 /// committed as though it were part of the project (see `Project::commit_amendment`).
@@ -1457,5 +1470,30 @@ mod tests {
 
         let outside = tempfile::tempdir().unwrap();
         assert!(is_ignored(outside.path(), "AGENTS.md").is_err());
+    }
+
+    /// The index's paths below a directory, relative to it, raw bytes included. An untracked
+    /// file is not listed, and no repository is an error, not an empty list. Linux only: APFS
+    /// refuses a name that is not UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tracked_lists_the_index_below_a_directory() {
+        use std::os::unix::ffi::OsStrExt;
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        let sub = repo.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join(".env.local"), "x").unwrap();
+        fs::write(sub.join(std::ffi::OsStr::from_bytes(b".env.\xff")), "x").unwrap();
+        fs::write(repo.path().join(".env.top"), "x").unwrap();
+        run_git(repo.path(), &["add", "-A"]);
+        fs::write(sub.join(".env"), "x").unwrap();
+
+        let mut found = tracked(&sub, &[".env", ".env.*"]).unwrap();
+        found.sort();
+        assert_eq!(found, [b".env.local".to_vec(), b".env.\xff".to_vec()]);
+
+        let outside = tempfile::tempdir().unwrap();
+        assert!(tracked(outside.path(), &[".env"]).is_err());
     }
 }

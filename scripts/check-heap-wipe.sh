@@ -99,6 +99,10 @@ printf 'key=%s\n' "$ours" >leak.txt
 g add leak.txt
 watch "scan --staged" 1 "" scan --staged
 g rm -q --cached leak.txt
+# A plaintext `.env` that holds a value, so `status` decrypts, reads the file, and matches.
+printf 'A=%s\n' "$ours" >.env
+watch "status (.env)" 0 "" status
+rm .env
 
 # A second member, so that both membership commands re-encrypt the vault.
 invite=$("$bin" identity new --force --name second 2>/dev/null |

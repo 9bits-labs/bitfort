@@ -48,7 +48,7 @@ the SOPS/age model with a signed team roster and a runtime injector, packaged as
 | Reading `vault.enc` from the repo or Git history | Yes | Ciphertext; only listed recipients' private keys decrypt it. |
 | Copying `vault.enc` now and decrypting it later with a quantum computer ("harvest now, decrypt later") | Yes | Every clone, fork and CI runner keeps a copy, so the vault is encrypted to hybrid post-quantum keys: ML-KEM-768 plus X25519 (§3). The file stays safe while either half holds. |
 | Forging a roster or vault signature with a future quantum computer | No (not yet) | Signatures are Ed25519. A forgery needs a quantum computer at the time of the attack, not a copy kept from today, so post-quantum signatures can follow before one exists. |
-| AI tool / grep scraping a plaintext `.env` at rest | Yes | No plaintext file exists in the tree. |
+| AI tool / grep scraping a plaintext `.env` at rest | Yes | No plaintext file exists in the tree, and `status` names a `.env*` file in the project root that still holds a vault value (§6). |
 | Attacker with repo write access adds their own public key to the roster to be encrypted-to on next update | **Yes (v1 core feature)** | Roster is signed by a maintainer; unverified roster changes are rejected before any encryption. See §5. |
 | Removed developer decrypting **future** secrets | Yes | `bitfort rotate` re-encrypts without them. |
 | Attacker with repo write access overwriting `vault.enc` with **their own** values (e.g. `LD_PRELOAD`, `NODE_OPTIONS`) to attack whatever `run` starts | **Yes** | Every `enc_pubkey` is public, so anyone can encrypt a file the team decrypts. The payload is therefore **signed** inside the ciphertext, and every read verifies that signature against the verified roster and refuses a vault no member wrote (§4.4). |
@@ -560,7 +560,7 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 
 | Command | Purpose |
 |---|---|
-| `bitfort status` | One-screen readout of the environment's security posture (roster, vault, git/gitignore state) and the next step. Read path. |
+| `bitfort status` | One-screen readout of the environment's security posture (roster, vault, git/gitignore state, plaintext `.env*` files in the project root) and the next step. Read path (see "Plaintext `.env` files in `status`" below). |
 | `bitfort init [--name <n>] [--no-agents-md]` | Create `.bitfort/`, generate initializer identity, pin anchor fingerprint, write `development` roster v1 + empty vault. Ensures `.env*` is gitignored. Writes the block for coding agents into `AGENTS.md` and an existing `CLAUDE.md` (§7.2) unless `--no-agents-md`. On a TTY it is a guided wizard (prompts name/first env, offers to import a discovered `.env` and to `git init`+commit); off a TTY it stays fully non-interactive with defaults. |
 | `bitfort keygen [--name <n>]` | Generate a local identity if none exists (idempotent); print public keys / invite blob. `--name` is the display name embedded in the invite. |
 | `bitfort identity new [--name <n>] [--force]` | Mint a fresh identity for a machine with no keyring (CI, containers) and print both secrets plus its invite blob (§7.1); never touches the keyring. Refuses a terminal without `--force`. `--json` prints one object with the keys `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY` and `invite`; that form is not an identity file. |
@@ -681,6 +681,24 @@ again; and a merge with no conflict runs the `pre-merge-commit` hook, not `pre-c
 The output names the file, the line and the key, never the value (invariant 6), and a path is
 printed with its control characters escaped. A value held under the same key in two
 environments is one finding that names both.
+
+**Plaintext `.env` files in `status`.** `status` lists `.env` and each `.env.<name>` in the
+project root. A link counts by what it points to, and anything but a regular file is left out,
+since reading a FIFO or a device would never end. With no such file it looks up no key and
+decrypts nothing. Otherwise it looks for the values of every environment whose vault opens here
+in the state the read paths use, with the rules of `scan`: exact bytes, 8 bytes or more, and not
+the keys in `scan-ignore`. A value is looked for in the bytes of the file and in each value as
+the dotenv parser reads it, so a quoted value with an escape is found too. A file that holds a
+value is a warning, and a failure when git tracks it, because history keeps the value. The next
+step is to delete the file, or, for a tracked one, to `git rm --cached` it and change the
+credential. `status` also names the keys a file assigns that no open vault holds, with
+`bitfort import` as the next step. A name a vault refuses is left out, and so is a template
+(`.env.example`, `.env.sample`, `.env.template`, `.env.dist`), which lists keys on purpose. An
+environment whose vault does not open here is named as not checked, and a file that cannot be
+read is named as such, not raised as an error. The output names files and keys, never a value,
+and a file name is printed with its control characters escaped. A cloned repository chooses the
+names, so in a suggested command a name is one shell word, in single quotes unless it is plain,
+and a name with a control character gets no command. The exit code of `status` does not change.
 
 **The pre-commit hook.** `hook install` writes the file git runs as `pre-commit`
 (`.git/hooks/pre-commit`, or the common directory's in a linked worktree). It runs

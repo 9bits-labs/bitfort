@@ -2,7 +2,7 @@
 //! crypto, roster, and project logic lives in the core crate (docs/SPEC.md §9.1), so
 //! this layer only handles argument shaping, prompting, and user-facing output.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::Path;
 
@@ -11,8 +11,10 @@ use serde_json::json;
 use zeroize::Zeroizing;
 
 use bitfort_core::keystore::LocalKey;
-use bitfort_core::project::{AgentFile, HookInstall, MergeBase, VaultConflict, Verified};
-use bitfort_core::vault::{Drift, Provenance, VALUE_SIZE_WARN};
+use bitfort_core::project::{
+    AgentFile, DotenvFile, HookInstall, MergeBase, VaultConflict, Verified,
+};
+use bitfort_core::vault::{Drift, VALUE_SIZE_WARN};
 use bitfort_core::{
     clock, config, dotenv, keystore, scan, wordlist, Config, DecryptionKey, Identity, Invite,
     Member, Role, Roster, Vault,
@@ -584,7 +586,7 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
     // The roster is only half of what a pull request needs checked: `vault.enc` carries a
     // signature now, and a forged one must be visible on the diff that introduced it, not
     // only later at `run`.
-    let vault = VaultState::read(project, env, verified.as_ref().ok());
+    let (_, vault) = VaultState::read(project, env, verified.as_ref().ok());
     let identity_fails_strict = strict && vault.fails_strict();
     // A hard verification failure exits 1, and so does a vault this roster did not authorize.
     // `--strict` adds the case where anti-rollback cannot be enforced (no repository, or a
@@ -933,14 +935,10 @@ pub fn scan(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<i32> {
     let code = i32::from(!findings.is_empty());
 
     if ui.json() {
-        // The path as it is on disk: JSON escapes control characters itself. Only bytes that
-        // are not UTF-8 need the `\xNN` form.
         let found: Vec<_> = findings
             .iter()
             .map(|(path, hit)| {
-                let path = std::str::from_utf8(path)
-                    .map_or_else(|_| dotenv::escaped(path), str::to_string);
-                json!({ "path": path, "line": hit.line, "key": hit.key, "environments": hit.envs })
+                json!({ "path": json_path(path), "line": hit.line, "key": hit.key, "environments": hit.envs })
             })
             .collect();
         let short: Vec<_> = short
@@ -1863,13 +1861,21 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     let (project, env, config) = (&opened.project, opened.env.as_str(), &opened.config);
 
     // Gather every posture fact once, up front, so the human readout and the `--json`
-    // payload render from the same source (and `verify_roster`, the load-bearing and
-    // expensive call, runs a single time).
+    // payload render from the same source (and `verify_roster` for this environment, the
+    // load-bearing and expensive call, runs a single time).
     let roster = project.verify_roster(env);
+    // Listed before any key is looked up: with no `.env*` file in the root, the plaintext
+    // check needs no key and decrypts nothing.
+    let dotenv_files = project.dotenv_files()?;
 
     // The same classification `verify` gates on, so the readout and the gate can never
-    // disagree about the same file.
-    let vault_state = VaultState::read(project, env, roster.as_ref().ok());
+    // disagree about the same file. The key it looks up serves the plaintext check too, which
+    // also needs one when the roster does not verify, for the other environments.
+    let (mut key, vault_state) = VaultState::read(project, env, roster.as_ref().ok());
+    if roster.is_err() && !dotenv_files.is_empty() {
+        key = VaultState::find_key().ok();
+    }
+    let plaintext = Plaintext::check(project, env, &vault_state, key.as_ref(), dotenv_files)?;
 
     let guard = roster.as_ref().ok().map(|v| v.guard);
     let rollback_warning = guard.and_then(|g| g.warning());
@@ -1880,17 +1886,20 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     // checks - so a new state cannot be added here and forgotten. It was forgotten: this ran
     // as a chain of `matches!` arms, `Unreadable` had no arm, and a deleted vault printed its
     // failure line and then "all set".
+    let (committed, cleanup) = (plaintext.committed_step(), plaintext.cleanup_step(env));
     let next_step = if roster.is_err() {
         "roster does not verify - run `bitfort verify` and confirm the anchor matches the value published out-of-band"
     } else {
         vault_state
             .next_step()
+            .or(committed.as_deref())
             .or_else(|| guard.and_then(|g| g.unavailable()).map(|u| u.fix))
             .or_else(|| {
                 (!gitignored).then_some(
                     "`.env*` is not gitignored - add it so a plaintext dotenv can't be committed",
                 )
             })
+            .or(cleanup.as_deref())
             .unwrap_or("all set - inject secrets into a process with `bitfort run -- <cmd>`")
     };
 
@@ -1908,6 +1917,7 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
                 "warning": rollback_warning,
             },
             "dotenv_gitignored": gitignored,
+            "plaintext": plaintext.json(),
             "next_step": next_step,
         }))?;
         return Ok(());
@@ -1944,10 +1954,241 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
         (Level::Warn, "not gitignored")
     };
     ui.status(env_level, ".env", env_msg)?;
+    for (level, line) in plaintext.lines() {
+        ui.status(level, "plaintext", &line)?;
+    }
 
     ui.blank()?;
     ui.hint(next_step)?;
     Ok(())
+}
+
+/// What `status` found in the plaintext `.env*` files of the project root (docs/SPEC.md §6).
+#[derive(Default)]
+struct Plaintext {
+    files: Vec<PlaintextFile>,
+    /// The environments whose values were looked for.
+    checked: Vec<String>,
+    /// The environments whose vault does not open here, so their values were not looked for.
+    not_checked: Vec<String>,
+}
+
+/// One plaintext `.env*` file and what it holds.
+struct PlaintextFile {
+    name: std::ffi::OsString,
+    /// Whether git tracks the file, so that its content is in history.
+    tracked: bool,
+    /// Whether it is a template, such as `.env.example`, which lists its keys on purpose.
+    template: bool,
+    found: scan::DotenvCheck,
+    /// Why the file could not be read, when it could not. It is then not checked.
+    unreadable: Option<String>,
+}
+
+impl PlaintextFile {
+    /// The file name for a terminal: a cloned repository chooses it, so every control
+    /// character is escaped.
+    fn shown(&self) -> String {
+        dotenv::escaped(self.name.as_encoded_bytes())
+    }
+
+    /// The keys to import, if there are any. A template has none.
+    fn new_keys(&self) -> Option<&BTreeSet<String>> {
+        let keys = self.found.new_keys.as_ref()?;
+        (!self.template && !keys.is_empty()).then_some(keys)
+    }
+}
+
+impl Plaintext {
+    /// Check each of `files` against the vault of every environment that opens here with `key`.
+    /// `env`'s vault is the one `status` already classified, in `vault_state`. Each other vault
+    /// is classified the same way, and its values count only where the read paths would use
+    /// it.
+    fn check(
+        project: &bitfort_core::Project,
+        env: &str,
+        vault_state: &VaultState,
+        key: Option<&LocalKey>,
+        files: Vec<DotenvFile>,
+    ) -> Result<Self> {
+        if files.is_empty() {
+            return Ok(Self::default());
+        }
+        let ignore = project.load_scan_ignore()?;
+        let mut matcher = scan::Matcher::default();
+        let (mut checked, mut not_checked) = (Vec::new(), Vec::new());
+        for name in project.environments_on_disk()? {
+            let other = (name != env).then(|| {
+                key.and_then(|key| {
+                    let verified = project.verify_roster(&name).ok()?;
+                    Some(VaultState::open(project, &name, &verified, key))
+                })
+            });
+            let vault = match &other {
+                Some(state) => state.as_ref().and_then(VaultState::vault),
+                None => vault_state.vault(),
+            };
+            match vault {
+                Some(vault) => {
+                    matcher.add_vault(&name, vault, &ignore);
+                    checked.push(name);
+                }
+                None => not_checked.push(name),
+            }
+        }
+        let files = files
+            .into_iter()
+            .map(|file| {
+                // A file that cannot be read is a line of the readout. The error would carry
+                // the name, which a cloned repository chooses, and stop the whole readout.
+                let (found, unreadable) = match std::fs::read(&file.path).map(Zeroizing::new) {
+                    Ok(content) => (matcher.check_dotenv(&content), None),
+                    Err(e) => (scan::DotenvCheck::default(), Some(e.to_string())),
+                };
+                PlaintextFile {
+                    name: file.path.file_name().unwrap_or_default().to_os_string(),
+                    tracked: file.tracked,
+                    template: file.template,
+                    found,
+                    unreadable,
+                }
+            })
+            .collect();
+        Ok(Self {
+            files,
+            checked,
+            not_checked,
+        })
+    }
+
+    /// The status lines: one for each finding in each file, or one that says there is no file.
+    fn lines(&self) -> Vec<(Level, String)> {
+        if self.files.is_empty() {
+            return vec![(Level::Ok, "no .env file in the project root".to_string())];
+        }
+        let mut lines = Vec::new();
+        for file in &self.files {
+            let name = file.shown();
+            let (values, new_keys) = (&file.found.values, file.new_keys());
+            if let Some(why) = &file.unreadable {
+                lines.push((Level::Warn, format!("{name} cannot be read: {why}")));
+            } else if self.checked.is_empty() {
+                lines.push((
+                    Level::Info,
+                    format!("{name} not checked - no vault opens here"),
+                ));
+            } else if values.is_empty() && new_keys.is_none() {
+                lines.push((Level::Ok, format!("{name} holds no vault value")));
+            } else {
+                if !values.is_empty() {
+                    let keys = Vec::from_iter(values.keys().map(String::as_str)).join(", ");
+                    lines.push(if file.tracked {
+                        (
+                            Level::Fail,
+                            format!("{name} is in git and holds vault values: {keys}"),
+                        )
+                    } else {
+                        (Level::Warn, format!("{name} holds vault values: {keys}"))
+                    });
+                }
+                if let Some(keys) = new_keys {
+                    let keys = Vec::from_iter(keys.iter().map(String::as_str)).join(", ");
+                    lines.push((
+                        Level::Warn,
+                        format!("{name} has keys the vaults lack: {keys}"),
+                    ));
+                }
+            }
+        }
+        if !self.checked.is_empty() && !self.not_checked.is_empty() {
+            lines.push((
+                Level::Info,
+                format!(
+                    "not checked against {} - `bitfort status --env <name>` says why",
+                    self.not_checked.join(", ")
+                ),
+            ));
+        }
+        lines
+    }
+
+    /// The next step for a file git tracks that holds a vault value: history keeps the value.
+    fn committed_step(&self) -> Option<String> {
+        let file = self
+            .files
+            .iter()
+            .find(|f| f.tracked && !f.found.values.is_empty())?;
+        let remove = match dotenv::shell_word(&file.name) {
+            Some(word) => format!("run `git rm --cached {word}`"),
+            None => "remove it from git with `git rm --cached`".to_string(),
+        };
+        Some(format!(
+            "`{}` is in git with vault values - {remove}, then change those credentials, \
+             because git history keeps them",
+            file.shown()
+        ))
+    }
+
+    /// The next step for the files once nothing more urgent is left: import the keys a file
+    /// has that the vaults lack, then delete a file that holds vault values. Importing comes
+    /// first, so that deleting the file does not lose a key.
+    fn cleanup_step(&self, env: &str) -> Option<String> {
+        if let Some(file) = self.files.iter().find(|f| f.new_keys().is_some()) {
+            let import = match dotenv::shell_word(&file.name) {
+                Some(word) => format!("import them: `bitfort import {word} --env {env}`"),
+                None => "rename it and import them with `bitfort import`".to_string(),
+            };
+            // `import` refuses the whole file for one name a vault refuses.
+            let first = match file.found.refused.first() {
+                Some(key) => format!("remove `{key}` from it, which a vault refuses, then "),
+                None => String::new(),
+            };
+            return Some(format!(
+                "`{}` has keys the vaults lack - {first}{import}",
+                file.shown()
+            ));
+        }
+        let file = self.files.iter().find(|f| !f.found.values.is_empty())?;
+        Some(format!(
+            "`{}` holds vault values in plaintext - delete it; `bitfort run` injects them",
+            file.shown()
+        ))
+    }
+
+    /// The `--json` payload.
+    fn json(&self) -> serde_json::Value {
+        let files: Vec<_> = self
+            .files
+            .iter()
+            .map(|file| {
+                let values: Vec<_> = file
+                    .found
+                    .values
+                    .iter()
+                    .map(|(key, envs)| json!({ "key": key, "environments": envs }))
+                    .collect();
+                json!({
+                    "path": json_path(file.name.as_encoded_bytes()),
+                    "tracked": file.tracked,
+                    "template": file.template,
+                    "vault_values": values,
+                    "new_keys": file.found.new_keys,
+                    "unreadable": file.unreadable,
+                })
+            })
+            .collect();
+        json!({
+            "files": files,
+            "environments": self.checked,
+            "not_checked": self.not_checked,
+        })
+    }
+}
+
+/// A path for `--json`, as it is on disk: JSON escapes the C0 control characters itself, and
+/// only bytes that are not UTF-8 need the `\xNN` form.
+fn json_path(bytes: &[u8]) -> String {
+    std::str::from_utf8(bytes).map_or_else(|_| dotenv::escaped(bytes), str::to_string)
 }
 
 /// What could be established about `vault.enc`: what it holds and who wrote it, or why not.
@@ -1956,10 +2197,9 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
 /// request, but they must agree about the same file - two classifiers would let `verify` pass
 /// where `status` fails.
 enum VaultState {
-    Unlocked {
-        secrets: usize,
-        provenance: Option<Provenance>,
-    },
+    /// Authentic, current, and holding nothing that `run` refuses: the vault the read paths
+    /// use. `status` matches its values against the plaintext `.env*` files.
+    Unlocked(Box<Vault>),
     /// Readable and validly signed, but written for a different roster than `keys.json`.
     /// Both directions are failures, and [`Drift`] carries which one.
     Drifted(Drift),
@@ -2000,19 +2240,48 @@ enum VaultState {
 }
 
 impl VaultState {
-    /// Read and classify the environment's vault against an already-verified roster.
-    fn read(project: &bitfort_core::Project, env: &str, roster: Option<&Verified>) -> Self {
+    /// Read and classify the environment's vault against an already-verified roster, with the
+    /// key it was opened with, when one was found.
+    fn read(
+        project: &bitfort_core::Project,
+        env: &str,
+        roster: Option<&Verified>,
+    ) -> (Option<LocalKey>, Self) {
         // Without a verified roster there is nothing to authenticate the payload against, so
         // stop before touching the keyring.
         let Some(verified) = roster else {
-            return Self::NoRoster;
+            return (None, Self::NoRoster);
         };
-        let key =
-            match Self::classify_identity(keystore::find_key(), keystore::empty_identity_vars()) {
-                Ok(key) => key,
-                Err(state) => return state,
-            };
-        match project.load_vault(env, &key, verified) {
+        match Self::find_key() {
+            Ok(key) => {
+                let state = Self::open(project, env, verified, &key);
+                (Some(key), state)
+            }
+            Err(state) => (None, state),
+        }
+    }
+
+    /// The vault the read paths would use, if this is one.
+    fn vault(&self) -> Option<&Vault> {
+        match self {
+            Self::Unlocked(vault) => Some(vault),
+            _ => None,
+        }
+    }
+
+    /// The local key, or the state that says why there is none.
+    fn find_key() -> std::result::Result<LocalKey, Self> {
+        Self::classify_identity(keystore::find_key(), keystore::empty_identity_vars())
+    }
+
+    /// Open and classify the environment's vault with `key`, against `verified`.
+    fn open(
+        project: &bitfort_core::Project,
+        env: &str,
+        verified: &Verified,
+        key: &LocalKey,
+    ) -> Self {
+        match project.load_vault(env, key, verified) {
             Ok(vault) => {
                 // Ahead of drift in this readout: both are failures and both are refused, but
                 // this one names a value someone put in the vault, which is the more specific
@@ -2021,10 +2290,7 @@ impl VaultState {
                     return Self::ProcessControl(key.clone());
                 }
                 match vault.drift(&verified.roster) {
-                    Drift::Current => Self::Unlocked {
-                        secrets: vault.vars().len(),
-                        provenance: vault.provenance().cloned(),
-                    },
+                    Drift::Current => Self::Unlocked(Box::new(vault)),
                     drift => Self::Drifted(drift),
                 }
             }
@@ -2082,14 +2348,11 @@ impl VaultState {
     /// The one-line readout: severity and message, shared by `status` and `verify`.
     fn line(&self) -> (Level, String) {
         match self {
-            Self::Unlocked {
-                secrets,
-                provenance,
-            } => {
-                let mut msg = format!("{secrets} secret(s)");
+            Self::Unlocked(vault) => {
+                let mut msg = format!("{} secret(s)", vault.vars().len());
                 // The signature is inside the ciphertext, where no diff shows it. This line is
                 // where a reviewer sees who signed what they are about to trust.
-                if let Some(p) = provenance {
+                if let Some(p) = vault.provenance() {
                     msg.push_str(&format!(
                         " · signed by {} for roster v{} on {}",
                         bitfort_core::roster::display_name(&p.signer),
@@ -2186,7 +2449,7 @@ impl VaultState {
             ),
             // Nothing to fix, or nothing this readout can fix: a missing local identity and an
             // unverified roster are already reported by their own lines.
-            Self::Unlocked { .. } | Self::Drifted(Drift::Current) => None,
+            Self::Unlocked(_) | Self::Drifted(Drift::Current) => None,
             Self::Locked | Self::NoIdentity | Self::NoKeyring { .. } | Self::NoRoster => None,
         }
     }
@@ -2194,16 +2457,16 @@ impl VaultState {
     /// The `--json` payload, one shape for both commands.
     fn json(&self) -> serde_json::Value {
         match self {
-            Self::Unlocked {
-                secrets,
-                provenance,
-            } => json!({
-                "unlocked": true,
-                "secrets": secrets,
-                "written_by": provenance.as_ref().map(|p| &p.signer),
-                "written_at": provenance.as_ref().map(|p| &p.written_at),
-                "roster_version": provenance.as_ref().map(|p| p.roster_version),
-            }),
+            Self::Unlocked(vault) => {
+                let provenance = vault.provenance();
+                json!({
+                    "unlocked": true,
+                    "secrets": vault.vars().len(),
+                    "written_by": provenance.map(|p| &p.signer),
+                    "written_at": provenance.map(|p| &p.written_at),
+                    "roster_version": provenance.map(|p| p.roster_version),
+                })
+            }
             Self::Drifted(Drift::Behind { vault, roster } | Drift::Ahead { vault, roster }) => {
                 json!({
                     "unlocked": false,

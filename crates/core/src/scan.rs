@@ -3,8 +3,9 @@
 //! Other secret scanners guess, with entropy and regular expressions. BitFort holds the
 //! plaintext, so it looks for the values themselves: a hit is a real value, never a pattern
 //! that resembles one. `bitfort scan --staged` matches each file the index adds or changes
-//! (docs/SPEC.md §6), and `bitfort run --redact` replaces each value in a child's output
-//! ([`Redactor`], docs/SPEC.md §7).
+//! (docs/SPEC.md §6), `bitfort run --redact` replaces each value in a child's output
+//! ([`Redactor`], docs/SPEC.md §7), and `bitfort status` checks each plaintext `.env*` file in
+//! the project root ([`Matcher::check_dotenv`]).
 //!
 //! The limit is the other side of the same choice: the match is on exact bytes. A base64,
 //! URL-encoded or otherwise transformed copy of a value is not found.
@@ -14,13 +15,13 @@
 //! freed.
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
 use memchr::memmem::Finder;
 use zeroize::Zeroizing;
 
-use crate::vault::Vault;
+use crate::vault::{is_process_control_key, Vault};
 
 /// Values shorter than this many bytes are not matched. A short value is usually config, not
 /// a secret (`PORT=3000`, `DEBUG=true`), and its bytes turn up in ordinary files.
@@ -30,6 +31,9 @@ pub const MIN_VALUE_LEN: usize = 8;
 #[derive(Default)]
 pub struct Matcher {
     needles: Vec<Needle>,
+    /// Every key of every vault added, the short and the ignored ones too. `None` until a
+    /// vault is added, so a dotenv file's keys can be called new only against a vault.
+    keys: Option<BTreeSet<String>>,
 }
 
 /// One key and value, and every environment that holds that key with that value.
@@ -51,6 +55,21 @@ pub struct Hit<'a> {
     pub line: usize,
 }
 
+/// What [`Matcher::check_dotenv`] found in one plaintext dotenv file. It names keys and
+/// environments, never a value (invariant 6).
+#[derive(Debug, Default)]
+pub struct DotenvCheck {
+    /// Each key whose vault value the file holds, with the environments that hold that value.
+    pub values: BTreeMap<String, BTreeSet<String>>,
+    /// The keys the file assigns that the vaults lack: the ones `bitfort import` would add.
+    /// `None` when no vault was added or the file is not dotenv text, so its keys are not
+    /// known.
+    pub new_keys: Option<BTreeSet<String>>,
+    /// The names the file assigns that control how a process runs. A vault refuses them, and
+    /// `bitfort import` refuses the whole file for one of them.
+    pub refused: BTreeSet<String>,
+}
+
 /// The keys of one vault that a [`Matcher`] does not look for.
 #[derive(Debug, Default)]
 pub struct Skipped {
@@ -68,6 +87,9 @@ impl Matcher {
     /// A key that holds the same value in two environments is one needle, so a hit names both
     /// environments on one line instead of reporting the same line twice.
     pub fn add_vault(&mut self, env: &str, vault: &Vault, ignore: &BTreeSet<String>) -> Skipped {
+        self.keys
+            .get_or_insert_default()
+            .extend(vault.vars().keys().cloned());
         let mut skipped = Skipped::default();
         for (key, value) in vault.vars() {
             if ignore.contains(key) {
@@ -138,6 +160,44 @@ impl Matcher {
             same
         });
         hits
+    }
+
+    /// What the plaintext dotenv text `content` holds: the vault values in it, and the keys it
+    /// assigns that no added vault holds. The values are looked for in the bytes as they are,
+    /// and in each value as the dotenv parser reads it: a quoted value with an escape, such as
+    /// a PEM key with `\n`, is in the file in another form than in the vault.
+    pub fn check_dotenv(&self, content: &[u8]) -> DotenvCheck {
+        let pairs = std::str::from_utf8(content)
+            .ok()
+            .and_then(|text| crate::dotenv::parse(text).ok());
+        let decoded = pairs.iter().flatten().map(|(_, value)| value.as_bytes());
+        let mut values: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for hit in std::iter::once(content)
+            .chain(decoded)
+            .flat_map(|bytes| self.find(bytes))
+        {
+            values
+                .entry(hit.key.to_string())
+                .or_default()
+                .extend(hit.envs.iter().map(|env| env.to_string()));
+        }
+        let (mut new_keys, mut refused) = (None, BTreeSet::new());
+        if let (Some(known), Some(pairs)) = (&self.keys, pairs) {
+            let mut keys = BTreeSet::new();
+            for (key, _) in pairs {
+                if is_process_control_key(&key) {
+                    refused.insert(key);
+                } else if !known.contains(&key) {
+                    keys.insert(key);
+                }
+            }
+            new_keys = Some(keys);
+        }
+        DotenvCheck {
+            values,
+            new_keys,
+            refused,
+        }
     }
 
     /// The length of the longest value, in bytes.
@@ -331,6 +391,61 @@ mod tests {
             .iter()
             .map(|h| (h.key.to_string(), h.line))
             .collect()
+    }
+
+    /// A value is found as the file has it, and as the dotenv parser reads it: a quoted value
+    /// with a `\n` escape is one line in the file and two lines in the vault. Each key names
+    /// every environment that holds the value.
+    #[test]
+    fn check_dotenv_finds_a_value_raw_and_quoted() {
+        let mut m = Matcher::default();
+        let development = vault(
+            "development",
+            &[("API_KEY", "sk_live_123456"), ("PEM", "line-one\nline-two")],
+        );
+        let production = vault("production", &[("API_KEY", "sk_live_123456")]);
+        m.add_vault("development", &development, &BTreeSet::new());
+        m.add_vault("production", &production, &BTreeSet::new());
+
+        let found = m.check_dotenv(b"API_KEY=sk_live_123456\nPEM=\"line-one\\nline-two\"\n");
+
+        let envs = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+        assert_eq!(
+            found.values,
+            BTreeMap::from([
+                ("API_KEY".to_string(), envs(&["development", "production"])),
+                ("PEM".to_string(), envs(&["development"])),
+            ])
+        );
+        assert_eq!(found.new_keys, Some(BTreeSet::new()));
+    }
+
+    /// The keys the vaults lack are the ones `import` would add: not a key of an added vault,
+    /// short ones included, and not a name a vault refuses, which is named apart. A file that
+    /// is not dotenv text has no keys to name, but its values are still found. With no vault
+    /// added, no key is known to be new.
+    #[test]
+    fn check_dotenv_names_the_keys_the_vaults_lack() {
+        let m = matcher(&[("API_KEY", "sk_live_123456"), ("PORT", "3000")]);
+
+        let found = m.check_dotenv(b"API_KEY=other\nPORT=1\nNEW_KEY=x\nPATH=/bin\nNEW_KEY=y\n");
+        assert!(found.values.is_empty());
+        assert_eq!(
+            found.new_keys,
+            Some(BTreeSet::from(["NEW_KEY".to_string()]))
+        );
+        assert_eq!(found.refused, BTreeSet::from(["PATH".to_string()]));
+
+        for content in [&b"sk_live_123456\n"[..], b"\xff\nAPI_KEY=sk_live_123456\n"] {
+            let found = m.check_dotenv(content);
+            assert_eq!(found.values.keys().collect::<Vec<_>>(), ["API_KEY"]);
+            assert_eq!(found.new_keys, None);
+        }
+
+        assert_eq!(
+            Matcher::default().check_dotenv(b"NEW_KEY=x\n").new_keys,
+            None
+        );
     }
 
     #[test]

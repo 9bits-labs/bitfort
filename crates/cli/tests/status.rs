@@ -330,3 +330,281 @@ fn status_output_is_free_of_ansi_when_piped() {
         "piped status stdout contained ANSI escapes"
     );
 }
+
+const SECRET: &str = "sk_live_0123456789";
+
+/// A committed project whose vault holds `API_KEY`. Committed, so that the next step is not
+/// the one that asks for a repository.
+fn project_with_secret() -> Fixture {
+    let f = init_git_project();
+    bf(f.dir.path(), &f.id)
+        .args(["set", &format!("API_KEY={SECRET}")])
+        .assert()
+        .success();
+    git_commit_all(f.dir.path(), "secret");
+    f
+}
+
+#[test]
+fn status_reports_no_plaintext_file_in_the_root() {
+    let f = project_with_secret();
+    bf(f.dir.path(), &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("no .env file in the project root"));
+}
+
+/// A plaintext `.env` that still holds a vault value is named with the key, never the value.
+/// The value is in the vault, so the next step is to delete the file.
+#[test]
+fn status_names_a_dotenv_file_that_holds_a_vault_value() {
+    let f = project_with_secret();
+    std::fs::write(f.dir.path().join(".env"), format!("API_KEY={SECRET}\n")).unwrap();
+    bf(f.dir.path(), &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(".env holds vault values: API_KEY"))
+        .stdout(predicate::str::contains(
+            "`.env` holds vault values in plaintext - delete it",
+        ))
+        .stdout(predicate::str::contains(SECRET).not());
+}
+
+/// A file git tracks has its value in history: a failure, with `git rm --cached` and a change
+/// of the credential as the next step. The exit code of `status` does not change.
+#[test]
+fn status_fails_a_tracked_dotenv_file_that_holds_a_vault_value() {
+    let f = project_with_secret();
+    std::fs::write(
+        f.dir.path().join(".env.production"),
+        format!("API_KEY={SECRET}\n"),
+    )
+    .unwrap();
+    git(f.dir.path(), &["add", "-f", ".env.production"]);
+    bf(f.dir.path(), &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            ".env.production is in git and holds vault values: API_KEY",
+        ))
+        .stdout(predicate::str::contains(
+            "run `git rm --cached .env.production`",
+        ));
+}
+
+/// A key the vaults lack is named, with `import` as the next step. A template such as
+/// `.env.example` lists keys on purpose, so its keys are not named.
+#[test]
+fn status_names_keys_to_import_but_not_from_a_template() {
+    let f = project_with_secret();
+    std::fs::write(f.dir.path().join(".env"), "NEW_KEY=abc\n").unwrap();
+    std::fs::write(f.dir.path().join(".env.example"), "OTHER_KEY=placeholder\n").unwrap();
+    bf(f.dir.path(), &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            ".env has keys the vaults lack: NEW_KEY",
+        ))
+        .stdout(predicate::str::contains(
+            "import them: `bitfort import .env --env development`",
+        ))
+        .stdout(predicate::str::contains(
+            ".env.example holds no vault value",
+        ))
+        .stdout(predicate::str::contains("OTHER_KEY").not());
+}
+
+/// The values of every environment that opens are looked for, not only the one `status`
+/// shows, and `--json` names the key and its environments.
+#[test]
+fn status_checks_every_environment_it_opens() {
+    let f = project_with_secret();
+    for args in [
+        vec!["env", "add", "staging"],
+        vec![
+            "--env",
+            "staging",
+            "set",
+            "STAGING_KEY=staging-secret-value",
+        ],
+    ] {
+        bf(f.dir.path(), &f.id).args(&args).assert().success();
+    }
+    std::fs::write(
+        f.dir.path().join(".env.staging"),
+        "STAGING_KEY=staging-secret-value\n",
+    )
+    .unwrap();
+    let out = bf(f.dir.path(), &f.id)
+        .args(["--json", "status"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        v["plaintext"],
+        serde_json::json!({
+            "files": [{
+                "path": ".env.staging",
+                "tracked": false,
+                "template": false,
+                "vault_values": [{ "key": "STAGING_KEY", "environments": ["staging"] }],
+                "new_keys": [],
+                "unreadable": null,
+            }],
+            "environments": ["development", "staging"],
+            "not_checked": [],
+        })
+    );
+    assert!(
+        v["next_step"]
+            .as_str()
+            .unwrap()
+            .starts_with("`.env.staging` holds vault values"),
+        "{v}"
+    );
+}
+
+/// An identity with no seat opens no vault, so a file is named as not checked rather than
+/// as clean.
+#[test]
+fn status_names_a_dotenv_file_it_could_not_check() {
+    let f = project_with_secret();
+    std::fs::write(f.dir.path().join(".env"), format!("API_KEY={SECRET}\n")).unwrap();
+    let stranger = bitfort_core::Identity::generate().unwrap();
+    bf(f.dir.path(), &stranger)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            ".env not checked - no vault opens here",
+        ))
+        .stdout(predicate::str::contains("holds no vault value").not());
+}
+
+/// A cloned repository chooses its file names, so a control character in one is escaped
+/// before it reaches the terminal.
+#[test]
+fn status_escapes_a_dotenv_file_name() {
+    let f = project_with_secret();
+    std::fs::write(
+        f.dir.path().join(".env.\x1b[31mred"),
+        format!("API_KEY={SECRET}\n"),
+    )
+    .unwrap();
+    bf(f.dir.path(), &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            ".env.\\x1b[31mred holds vault values: API_KEY",
+        ))
+        .stdout(predicate::str::contains('\x1b').not());
+}
+
+/// A name that is not UTF-8 cannot be a git pathspec. Asking git about such a file failed the
+/// whole `status`; the name is escaped, and the file is still checked. Linux only: APFS
+/// refuses such a name, so on macOS the case cannot arise.
+#[cfg(target_os = "linux")]
+#[test]
+fn status_checks_a_dotenv_file_whose_name_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = project_with_secret();
+    std::fs::write(
+        f.dir.path().join(std::ffi::OsStr::from_bytes(b".env.\xff")),
+        format!("API_KEY={SECRET}\n"),
+    )
+    .unwrap();
+    bf(f.dir.path(), &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            ".env.\\xff holds vault values: API_KEY",
+        ));
+}
+
+/// A cloned repository chooses the file names, and the next step is a command to paste, also
+/// in `--json` for an agent to run. A name with shell syntax goes in single quotes, so pasting
+/// the command runs nothing the name holds.
+#[test]
+fn status_quotes_a_file_name_in_a_suggested_command() {
+    let f = project_with_secret();
+    std::fs::write(f.dir.path().join(".env.$(touch pwned)"), "NEW_KEY=x\n").unwrap();
+    bf(f.dir.path(), &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "import them: `bitfort import '.env.$(touch pwned)' --env development`",
+        ));
+}
+
+/// A name with a control character cannot be pasted as a command, so the next step names no
+/// command with it.
+#[test]
+fn status_suggests_no_command_for_a_name_with_a_control_character() {
+    let f = project_with_secret();
+    std::fs::write(f.dir.path().join(".env.\x07bell"), "NEW_KEY=x\n").unwrap();
+    bf(f.dir.path(), &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "`.env.\\x07bell` has keys the vaults lack - rename it and import them with \
+             `bitfort import`",
+        ));
+}
+
+/// A file that cannot be read is a line of the readout, not an error: a cloned repository can
+/// commit a link to a file only root reads, and the error printed its name unescaped.
+#[cfg(unix)]
+#[test]
+fn status_names_a_dotenv_file_it_cannot_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = project_with_secret();
+    let target = f.dir.path().join("private");
+    std::fs::write(&target, format!("API_KEY={SECRET}\n")).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads either way, so there the test has nothing to check.
+    if std::fs::read(&target).is_ok() {
+        return;
+    }
+    std::os::unix::fs::symlink(&target, f.dir.path().join(".env.\x1b]0;HACKED\x07")).unwrap();
+    bf(f.dir.path(), &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            ".env.\\x1b]0;HACKED\\x07 cannot be read: Permission denied",
+        ));
+}
+
+/// `import` refuses a whole file for one name a vault refuses, so the next step says to remove
+/// that name first: as `bitfort import .env` alone, it failed.
+#[test]
+fn status_says_to_remove_a_refused_name_before_import() {
+    let f = project_with_secret();
+    std::fs::write(f.dir.path().join(".env"), "NEW_KEY=abc\nPATH=/bin\n").unwrap();
+    bf(f.dir.path(), &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            ".env has keys the vaults lack: NEW_KEY\n",
+        ))
+        .stdout(predicate::str::contains(
+            "`.env` has keys the vaults lack - remove `PATH` from it, which a vault refuses, \
+             then import them: `bitfort import .env --env development`",
+        ));
+    bf(f.dir.path(), &f.id)
+        .args(["import", ".env"])
+        .assert()
+        .failure();
+}

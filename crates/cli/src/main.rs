@@ -312,6 +312,10 @@ enum Command {
         /// Start from a minimal environment instead of inheriting the parent's.
         #[arg(long)]
         clean: bool,
+        /// Replace each secret value in the child's stdout and stderr with [REDACTED:KEY]. A
+        /// stream that is a terminal passes through unchanged.
+        #[arg(long)]
+        redact: bool,
         /// The command and its arguments, after `--`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
         command: Vec<String>,
@@ -432,9 +436,11 @@ fn main() -> ExitCode {
         Command::Hook { action } => match action {
             HookCommand::Install => commands::hook_install(&ui, start.as_deref()).map(|_| 0),
         },
-        Command::Run { clean, command } => {
-            commands::run(start.as_deref(), env.as_deref(), clean, &command)
-        }
+        Command::Run {
+            clean,
+            redact,
+            command,
+        } => commands::run(start.as_deref(), env.as_deref(), clean, redact, &command),
         // Structural commands: generated from the clap definition itself, no project needed.
         Command::Completions { shell } => {
             // Rendered into memory first: `generate` panics on a failed write, and a `Vec`

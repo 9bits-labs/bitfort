@@ -571,7 +571,7 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 | `bitfort unset KEY` | Remove a secret. Re-encrypts. Confirms first (skip with `-y`). |
 | `bitfort get KEY` | Decrypt and print one value (guarded; warns it exposes plaintext). |
 | `bitfort list` | List secret **keys** (never values). |
-| `bitfort run [--clean] -- <cmd> [args...]` | Decrypt in-process, inject into child env, exec, forward signals, propagate exit code. `--clean` starts from a minimal env. |
+| `bitfort run [--clean] [--redact] -- <cmd> [args...]` | Decrypt in-process, inject into child env, exec, forward signals, propagate exit code. `--clean` starts from a minimal env. `--redact` replaces each value in the child's piped output with `[REDACTED:KEY]` (§7). |
 | `bitfort export [--format dotenv\|shell\|json] [--force]` | Print decrypted secrets (explicit, for CI bridges). Warns loudly; refuses to print to a terminal without `--force`. |
 | `bitfort scan --staged [--env <name>]` | Find vault values in the files staged for the next commit, by exact bytes, and exit 1 when there is one. Names the file, line and key, never the value. A read path in every environment it can open, or in `--env` alone (see "Scanning staged files" below). |
 | `bitfort hook install` | Write a git pre-commit hook that runs `bitfort scan --staged`. Never edits a hook it did not write; where one exists, or `core.hooksPath` is set, it prints the line to add. |
@@ -752,7 +752,38 @@ The corrected engine. Requirements the original snippet missed:
   refuses to emit one, its output being `eval`ed or read by a dotenv loader, which is the same
   injection a step later. A vault that already holds such a name still *decrypts*, deliberately,
   so `list` and `status` can show what has to be removed.
-- **No stdio interception.** Inherit stdin/stdout/stderr directly.
+- **No stdio interception.** Inherit stdin/stdout/stderr directly, so `run` stays byte for byte
+  transparent, for example around a stdio MCP server. `--redact` is the one exception, below.
+- **Redaction is opt-in (`--redact`).** Each of the child's stdout and stderr that is not a
+  terminal goes through a pipe to bitfort, which writes it on with each value replaced by
+  `[REDACTED:KEY]`, for output that an AI agent or a log reads:
+  - The values are the ones `scan` looks for (§6): 8 bytes or more, except the keys in
+    `.bitfort/scan-ignore`. A warning names the shorter keys and the ignored ones, so nobody
+    takes them for redacted; the ignore file is tracked and unsigned, as `scan` says too. Only
+    exact bytes match; an encoded copy (base64, URL encoding) passes.
+  - Where values overlap, the whole run is replaced, with one `[REDACTED:KEY]` for each value
+    in it: replacing only the first would write the rest of the next in the clear. A value can
+    arrive in two writes, so the bytes at the end of the output that are the start of a value
+    wait for the next write or the end of the stream. No other byte waits, and no timer
+    decides anything, so a line such as `ready` is not held back.
+  - A stream that is a terminal passes through unchanged, with a warning that names it.
+    Redacting it needs a pseudo-terminal of bitfort's own; the child would then sit in another
+    session, could not be the terminal's foreground group, and a terminal signal would reach
+    bitfort instead of the child. Redirecting stdout and stderr does not touch the controlling
+    terminal, so job control and signal forwarding are the same with the flag.
+  - `run` ignores SIGPIPE in bitfort: a reader that goes away (`| head`) fails bitfort's write,
+    the pipe to the child closes, and the child gets the broken pipe on its own next write, as
+    it would with no bitfort between. The child starts with the default SIGPIPE
+    (`std::process::Command` resets it before `exec`).
+  - `run` returns when the child has exited and its output has closed, so a background process
+    that keeps the output open keeps `run` waiting. The terminal goes back when the child
+    exits, and signals are forwarded to the child's group until `run` returns, so Ctrl-C,
+    `kill <bitfort>` or a hangup still ends that process. (signal-hook does not put the
+    default action back when it unregisters, so stopping the forwarder at the child's exit
+    would leave bitfort ignoring SIGTERM.)
+  - The values stay in bitfort until the child has exited and its output has closed, which is
+    the exception to the next rule. The child holds the same values in its environment for
+    that time, so this adds nothing an attacker who can read the child does not already have.
 - **Zeroize the parent's plaintext buffers** after spawn using `zeroize`, on the error paths as
   well as the success path. `Vault::decrypt`'s plaintext buffer and `Vault::encrypt`'s JCS buffer
   are zeroized on drop for the same reason, and `Vault`'s `Debug` prints names only. Beneath
@@ -848,6 +879,11 @@ step:
    one can write a vault as the agent. `--read-write` prints `BITFORT_SIGN_IDENTITY` too (and
    `"read_only": false`). The guard of `identity new` applies and runs before the key exists:
    stdout on a terminal is refused without `--force`. Status lines and a warning go to stderr.
+
+An agent that runs a command through `bitfort run --redact` reads `[REDACTED:KEY]` where a
+value was (§7). That keeps values out of the output it reads, and out of a transcript or a log.
+It does not stop an agent that can run `bitfort run` without the flag, or `bitfort get`: the
+identity decides what an agent can open, and redaction decides only what it reads by accident.
 
 `bitfort member rm <name>` revokes the agent like any member (§8). A cloud agent does not share
 the developer's keyring, so the environment boundary holds there. An agent that runs on the

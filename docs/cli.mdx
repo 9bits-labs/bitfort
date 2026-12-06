@@ -144,6 +144,17 @@ The parent's plain-text buffers are wiped after the child starts. `BITFORT_IDENT
 On Unix the child gets its own process group and the terminal is handed to it for the duration,
 so one Ctrl-C reaches it once.
 
+`--redact` replaces each secret value in the child's stdout and stderr with `[REDACTED:KEY]`, for
+output that an AI agent or a log reads. It replaces the values that `scan` looks for: values of 8
+bytes or more, except the keys in `.bitfort/scan-ignore`. A warning names the shorter keys and
+the ignored ones. Where values overlap, the whole run is replaced. Only exact copies match, so an
+encoded copy, such as base64, passes. A stream that is a terminal passes through unchanged, with
+a warning. With the flag, `run` returns when the child has exited and its output has closed.
+
+```bash
+bitfort run --redact -- npm test
+```
+
 ## Commits
 
 ### `bitfort scan --staged`

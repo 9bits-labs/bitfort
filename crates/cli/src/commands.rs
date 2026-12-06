@@ -740,19 +740,60 @@ pub fn list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// `bitfort run [--clean] -- <cmd>`: decrypt, inject secrets, and run the child,
+/// `bitfort run [--clean] [--redact] -- <cmd>`: decrypt, inject secrets, and run the child,
 /// propagating its exit code and forwarding signals (read path; docs/SPEC.md §7).
+///
+/// `--redact` passes each of the child's output streams that is not a terminal through the
+/// values `scan` looks for. A terminal stream is left as it is, with a warning: redacting it
+/// needs a terminal of bitfort's own, and the child then could not hold the user's terminal.
 pub fn run(
     start: Option<&Path>,
     env: Option<&str>,
     clean: bool,
+    redact: bool,
     command: &[String],
 ) -> Result<i32> {
+    use std::io::IsTerminal;
+
     let opened = open(start, env)?;
     let vault = opened.read_vault("run")?;
     refuse_process_control_vars(&vault, "inject it into the child")?;
+    if !redact {
+        return crate::run::exec(vault, clean, None, command);
+    }
 
-    crate::run::exec(vault, clean, command)
+    let stdout = !std::io::stdout().is_terminal();
+    let stderr = !std::io::stderr().is_terminal();
+    for (name, piped) in [("stdout", stdout), ("stderr", stderr)] {
+        if !piped {
+            eprintln!("warning: {name} is a terminal, so `--redact` leaves it unchanged");
+        }
+    }
+    if !(stdout || stderr) {
+        return crate::run::exec(vault, clean, None, command);
+    }
+    // The values stay in this process until the child has exited and its output has closed
+    // (invariant 6, the `--redact` exception); the allocator wipes them when the matcher is
+    // dropped.
+    let mut matcher = scan::Matcher::default();
+    let skipped = matcher.add_vault(&opened.env, &vault, &opened.project.load_scan_ignore()?);
+    // `.bitfort/scan-ignore` is tracked and unsigned, so a key it lists is named each time, as
+    // `scan` does: nobody should take that value for redacted.
+    let short = format!("shorter than {} bytes", scan::MIN_VALUE_LEN);
+    for (why, keys) in [
+        (short.as_str(), &skipped.short),
+        ("listed in .bitfort/scan-ignore", &skipped.ignored),
+    ] {
+        if !keys.is_empty() {
+            eprintln!("warning: not redacted, {why}: {}", keys.join(", "));
+        }
+    }
+    let redaction = crate::run::Redaction {
+        matcher: &matcher,
+        stdout,
+        stderr,
+    };
+    crate::run::exec(vault, clean, Some(redaction), command)
 }
 
 /// `bitfort scan --staged`: find vault values in the files staged for the next commit, and
@@ -811,7 +852,8 @@ pub fn scan(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<i32> {
                     )))
                 }
             };
-            for key in matcher.add_vault(&env, &vault, &ignore) {
+            // `scan` prints the whole ignore list on its own, so only the short keys matter here.
+            for key in matcher.add_vault(&env, &vault, &ignore).short {
                 short.entry(key).or_default().push(env.clone());
             }
             checked.push(env);

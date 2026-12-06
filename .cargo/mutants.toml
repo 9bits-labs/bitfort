@@ -46,6 +46,10 @@ exclude_re = [
   # reach here, and no test makes the call fail.
   'run\.rs:\d+:\d+: replace < with (==|<=) in wait_for$',
   'run\.rs:\d+:\d+: replace == with != in wait_for$',
+  # The same for `read` in the `run --redact` pump: with SA_RESTART, a read is restarted, not
+  # failed with EINTR.
+  'run\.rs:\d+:\d+: replace match guard e\.kind\(\) == io::ErrorKind::Interrupted with (true|false) in pump$',
+  'run\.rs:\d+:\d+: replace == with != in pump$',
   # The directory fsync after a rename. Only a power loss between the rename and the fsync
   # shows its effect.
   'project\.rs:\d+:\d+: replace sync_dir with \(\)$',

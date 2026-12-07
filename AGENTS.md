@@ -65,7 +65,10 @@ the whole scope each week; `.cargo/mutants.toml` sets the scope and says what to
 missed mutant. `release.yml` builds the release archives (macOS and static-musl Linux, arm64 and
 x86_64) and the Homebrew formula with dist (`dist-workspace.toml`) on each pull request, and
 publishes them on a version tag; its header lists the hand edits that `dist generate` would
-undo. CI does not replace this loop: it does not drive the command you changed, and it runs no
+undo. The formula job runs only for a stable tag, so `formula-rehearsal.yml` runs its commit step
+against a branch of the tap, then installs from it, for each pull request that changes
+release.yml.
+CI does not replace this loop: it does not drive the command you changed, and it runs no
 review.
 
 **3. Review.** BitFort is a security product, so every significant change gets reviewed before

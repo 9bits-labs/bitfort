@@ -273,6 +273,7 @@ jobs:
         with:
           name: artifacts-build-global
           path: Formula/
+      # formula-rehearsal.yml runs this step by its name, against a branch of the tap.
       - name: Commit the formula
         run: |
           git config --global user.name "github-actions[bot]"

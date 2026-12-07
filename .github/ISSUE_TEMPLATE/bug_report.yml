@@ -1,0 +1,69 @@
+name: Bug report
+description: Something in bitfort does not work the way the docs say.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not paste a secret.** This issue is public, and GitHub also sends it by email, so a
+        deleted issue can still leak. Leave out secret values, private keys (`AGE-SECRET-KEY-PQ-1...`,
+        `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY`) and the content of `.env` files. Reproduce the
+        problem with a throwaway identity (`bitfort identity new`) and test values.
+
+        **Do not report a vulnerability here.** Use the private form under "Report a vulnerability"
+        on the previous page, or write to security@bitfort.dev.
+  - type: input
+    id: version
+    attributes:
+      label: bitfort version
+      description: The output of `bitfort --version`, or the commit you built.
+      placeholder: bitfort 0.1.0-rc.3
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: Its name, its version and the CPU.
+      placeholder: macOS 27.2 (Apple silicon), or Ubuntu 24.04 (x86_64)
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How you installed bitfort
+      options:
+        - Homebrew
+        - Release archive from GitHub
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you ran
+      description: The commands, in order. Replace each secret value with a placeholder.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: The output and the exit status. Remove secret values first.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: checkboxes
+    id: no-secrets
+    attributes:
+      label: Before you submit
+      options:
+        - label: I removed every secret value, private key and `.env` line from this report.
+          required: true

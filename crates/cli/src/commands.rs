@@ -589,15 +589,14 @@ fn read_dotenvx(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
     // dotenvx runs each `$(...)` in the file as it reads it, in plain and decrypted values
     // alike, with no option to stop it, and `status` and a plain import suggest this command
     // for a file that a cloned repository chooses. A command in plain text is refused before
-    // dotenvx starts; ciphertext is base64, so it holds none. One inside an encrypted value
-    // runs only for a holder of the private key, who runs `dotenvx run` on the file anyway.
+    // dotenvx starts; ciphertext is base64, so it holds none. A line that starts with `#` is
+    // checked too: inside a double-quoted value that spans lines, dotenvx reads it as part of
+    // the value, and runs its command. One inside an encrypted value runs when dotenvx holds
+    // its key, so a key file that came with the repository is refused below.
     let text = Zeroizing::new(
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?,
     );
-    if let Some(line) = text
-        .lines()
-        .position(|line| !line.trim_start().starts_with('#') && line.contains("$("))
-    {
+    if let Some(line) = text.lines().position(|line| line.contains("$(")) {
         bail!(
             "line {} of {} holds `$(`, a command that dotenvx would run as it reads the file; \
              remove it, import, then add that value with `bitfort set`",
@@ -606,9 +605,27 @@ fn read_dotenvx(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
         );
     }
 
+    // dotenvx decrypts with the `.env.keys` beside the file, and a dotenvx user keeps that file
+    // out of git. One in git came with the repository, which then chose both an encrypted
+    // command and the key that opens it. Its user gives a key of their own instead, in the
+    // environment, which a value encrypted for the repository's key does not open.
     // An absolute path never starts with `-`, so dotenvx cannot read it as an option.
     let file =
         std::path::absolute(path).with_context(|| format!("cannot resolve {}", path.display()))?;
+    let dir = file.parent().unwrap_or(Path::new("/"));
+    let keys = dir.join(".env.keys");
+    if keys.is_file()
+        && bitfort_core::git::repo_root(dir).is_some()
+        && !bitfort_core::git::tracked(dir, &[".env.keys"])?.is_empty()
+    {
+        bail!(
+            "{} is in git, so it came with the repository: dotenvx would decrypt with it and run \
+             any `$(...)` inside an encrypted value. Delete it from this folder and give your own \
+             key in the DOTENV_PRIVATE_KEY variable",
+            keys.display()
+        );
+    }
+
     let mut command = Command::new("dotenvx");
     // `-f` names the file in dotenvx 1.x (`--env-file`) and 2.x (`--file`) alike. dotenvx
     // keeps the terminal, so its own errors and any question it asks reach the user.

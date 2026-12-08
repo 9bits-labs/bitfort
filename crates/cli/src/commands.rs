@@ -481,15 +481,15 @@ pub fn import(
 
     let mut pairs = match from {
         ImportFrom::Dotenv => read_dotenv(path)?,
-        // A cloned repository names the folders, so every control character in the question is
-        // escaped: one could rewrite the line the user reads.
+        // A cloned repository names the folders, so the question shows them escaped
+        // (`shown_in_question`): one could rewrite or reorder the line the user reads.
         ImportFrom::Dotenvx => read_dotenvx(path, |keys| {
             ui.confirm(
                 &format!(
                     "dotenvx will decrypt {} with {}, and run any `$(...)` in its values. Is that \
                      key file yours?",
-                    dotenv::escaped(path.as_os_str().as_encoded_bytes()),
-                    dotenv::escaped(keys.as_os_str().as_encoded_bytes())
+                    shown_in_question(path),
+                    shown_in_question(keys)
                 ),
                 yes,
                 &dotenvx_import_command(path, start, env, " --yes"),
@@ -590,6 +590,32 @@ fn dotenvx_import_command(path: &Path, start: Option<&Path>, env: &str, flags: &
     format!("bitfort import --from dotenvx{flags} --env {env}{dir} {file}")
 }
 
+/// A path for a question the user answers, which a cloned repository can name: every control
+/// character escaped ([`dotenv::escaped`]), and every character that changes how the text
+/// around it is shown (direction overrides, zero-width characters) written as `\u{..}`, so a
+/// folder name cannot make the path read as another one.
+fn shown_in_question(path: &Path) -> String {
+    let mut shown = String::new();
+    for c in dotenv::escaped(path.as_os_str().as_encoded_bytes()).chars() {
+        if matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+        ) {
+            shown.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
 /// The pairs of a dotenv file, read directly.
 fn read_dotenv(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
     let contents = Zeroizing::new(
@@ -688,7 +714,7 @@ fn read_dotenvx(
     if keys.is_file() && !confirm_key(&keys)? {
         bail!(
             "the import stops: {} is not confirmed as your key file",
-            dotenv::escaped(keys.as_os_str().as_encoded_bytes())
+            shown_in_question(&keys)
         );
     }
 

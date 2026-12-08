@@ -803,12 +803,16 @@ fn an_untracked_key_file_is_used_only_when_the_user_confirms_it() {
     }
 }
 
-/// The question names folders that a cloned repository chose, so a control character in them
-/// is escaped and cannot rewrite the line the user reads.
+/// The question names folders that a cloned repository chose, so a control character, a
+/// direction override or a zero-width character in them is escaped, and cannot rewrite or
+/// reorder the line the user reads.
 #[test]
 fn the_key_file_question_escapes_control_characters() {
     let f = init_project();
-    let folder = f.dir.path().join("evil\x1b[2K\rhome");
+    let folder = f
+        .dir
+        .path()
+        .join("evil\x1b[2K\rhome\u{202e}sledom_edon\u{200b}");
     fs::create_dir_all(&folder).unwrap();
     encrypted_env(&folder);
     fs::write(
@@ -829,8 +833,13 @@ fn the_key_file_question_escapes_control_characters() {
         .clone();
     let stderr = String::from_utf8(out).unwrap();
     assert!(stderr.contains("Is that key file yours?"), "{stderr}");
-    assert!(stderr.contains("evil\\x1b[2K\\rhome"), "{stderr}");
-    assert!(!stderr.contains('\x1b'), "{stderr}");
+    assert!(
+        stderr.contains("evil\\x1b[2K\\rhome\\u{202e}sledom_edon\\u{200b}"),
+        "{stderr}"
+    );
+    for raw in ['\x1b', '\r', '\u{202e}', '\u{200b}'] {
+        assert!(!stderr.contains(raw), "{stderr}");
+    }
     assert!(!fake.dir.path().join("args").exists(), "dotenvx ran");
 }
 

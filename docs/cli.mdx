@@ -169,7 +169,11 @@ runs, as it does for `dotenvx run`, so `import` also stops if the `.env.keys` be
 is in git: that key file came with the repository, not from you. It also stops if git cannot
 say whether that key file is in git. A `.env.keys` that git does not track can still come from a tool such as a package
 manager, so `import` shows its path and asks whether it is your key file before dotenvx starts.
-Off a terminal, add `--yes`. It stops, and changes nothing, if dotenvx fails or a value is
+Off a terminal, add `--yes`. If the file or its `.env.keys` is a symbolic link, `import` stops,
+because dotenvx would follow the link on its own: give the path of the real file, and put the
+key file itself beside it. If the file's path has a comma, ends in white space, or is not UTF-8,
+`import` stops, because dotenvx would read it as other files: rename the file.
+It stops, and changes nothing, if dotenvx fails or a value is
 still encrypted. Without `--from dotenvx`, `import` also stops on such a file, because it would
 store the encrypted text as the values. Both forms skip `DOTENV_PUBLIC_KEY`, which is dotenvx's
 own public key, and stop on a dotenvx private key: give the encrypted file, not `.env.keys`.

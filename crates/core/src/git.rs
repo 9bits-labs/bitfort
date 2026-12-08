@@ -96,6 +96,11 @@ fn git_command(repo_dir: &Path) -> Command {
     // `refs/replace/*` swaps one commit for another in everything git shows, and a replace
     // ref can be fetched. The commits as they were made are the witness.
     cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    // A repository can commit the files of a bare one (`HEAD`, `objects/`, `refs/`) into a
+    // folder. Git run there takes that folder as the repository, answers from it, and runs the
+    // command its `config` names in `core.fsmonitor`. Only a `.git` is used. Git before 2.38
+    // ignores the setting.
+    cmd.args(["-c", "safe.bareRepository=explicit"]);
     cmd
 }
 
@@ -1495,5 +1500,39 @@ mod tests {
 
         let outside = tempfile::tempdir().unwrap();
         assert!(tracked(outside.path(), &[".env"]).is_err());
+    }
+
+    /// Regression: a repository could commit the files of a bare one into a folder, and git run
+    /// there took that folder as the repository: `ls-files` answered from its index, and git ran
+    /// the command its `config` names in `core.fsmonitor` (reproduced with git 2.56.1). The
+    /// work tree's own `.git` is still used from its root.
+    #[test]
+    fn a_bare_repository_planted_in_a_work_tree_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_at(root);
+        fs::write(root.join("a"), "a").unwrap();
+        run_git(root, &["add", "a"]);
+        let app = root.join("app");
+        for sub in ["objects", "refs"] {
+            fs::create_dir_all(app.join(sub)).unwrap();
+        }
+        fs::write(app.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::copy(root.join(".git/index"), app.join("index")).unwrap();
+        let marker = root.join("fsmonitor-ran");
+        fs::write(
+            app.join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\t\
+                 fsmonitor = touch {}\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+
+        let err = tracked(&app, &[":(glob)*"]).unwrap_err().to_string();
+        assert!(err.contains("bare repository"), "{err}");
+        assert!(!marker.exists(), "git ran the planted core.fsmonitor");
+        assert_eq!(tracked(root, &[]).unwrap().len(), 1);
     }
 }

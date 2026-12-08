@@ -114,8 +114,9 @@ struct Cli {
 
     /// Skip the confirmation prompt on destructive commands.
     ///
-    /// Applies to `unset`, `member rm`, and a `set` that overwrites an existing key; required
-    /// to run them off an interactive terminal, where there is no one to answer.
+    /// Applies to `unset`, `member rm`, a `set` that overwrites an existing key, and the key file
+    /// that `import --from dotenvx` decrypts with; required to run them off an interactive
+    /// terminal, where there is no one to answer.
     #[arg(long, short = 'y', global = true)]
     yes: bool,
 
@@ -380,8 +381,16 @@ fn main() -> ExitCode {
             path,
             from,
             delete_source,
-        } => commands::import(start.as_deref(), env.as_deref(), &path, from, delete_source)
-            .map(|_| 0),
+        } => commands::import(
+            &ui,
+            start.as_deref(),
+            env.as_deref(),
+            &path,
+            from,
+            delete_source,
+            yes,
+        )
+        .map(|_| 0),
         Command::Export { format, force } => {
             commands::export(&ui, start.as_deref(), env.as_deref(), format, force).map(|_| 0)
         }

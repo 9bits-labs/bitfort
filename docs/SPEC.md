@@ -270,11 +270,14 @@ can provide.
   committer, and lazy-fetch authentication), since one variable after another
   (`GIT_REPLACE_REF_BASE`, `GIT_GRAFT_FILE`, `GIT_SHALLOW_FILE`, `GIT_NO_LAZY_FETCH`,
   `GIT_REFERENCE_BACKEND`, ...) hid a committed version from a process whose environment an
-  attacker could set. The history is read at the path git tracks, built from the project root
-  and fixed names, never through a symlink: a pushed commit that put the old roster behind a
-  link (or renamed `keys.json` by case on a case-insensitive disk) sent the lookup to a path
-  whose history held only that old version. The revisions come from plumbing
-  (`git rev-list`), not `git log`, which
+  attacker could set. Every git call also sets `safe.bareRepository=explicit`: a repository can
+  commit the files of a bare repository (`HEAD`, `objects/`, `refs/`) into a folder, and git run
+  there would take that folder as the repository and run the command its `config` names
+  (`core.fsmonitor`). Git before 2.38 ignores the setting. The history is read at the path git
+  tracks, built from the project root and fixed names, never through a symlink: a pushed commit
+  that put the old roster behind a link (or renamed `keys.json` by case on a case-insensitive
+  disk) sent the lookup to a path whose history held only that old version. The revisions come
+  from plumbing (`git rev-list`), not `git log`, which
   reads the user's `log.*` settings: with `log.follow`, pushed commits that rename a decoy onto
   the roster ended the history at the rename. A revision whose roster git reports missing
   counts as a deletion, or a submodule entry, only when that revision's tree does not hold a

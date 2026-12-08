@@ -321,31 +321,33 @@ fn a_key_file_in_git_stops_the_import_before_dotenvx_runs() {
     assert!(!fake.dir.path().join("args").exists(), "dotenvx ran");
 }
 
-/// Regression: the check asked git for `.env.keys` by its exact name, and on a file system that
-/// ignores case dotenvx opened a committed `.ENV.KEYS` as `.env.keys` and ran the command in it
-/// (reproduced on macOS with dotenvx 2.38.2). Where case counts, dotenvx never opens that file,
-/// and the import goes on.
+/// Regression: the check asked git for `.env.keys` by name, and a file system that ignores case
+/// opens other names as that file: a committed `.ENV.KEYS`, and on macOS a name whose `k` is
+/// the Kelvin sign, which even a case-insensitive git pathspec does not match. dotenvx opened
+/// such a file and ran the command in it (reproduced on macOS with dotenvx 2.38.2). Where the
+/// file system keeps the names apart, dotenvx never opens that file, and the import goes on.
 #[test]
-fn a_key_file_in_git_under_another_case_stops_the_import() {
-    let f = init_git_project();
-    encrypted_env(f.dir.path());
-    fs::write(
-        f.dir.path().join(".ENV.KEYS"),
-        "DOTENV_PRIVATE_KEY=\"cd7c350c\"\n",
-    )
-    .unwrap();
-    git(f.dir.path(), &["add", "-f", ".ENV.KEYS"]);
-    git(f.dir.path(), &["commit", "-q", "-m", "keys"]);
-    let ignores_case = f.dir.path().join(".env.keys").exists();
-    let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
+fn a_key_file_in_git_under_another_name_stops_the_import() {
+    for name in [".ENV.KEYS", ".env.\u{212A}eys"] {
+        let f = init_git_project();
+        encrypted_env(f.dir.path());
+        fs::write(f.dir.path().join(name), "DOTENV_PRIVATE_KEY=\"cd7c350c\"\n").unwrap();
+        git(f.dir.path(), &["add", "-f", "--", name]);
+        git(f.dir.path(), &["commit", "-q", "-m", "keys"]);
+        let opens_as_key_file = f.dir.path().join(".env.keys").exists();
+        let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
 
-    let run = import_from_dotenvx(&f, &fake, &[]).assert();
-    if ignores_case {
-        run.failure()
-            .stderr(predicate::str::contains(".env.keys is in git"));
-        assert!(!fake.dir.path().join("args").exists(), "dotenvx ran");
-    } else {
-        run.success();
+        let run = import_from_dotenvx(&f, &fake, &[]).assert();
+        if opens_as_key_file {
+            run.failure()
+                .stderr(predicate::str::contains(".env.keys is in git"));
+            assert!(
+                !fake.dir.path().join("args").exists(),
+                "dotenvx ran for {name}"
+            );
+        } else {
+            run.success();
+        }
     }
 }
 

@@ -605,20 +605,16 @@ fn read_dotenvx(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
         );
     }
 
-    // dotenvx decrypts with the `.env.keys` beside the file, and a dotenvx user keeps that file
-    // out of git. One in git came with the repository, which then chose both an encrypted
-    // command and the key that opens it. Its user gives a key of their own instead, in the
-    // environment, which a value encrypted for the repository's key does not open.
     // An absolute path never starts with `-`, so dotenvx cannot read it as an option.
     let file =
         std::path::absolute(path).with_context(|| format!("cannot resolve {}", path.display()))?;
     let dir = file.parent().unwrap_or(Path::new("/"));
+    // dotenvx decrypts with the `.env.keys` beside the file, and a dotenvx user keeps that file
+    // out of git. One in git came with the repository, which then chose both an encrypted
+    // command and the key that opens it. Its user gives a key of their own instead, in the
+    // environment, which a value encrypted for the repository's key does not open.
     let keys = dir.join(".env.keys");
-    // `icase`: on a file system that ignores case (macOS, Windows), dotenvx opening `.env.keys`
-    // gets a committed `.ENV.KEYS`, which the exact name would not find in the index.
-    if keys.is_file()
-        && bitfort_core::git::repo_root(dir).is_some()
-        && !bitfort_core::git::tracked(dir, &[":(icase).env.keys"])?.is_empty()
+    if keys.is_file() && bitfort_core::git::repo_root(dir).is_some() && git_tracks_file(dir, &keys)?
     {
         bail!(
             "{} is in git, so it came with the repository: dotenvx would decrypt with it and run \
@@ -676,6 +672,42 @@ fn read_dotenvx(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
         pairs.push((key, value));
     }
     Ok(pairs)
+}
+
+/// Whether git tracks the file at `path`, which is in `dir`, under any name. Each tracked entry
+/// of `dir` is compared with it as a file, not as a name: a file system that ignores case opens
+/// a committed `.ENV.KEYS` as `.env.keys`, and so does macOS for a name whose `k` is the Kelvin
+/// sign, which no git pathspec folds.
+fn git_tracks_file(dir: &Path, path: &Path) -> Result<bool> {
+    let target = file_id(path)?;
+    Ok(bitfort_core::git::tracked(dir, &[":(glob)*"])?
+        .iter()
+        .any(|name| file_id(&dir.join(path_from_bytes(name))).ok() == Some(target)))
+}
+
+/// The identity of the file at `path`, the same for every name that opens it.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(path: &Path) -> Result<std::path::PathBuf> {
+    std::fs::canonicalize(path).with_context(|| format!("cannot read {}", path.display()))
+}
+
+#[cfg(unix)]
+fn path_from_bytes(name: &[u8]) -> &Path {
+    use std::os::unix::ffi::OsStrExt as _;
+    Path::new(std::ffi::OsStr::from_bytes(name))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(name: &[u8]) -> std::path::PathBuf {
+    std::path::PathBuf::from(String::from_utf8_lossy(name).into_owned())
 }
 
 /// `bitfort set KEY[=VALUE]`: add or update one secret (write path). With the value

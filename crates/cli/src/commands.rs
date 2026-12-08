@@ -479,6 +479,35 @@ pub fn import(
         ImportFrom::Dotenv => read_dotenv(path)?,
         ImportFrom::Dotenvx => read_dotenvx(path)?,
     };
+    // A file that dotenvx encrypted holds ciphertext in place of each value, and a plain import
+    // would hand the app that ciphertext, with exit 0. The command it suggests instead keeps
+    // this import's project and environment.
+    let encrypted = match from {
+        ImportFrom::Dotenv => pairs
+            .iter()
+            .find(|(_, value)| value.starts_with(dotenv::DOTENVX_CIPHERTEXT)),
+        ImportFrom::Dotenvx => None,
+    };
+    if let Some((key, _)) = encrypted {
+        // Where a name has no shell word ([`dotenv::shell_word`]), placeholders take the place
+        // of both. The file comes last, so a placeholder ends the command, where a paste of it
+        // is a syntax error and runs nothing; elsewhere the shell reads `<PATH>` as two
+        // redirections.
+        let word = |name: &Path| dotenv::shell_word(name.as_os_str());
+        let (dir, file) = match (start.map(word), word(path)) {
+            (Some(None), _) | (_, None) => (start.map(|_| "<DIR>".to_string()), "<PATH>".into()),
+            (dir, Some(file)) => (dir.flatten(), file),
+        };
+        let dir = dir.map_or_else(String::new, |dir| format!(" --dir {dir}"));
+        let command = format!("bitfort import --from dotenvx --env {env}{dir} {file}");
+        return Err(Failure::hinted(
+            format!(
+                "{key} in {} is encrypted by dotenvx; a plain import would store the ciphertext",
+                path.display()
+            ),
+            command,
+        ));
+    }
     // dotenvx's own keys, which its files carry beside the secrets: the public one is no
     // secret, and a private one means this is `.env.keys`, not the file it decrypts.
     pairs.retain(|(key, _)| !dotenv::is_dotenvx_public_key(key));
@@ -554,24 +583,6 @@ fn read_dotenv(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
         }
         e => e.into(),
     })?;
-    // A file that dotenvx encrypted holds ciphertext in place of each value, and storing it
-    // would hand the app that ciphertext, with exit 0.
-    if let Some((key, _)) = pairs
-        .iter()
-        .find(|(_, value)| value.starts_with(dotenv::DOTENVX_CIPHERTEXT))
-    {
-        let command = match dotenv::shell_word(path.as_os_str()) {
-            Some(word) => format!("bitfort import --from dotenvx {word}"),
-            None => "bitfort import --from dotenvx <PATH>".to_string(),
-        };
-        return Err(Failure::hinted(
-            format!(
-                "{key} in {} is encrypted by dotenvx; a plain import would store the ciphertext",
-                path.display()
-            ),
-            command,
-        ));
-    }
     Ok(pairs)
 }
 

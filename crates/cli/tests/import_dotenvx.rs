@@ -255,9 +255,70 @@ fn a_plain_import_of_a_dotenvx_file_stops() {
             "API_KEY in .env is encrypted by dotenvx",
         ))
         .stderr(predicate::str::contains(
-            "bitfort import --from dotenvx .env",
+            "bitfort import --from dotenvx --env development .env",
         ));
     assert!(!listed(&f).contains("API_KEY"));
+}
+
+/// Regression: the command that a plain import suggests for a dotenvx file named neither the
+/// environment nor the project of that import, so after `import --env production` it filled
+/// the default environment, which other members read.
+#[test]
+fn the_suggested_import_keeps_the_environment_and_the_project() {
+    let f = init_project();
+    bf(f.dir.path(), &f.id)
+        .args(["env", "add", "production"])
+        .assert()
+        .success();
+    // The file is in another folder, so `--dir` names the project.
+    let elsewhere = tempfile::tempdir().unwrap();
+    encrypted_env(elsewhere.path());
+    let dir = bitfort_core::dotenv::shell_word(f.dir.path().as_os_str()).unwrap();
+    let command = format!("bitfort import --from dotenvx --env production --dir {dir} .env");
+
+    bf(elsewhere.path(), &f.id)
+        .args(["import", ".env", "--env", "production", "--dir"])
+        .arg(f.dir.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(&command));
+
+    // The command as printed, run by a shell, imports into that vault.
+    let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
+    let bin = assert_cmd::cargo::cargo_bin("bitfort");
+    let mut dirs = vec![bin.parent().unwrap().to_path_buf()];
+    dirs.extend(std::env::split_paths(&fake.path()));
+    let out = with_identity("sh", elsewhere.path(), &f.id)
+        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{command:?} failed");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("into 'production'"));
+    assert!(!listed(&f).contains("API_KEY"));
+}
+
+/// A file name with no shell word (here, a control character) gets a placeholder in the command.
+/// It ends the command, where a paste is a syntax error. Before another word, the shell would
+/// read `<PATH>` as two redirections and run the import on that word.
+#[test]
+fn a_placeholder_in_the_suggested_import_runs_nothing() {
+    let f = init_project();
+    let odd = f.dir.path().join("a\u{1}.env");
+    fs::rename(encrypted_env(f.dir.path()), &odd).unwrap();
+    let command = "bitfort import --from dotenvx --env development <PATH>";
+
+    bf(f.dir.path(), &f.id)
+        .arg("import")
+        .arg(&odd)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(command));
+    let parsed = std::process::Command::new("sh")
+        .args(["-n", "-c", command])
+        .output()
+        .unwrap();
+    assert!(!parsed.status.success(), "sh accepts {command:?}");
 }
 
 /// dotenvx runs each `$(...)` in the file as it reads it, with or without the key, and

@@ -160,13 +160,14 @@ key, `import` replaces its value with the value from the file, and does not ask 
 `--delete-source` deletes the file after the import succeeds. See [Migrate from .env](/docs/migrate) for how `import` reads
 quoted values.
 
-`--from dotenvx` imports a file that dotenvx encrypted. `import` runs `dotenvx get` on the file,
+`--from dotenvx` imports a file that dotenvx encrypted. `import` runs `dotenvx get` on the file, in its folder,
 so dotenvx must be on your `PATH` and must find the file's private key, as `dotenvx run` does.
 It stores the values that `dotenvx run` gives your app: decrypted, with each `${VAR}` filled
 in. dotenvx also runs each `$(...)` command in the file as it reads it, so `import` stops before
 dotenvx starts if any line holds `$(`, a comment too. A command inside an encrypted value still
 runs, as it does for `dotenvx run`, so `import` also stops if the `.env.keys` beside the file
-is in git: that key file came with the repository, not from you. It stops, and changes nothing, if dotenvx fails or a value is
+is in git: that key file came with the repository, not from you. It also stops if git cannot
+say whether that key file is in git. It stops, and changes nothing, if dotenvx fails or a value is
 still encrypted. Without `--from dotenvx`, `import` also stops on such a file, because it would
 store the encrypted text as the values. Both forms skip `DOTENV_PUBLIC_KEY`, which is dotenvx's
 own public key, and stop on a dotenvx private key: give the encrypted file, not `.env.keys`.

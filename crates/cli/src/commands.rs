@@ -597,6 +597,45 @@ fn read_dotenv(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
 fn read_dotenvx(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
     use std::process::{Command, Stdio};
 
+    // The file by its real folder and its own name: the checks below and dotenvx all read that
+    // one. dotenvx reads `.env.keys` beside the path it is given, and from its working folder
+    // when a `DOTENV_PRIVATE_KEY*` variable is set, so it runs in that folder, and the only key
+    // file it can read is the one checked below. A symlinked file stops the import: dotenvx
+    // would follow it on its own (one through `/proc/self/cwd` follows the working folder of
+    // the process that opens it), and resolving it here would move the key file to wherever a
+    // cloned repository points it. A real path never starts with `-`, so dotenvx cannot read it
+    // as an option.
+    let file =
+        std::path::absolute(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let name = file
+        .file_name()
+        .with_context(|| format!("{} names no file", path.display()))?;
+    let dir = file.parent().unwrap_or(Path::new("/"));
+    let dir =
+        std::fs::canonicalize(dir).with_context(|| format!("cannot read {}", path.display()))?;
+    let file = dir.join(name);
+    let dir = dir.as_path();
+    // The path dotenvx gets, not the one typed: a trailing slash makes the typed one follow the
+    // link.
+    if file.is_symlink() {
+        bail!(
+            "{} is a symbolic link; import the file it points to by its own path",
+            path.display()
+        );
+    }
+    // dotenvx 2.x splits the `-f` value at each comma and trims white space from each piece, and
+    // node reads a name that is not UTF-8 as another one, so dotenvx would read files that none of
+    // these checks read. A real folder can bring a comma from a symlink's target.
+    if !file.to_str().is_some_and(|f| {
+        !f.contains(',') && !f.ends_with(|c: char| c.is_whitespace() || c == '\u{feff}')
+    }) {
+        bail!(
+            "dotenvx would not read {} as one file: its path has a comma, ends in white space, or \
+             is not UTF-8. Rename it, then import it",
+            file.display()
+        );
+    }
+
     // dotenvx runs each `$(...)` in the file as it reads it, in plain and decrypted values
     // alike, with no option to stop it, and `status` and a plain import suggest this command
     // for a file that a cloned repository chooses. A command in plain text is refused before
@@ -605,7 +644,8 @@ fn read_dotenvx(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
     // the value, and runs its command. One inside an encrypted value runs when dotenvx holds
     // its key, so a key file that came with the repository is refused below.
     let text = Zeroizing::new(
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?,
+        std::fs::read_to_string(&file)
+            .with_context(|| format!("cannot read {}", path.display()))?,
     );
     if let Some(line) = text.lines().position(|line| line.contains("$(")) {
         bail!(
@@ -615,25 +655,7 @@ fn read_dotenvx(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
             path.display()
         );
     }
-
-    // An absolute path never starts with `-`, so dotenvx cannot read it as an option.
-    let file =
-        std::path::absolute(path).with_context(|| format!("cannot resolve {}", path.display()))?;
-    let dir = file.parent().unwrap_or(Path::new("/"));
-    // dotenvx decrypts with the `.env.keys` beside the file, and a dotenvx user keeps that file
-    // out of git. One in git came with the repository, which then chose both an encrypted
-    // command and the key that opens it. Its user gives a key of their own instead, in the
-    // environment, which a value encrypted for the repository's key does not open.
-    let keys = dir.join(".env.keys");
-    if keys.is_file() && bitfort_core::git::repo_root(dir).is_some() && git_tracks_file(dir, &keys)?
-    {
-        bail!(
-            "{} is in git, so it came with the repository: dotenvx would decrypt with it and run \
-             any `$(...)` inside an encrypted value. Delete it from this folder and give your own \
-             key in the DOTENV_PRIVATE_KEY variable",
-            keys.display()
-        );
-    }
+    refuse_a_key_file_from_the_repository(dir)?;
 
     let mut command = Command::new("dotenvx");
     // `-f` names the file in dotenvx 1.x (`--env-file`) and 2.x (`--file`) alike. dotenvx
@@ -641,12 +663,18 @@ fn read_dotenvx(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
     command
         .args(["get", "--format", "json", "--strict", "--overload", "-f"])
         .arg(&file)
+        .current_dir(dir)
         .stdin(Stdio::inherit())
         .stderr(Stdio::inherit());
     // dotenvx is another program, and needs none of the identity variables (invariant 6).
     for key in keystore::IDENTITY_VARS {
         command.env_remove(key);
     }
+    // With a convention set, dotenvx 2.x also reads `.env.local` and the like from its working
+    // folder, files that no check here read.
+    command
+        .env_remove("DOTENV_CONVENTION")
+        .env_remove("DOTENV_CONFIG_CONVENTION");
     let output = command.output().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             Failure::hinted(
@@ -685,29 +713,114 @@ fn read_dotenvx(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
     Ok(pairs)
 }
 
-/// Whether git tracks the file at `path`, which is in `dir`, under any name. Each tracked entry
-/// of `dir` is compared with it as a file, not as a name: a file system that ignores case opens
-/// a committed `.ENV.KEYS` as `.env.keys`, and so does macOS for a name whose `k` is the Kelvin
-/// sign, which no git pathspec folds.
-fn git_tracks_file(dir: &Path, path: &Path) -> Result<bool> {
-    let target = file_id(path)?;
-    Ok(bitfort_core::git::tracked(dir, &[":(glob)*"])?
-        .iter()
-        .any(|name| file_id(&dir.join(path_from_bytes(name))).ok() == Some(target)))
+/// Stop when the `.env.keys` in `dir`, a real path, which dotenvx decrypts with, came with a
+/// repository.
+///
+/// dotenvx decrypts with the `.env.keys` beside the file, and a dotenvx user keeps that file out
+/// of git. One in git came with the repository, which then chose both an encrypted command and
+/// the key that opens it. Its user gives a key of their own instead, in the environment, which a
+/// value encrypted for the repository's key does not open. Only a folder with no `.git` above it
+/// is outside git. Every repository above it is asked, because a superproject can write its own
+/// file into the folder of a submodule. Git runs from the top of each, where it uses that `.git`
+/// and never a bare repository planted below it, on any git version. Where git cannot answer (a
+/// repository that another user owns, say), the import stops.
+fn refuse_a_key_file_from_the_repository(dir: &Path) -> Result<()> {
+    let keys = dir.join(".env.keys");
+    // dotenvx opens the key file by this name and follows a symlink on its own, which can lead
+    // elsewhere than here (through `/proc/self/cwd`, say), so a key file must be a file.
+    if keys.is_symlink() {
+        bail!(
+            "{} is a symbolic link, which dotenvx would follow on its own, so the import stops \
+             before dotenvx reads it. Put the key file itself there",
+            keys.display()
+        );
+    }
+    if !keys.is_file() {
+        return Ok(());
+    }
+    for root in dir.ancestors().filter(|d| d.join(".git").exists()) {
+        let tracked = git_tracks_file(root, dir, &keys).with_context(|| {
+            format!(
+                "cannot tell whether {} is in git, so the import stops before dotenvx reads it",
+                keys.display()
+            )
+        })?;
+        if tracked {
+            bail!(
+                "{} is in git, so it came with the repository: dotenvx would decrypt with it and \
+                 run any `$(...)` inside an encrypted value. Delete it from this folder and give \
+                 your own key in the DOTENV_PRIVATE_KEY variable",
+                keys.display()
+            );
+        }
+    }
+    Ok(())
 }
 
-/// The identity of the file at `path`, the same for every name that opens it.
+/// Whether the repository at `root` tracks the file at `path`, which is in `dir`, under any name.
+/// Tracked entries are compared with it as files, not as names, and their folders with `dir` the
+/// same way: a file system that ignores case opens a committed `.ENV.KEYS` as `.env.keys`, and
+/// puts a committed `app/.env.keys` into the folder `App`. macOS also folds a `k` written as the
+/// Kelvin sign, which no git pathspec folds. Each folder is looked up once.
+fn git_tracks_file(root: &Path, dir: &Path, path: &Path) -> Result<bool> {
+    let target = entry_id(path)?;
+    let folder = entry_id(dir)?;
+    let mut same_folder = BTreeMap::new();
+    // Every entry of the work tree, relative to `root`.
+    for name in bitfort_core::git::tracked(root, &[])? {
+        let entry = root.join(path_from_bytes(&name));
+        let Some(parent) = entry.parent() else {
+            continue;
+        };
+        let here = match same_folder.get(parent) {
+            Some(&here) => here,
+            None => {
+                let here = entry_id(parent)? == folder;
+                same_folder.insert(parent.to_path_buf(), here);
+                here
+            }
+        };
+        if here && entry_id(&entry)? == target {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The identity of the file at `path`, the same for every name that opens it, or `None` where
+/// nothing is there to open. Any other failure is an error: that entry could be the key file,
+/// under a name too long to look up, say.
+fn entry_id(path: &Path) -> Result<Option<FileId>> {
+    match file_id(path) {
+        Ok(id) => Ok(Some(id)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(anyhow!(e).context(format!("cannot read {}", path.display()))),
+    }
+}
+
 #[cfg(unix)]
-fn file_id(path: &Path) -> Result<(u64, u64)> {
+type FileId = (u64, u64);
+
+#[cfg(unix)]
+fn file_id(path: &Path) -> std::io::Result<FileId> {
     use std::os::unix::fs::MetadataExt as _;
-    let meta =
-        std::fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let meta = std::fs::metadata(path)?;
     Ok((meta.dev(), meta.ino()))
 }
 
 #[cfg(not(unix))]
-fn file_id(path: &Path) -> Result<std::path::PathBuf> {
-    std::fs::canonicalize(path).with_context(|| format!("cannot read {}", path.display()))
+type FileId = std::path::PathBuf;
+
+#[cfg(not(unix))]
+fn file_id(path: &Path) -> std::io::Result<FileId> {
+    std::fs::canonicalize(path)
 }
 
 #[cfg(unix)]
@@ -3326,6 +3439,19 @@ fn warn_oversized(vault: &Vault) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tracked entry with nothing on disk is not the key file; one that cannot be looked up
+    /// for another reason could be, so the check stops instead of passing it.
+    #[test]
+    fn an_entry_that_cannot_be_looked_up_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(entry_id(&file).unwrap().is_some());
+        assert!(entry_id(&dir.path().join("missing")).unwrap().is_none());
+        assert!(entry_id(&file.join("below")).unwrap().is_none());
+        assert!(entry_id(&dir.path().join("n".repeat(300))).is_err());
+    }
 
     /// Each way the identity lookup gives no identity, as the vault line shows it. Only a
     /// machine with no source at all is told to run `keygen`: `keygen` stores into the keyring,

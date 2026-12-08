@@ -614,9 +614,11 @@ fn read_dotenvx(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
         std::path::absolute(path).with_context(|| format!("cannot resolve {}", path.display()))?;
     let dir = file.parent().unwrap_or(Path::new("/"));
     let keys = dir.join(".env.keys");
+    // `icase`: on a file system that ignores case (macOS, Windows), dotenvx opening `.env.keys`
+    // gets a committed `.ENV.KEYS`, which the exact name would not find in the index.
     if keys.is_file()
         && bitfort_core::git::repo_root(dir).is_some()
-        && !bitfort_core::git::tracked(dir, &[".env.keys"])?.is_empty()
+        && !bitfort_core::git::tracked(dir, &[":(icase).env.keys"])?.is_empty()
     {
         bail!(
             "{} is in git, so it came with the repository: dotenvx would decrypt with it and run \

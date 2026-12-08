@@ -321,6 +321,34 @@ fn a_key_file_in_git_stops_the_import_before_dotenvx_runs() {
     assert!(!fake.dir.path().join("args").exists(), "dotenvx ran");
 }
 
+/// Regression: the check asked git for `.env.keys` by its exact name, and on a file system that
+/// ignores case dotenvx opened a committed `.ENV.KEYS` as `.env.keys` and ran the command in it
+/// (reproduced on macOS with dotenvx 2.38.2). Where case counts, dotenvx never opens that file,
+/// and the import goes on.
+#[test]
+fn a_key_file_in_git_under_another_case_stops_the_import() {
+    let f = init_git_project();
+    encrypted_env(f.dir.path());
+    fs::write(
+        f.dir.path().join(".ENV.KEYS"),
+        "DOTENV_PRIVATE_KEY=\"cd7c350c\"\n",
+    )
+    .unwrap();
+    git(f.dir.path(), &["add", "-f", ".ENV.KEYS"]);
+    git(f.dir.path(), &["commit", "-q", "-m", "keys"]);
+    let ignores_case = f.dir.path().join(".env.keys").exists();
+    let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
+
+    let run = import_from_dotenvx(&f, &fake, &[]).assert();
+    if ignores_case {
+        run.failure()
+            .stderr(predicate::str::contains(".env.keys is in git"));
+        assert!(!fake.dir.path().join("args").exists(), "dotenvx ran");
+    } else {
+        run.success();
+    }
+}
+
 /// Without `--from dotenvx` too: `.env.keys` holds no secret of the app.
 #[test]
 fn a_plain_import_of_the_dotenvx_key_file_stops() {

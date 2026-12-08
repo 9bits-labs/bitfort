@@ -586,6 +586,26 @@ fn read_dotenv(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
 fn read_dotenvx(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
     use std::process::{Command, Stdio};
 
+    // dotenvx runs each `$(...)` in the file as it reads it, in plain and decrypted values
+    // alike, with no option to stop it, and `status` and a plain import suggest this command
+    // for a file that a cloned repository chooses. A command in plain text is refused before
+    // dotenvx starts; ciphertext is base64, so it holds none. One inside an encrypted value
+    // runs only for a holder of the private key, who runs `dotenvx run` on the file anyway.
+    let text = Zeroizing::new(
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?,
+    );
+    if let Some(line) = text
+        .lines()
+        .position(|line| !line.trim_start().starts_with('#') && line.contains("$("))
+    {
+        bail!(
+            "line {} of {} holds `$(`, a command that dotenvx would run as it reads the file; \
+             remove it, import, then add that value with `bitfort set`",
+            line + 1,
+            path.display()
+        );
+    }
+
     // An absolute path never starts with `-`, so dotenvx cannot read it as an option.
     let file =
         std::path::absolute(path).with_context(|| format!("cannot resolve {}", path.display()))?;

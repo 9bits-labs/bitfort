@@ -10,7 +10,10 @@ mod common;
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use bitfort_core::keystore;
 use common::*;
@@ -257,7 +260,7 @@ fn delete_source_removes_the_file_and_leaves_the_key_file() {
     fs::write(&keys, "DOTENV_PRIVATE_KEY=\"cd7c350c\"\n").unwrap();
     let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
 
-    import_from_dotenvx(&f, &fake, &["--delete-source"])
+    import_from_dotenvx(&f, &fake, &["--delete-source", "--yes"])
         .assert()
         .success();
     assert!(!file.exists());
@@ -393,7 +396,9 @@ fn a_key_file_in_git_stops_the_import_before_dotenvx_runs() {
     )
     .unwrap();
     let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
-    import_from_dotenvx(&f, &fake, &[]).assert().success();
+    import_from_dotenvx(&f, &fake, &["--yes"])
+        .assert()
+        .success();
 
     git(f.dir.path(), &["add", "-f", ".env.keys"]);
     git(f.dir.path(), &["commit", "-q", "-m", "keys"]);
@@ -523,7 +528,7 @@ fn a_key_file_in_git_under_another_name_stops_the_import() {
         let opens_as_key_file = f.dir.path().join(".env.keys").exists();
         let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
 
-        let run = import_from_dotenvx(&f, &fake, &[]).assert();
+        let run = import_from_dotenvx(&f, &fake, &["--yes"]).assert();
         if opens_as_key_file {
             run.failure()
                 .stderr(predicate::str::contains(".env.keys is in git"));
@@ -560,6 +565,7 @@ fn a_key_file_in_git_under_another_folder_name_stops_the_import() {
             .env("PATH", fake.path())
             .args(["import", "--from", "dotenvx"])
             .arg(Path::new(folder).join(".env"))
+            .arg("--yes")
             .assert();
         if opens_as_key_file {
             run.failure()
@@ -738,6 +744,93 @@ fn a_symlinked_key_file_stops_the_import() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("is a symbolic link"));
+    assert!(!fake.dir.path().join("args").exists(), "dotenvx ran");
+}
+
+/// A key file that git does not track may still not be the user's: a tool such as a package
+/// manager can write one into a folder of the project, and the repository decides what git
+/// ignores (reproduced with dotenvx 2.38.2: a committed folder symlink into `node_modules`, and
+/// a `.gitignore` that un-ignores it). So the import asks, with the key file's path, before
+/// dotenvx starts; off a terminal it needs `--yes`.
+#[test]
+fn an_untracked_key_file_is_used_only_when_the_user_confirms_it() {
+    let f = init_project();
+    encrypted_env(f.dir.path());
+    fs::write(
+        f.dir.path().join(".env.keys"),
+        "DOTENV_PRIVATE_KEY=\"cd7c350c\"\n",
+    )
+    .unwrap();
+
+    // Off a terminal: refused, with the command that says yes.
+    let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
+    import_from_dotenvx(&f, &fake, &[])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Is that key file yours?"))
+        .stderr(predicate::str::contains(".env.keys"))
+        .stderr(predicate::str::contains(
+            "bitfort import --from dotenvx --yes --env development .env",
+        ));
+    assert!(
+        !fake.dir.path().join("args").exists(),
+        "dotenvx ran with no yes"
+    );
+
+    // On a terminal: no stops the import, yes goes on.
+    for (answer, yes) in [("n\n", false), ("y\n", true)] {
+        let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
+        let (master, slave) = open_pty();
+        let mut child = raw_bf(f.dir.path(), &f.id)
+            .env("PATH", fake.path())
+            .args(["import", "--from", "dotenvx", ".env"])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave.try_clone().unwrap()))
+            .spawn()
+            .unwrap();
+        let mut master = fs::File::from(master);
+        read_until(&mut master, "[y/N]", Duration::from_secs(20));
+        master.write_all(answer.as_bytes()).unwrap();
+        let status = exit_within(&mut child, Duration::from_secs(20));
+        drop(slave);
+        assert_eq!(status.success(), yes, "answer {answer:?}");
+        assert_eq!(
+            fake.dir.path().join("args").exists(),
+            yes,
+            "answer {answer:?}"
+        );
+    }
+}
+
+/// The question names folders that a cloned repository chose, so a control character in them
+/// is escaped and cannot rewrite the line the user reads.
+#[test]
+fn the_key_file_question_escapes_control_characters() {
+    let f = init_project();
+    let folder = f.dir.path().join("evil\x1b[2K\rhome");
+    fs::create_dir_all(&folder).unwrap();
+    encrypted_env(&folder);
+    fs::write(
+        folder.join(".env.keys"),
+        "DOTENV_PRIVATE_KEY=\"cd7c350c\"\n",
+    )
+    .unwrap();
+    let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
+
+    let out = bf(f.dir.path(), &f.id)
+        .env("PATH", fake.path())
+        .args(["import", "--from", "dotenvx"])
+        .arg(folder.join(".env"))
+        .assert()
+        .failure()
+        .get_output()
+        .stderr
+        .clone();
+    let stderr = String::from_utf8(out).unwrap();
+    assert!(stderr.contains("Is that key file yours?"), "{stderr}");
+    assert!(stderr.contains("evil\\x1b[2K\\rhome"), "{stderr}");
+    assert!(!stderr.contains('\x1b'), "{stderr}");
     assert!(!fake.dir.path().join("args").exists(), "dotenvx ran");
 }
 

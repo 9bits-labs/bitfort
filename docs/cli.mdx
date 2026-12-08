@@ -29,7 +29,7 @@ You can use these with every command.
 | `--env <ENV>` | The environment to act on. The default is `default_env` in `config.toml`. |
 | `--dir <DIR>` | Look for `.bitfort/` from this directory instead of the current one. |
 | `--json` | Print JSON instead of text. `status`, `list`, `verify`, `anchor`, `member list`, `env list`, `identity new`, `member add --agent` and `scan` support it. Other commands still print text. With `--json`, no command asks a question: a confirmation needs `--yes`, and `init` uses its defaults. `export`, `identity new` and `member add --agent` still refuse to print to a terminal. Errors go to standard error as `{"error": .., "try": ..}`, except argument errors. |
-| `-y`, `--yes` | Skip the confirmation in `unset`, in `member rm`, and in a `set` that replaces a value. With no terminal to answer, these commands need this flag. |
+| `-y`, `--yes` | Skip the confirmation in `unset`, in `member rm`, in a `set` that replaces a value, and on the key file that `import --from dotenvx` decrypts with. With no terminal to answer, these commands need this flag. |
 | `-q`, `--quiet` | Print no titles, hints or blank lines. Facts, data and errors still print. |
 | `-V`, `--version` | Print the version. |
 
@@ -167,7 +167,9 @@ in. dotenvx also runs each `$(...)` command in the file as it reads it, so `impo
 dotenvx starts if any line holds `$(`, a comment too. A command inside an encrypted value still
 runs, as it does for `dotenvx run`, so `import` also stops if the `.env.keys` beside the file
 is in git: that key file came with the repository, not from you. It also stops if git cannot
-say whether that key file is in git. It stops, and changes nothing, if dotenvx fails or a value is
+say whether that key file is in git. A `.env.keys` that git does not track can still come from a tool such as a package
+manager, so `import` shows its path and asks whether it is your key file before dotenvx starts.
+Off a terminal, add `--yes`. It stops, and changes nothing, if dotenvx fails or a value is
 still encrypted. Without `--from dotenvx`, `import` also stops on such a file, because it would
 store the encrypted text as the values. Both forms skip `DOTENV_PUBLIC_KEY`, which is dotenvx's
 own public key, and stop on a dotenvx private key: give the encrypted file, not `.env.keys`.

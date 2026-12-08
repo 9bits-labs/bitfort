@@ -125,10 +125,12 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
         )) == Some(true)
     {
         match import(
+            ui,
             Some(&root),
             Some(&env),
             &dotenv_path,
             ImportFrom::Dotenv,
+            false,
             false,
         ) {
             Ok(()) => imported = true,
@@ -458,11 +460,13 @@ pub enum ImportFrom {
 
 /// `bitfort import <path>`: migrate a dotenv-format file into the vault (write path).
 pub fn import(
+    ui: &Ui,
     start: Option<&Path>,
     env: Option<&str>,
     path: &Path,
     from: ImportFrom,
     delete_source: bool,
+    yes: bool,
 ) -> Result<()> {
     let opened = open(start, env)?;
     let (project, env) = (&opened.project, opened.env.as_str());
@@ -477,7 +481,20 @@ pub fn import(
 
     let mut pairs = match from {
         ImportFrom::Dotenv => read_dotenv(path)?,
-        ImportFrom::Dotenvx => read_dotenvx(path)?,
+        // A cloned repository names the folders, so every control character in the question is
+        // escaped: one could rewrite the line the user reads.
+        ImportFrom::Dotenvx => read_dotenvx(path, |keys| {
+            ui.confirm(
+                &format!(
+                    "dotenvx will decrypt {} with {}, and run any `$(...)` in its values. Is that \
+                     key file yours?",
+                    dotenv::escaped(path.as_os_str().as_encoded_bytes()),
+                    dotenv::escaped(keys.as_os_str().as_encoded_bytes())
+                ),
+                yes,
+                &dotenvx_import_command(path, start, env, " --yes"),
+            )
+        })?,
     };
     // A file that dotenvx encrypted holds ciphertext in place of each value, and a plain import
     // would hand the app that ciphertext, with exit 0. The command it suggests instead keeps
@@ -489,23 +506,12 @@ pub fn import(
         ImportFrom::Dotenvx => None,
     };
     if let Some((key, _)) = encrypted {
-        // Where a name has no shell word ([`dotenv::shell_word`]), placeholders take the place
-        // of both. The file comes last, so a placeholder ends the command, where a paste of it
-        // is a syntax error and runs nothing; elsewhere the shell reads `<PATH>` as two
-        // redirections.
-        let word = |name: &Path| dotenv::shell_word(name.as_os_str());
-        let (dir, file) = match (start.map(word), word(path)) {
-            (Some(None), _) | (_, None) => (start.map(|_| "<DIR>".to_string()), "<PATH>".into()),
-            (dir, Some(file)) => (dir.flatten(), file),
-        };
-        let dir = dir.map_or_else(String::new, |dir| format!(" --dir {dir}"));
-        let command = format!("bitfort import --from dotenvx --env {env}{dir} {file}");
         return Err(Failure::hinted(
             format!(
                 "{key} in {} is encrypted by dotenvx; a plain import would store the ciphertext",
                 path.display()
             ),
-            command,
+            dotenvx_import_command(path, start, env, ""),
         ));
     }
     // dotenvx's own keys, which its files carry beside the secrets: the public one is no
@@ -569,6 +575,21 @@ pub fn import(
     Ok(())
 }
 
+/// The `bitfort import --from dotenvx` command for `path`, with this import's environment, its
+/// `--dir` and `flags`. Where a name has no shell word ([`dotenv::shell_word`]), placeholders
+/// take the place of both. The file comes last, so a placeholder ends the command, where a paste
+/// of it is a syntax error and runs nothing; elsewhere the shell reads `<PATH>` as two
+/// redirections.
+fn dotenvx_import_command(path: &Path, start: Option<&Path>, env: &str, flags: &str) -> String {
+    let word = |name: &Path| dotenv::shell_word(name.as_os_str());
+    let (dir, file) = match (start.map(word), word(path)) {
+        (Some(None), _) | (_, None) => (start.map(|_| "<DIR>".to_string()), "<PATH>".into()),
+        (dir, Some(file)) => (dir.flatten(), file),
+    };
+    let dir = dir.map_or_else(String::new, |dir| format!(" --dir {dir}"));
+    format!("bitfort import --from dotenvx{flags} --env {env}{dir} {file}")
+}
+
 /// The pairs of a dotenv file, read directly.
 fn read_dotenv(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
     let contents = Zeroizing::new(
@@ -594,7 +615,11 @@ fn read_dotenv(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
 /// makes a value it cannot decrypt fail the run with no output; without it dotenvx exits 1
 /// and still prints the ciphertext. `--overload` reads the file's value of a name that is also
 /// set in this environment. The values pass through a pipe, never a file (invariant 1).
-fn read_dotenvx(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
+/// `confirm_key` asks whether the `.env.keys` that dotenvx would decrypt with is the user's.
+fn read_dotenvx(
+    path: &Path,
+    confirm_key: impl FnOnce(&Path) -> Result<bool>,
+) -> Result<Vec<(String, Zeroizing<String>)>> {
     use std::process::{Command, Stdio};
 
     // The file by its real folder and its own name: the checks below and dotenvx all read that
@@ -656,6 +681,16 @@ fn read_dotenvx(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
         );
     }
     refuse_a_key_file_from_the_repository(dir)?;
+    // A key file that git does not track may still not be the user's: a tool such as a package
+    // manager can write one, and the repository decides what git ignores, so nothing in git
+    // tells the two apart. The user says, with its path in front of them (`confirm_key`).
+    let keys = dir.join(".env.keys");
+    if keys.is_file() && !confirm_key(&keys)? {
+        bail!(
+            "the import stops: {} is not confirmed as your key file",
+            dotenv::escaped(keys.as_os_str().as_encoded_bytes())
+        );
+    }
 
     let mut command = Command::new("dotenvx");
     // `-f` names the file in dotenvx 1.x (`--env-file`) and 2.x (`--file`) alike. dotenvx

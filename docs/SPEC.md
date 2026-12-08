@@ -564,7 +564,7 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 | `bitfort init [--name <n>] [--no-agents-md]` | Create `.bitfort/`, generate initializer identity, pin anchor fingerprint, write `development` roster v1 + empty vault. Ensures `.env*` is gitignored. Writes the block for coding agents into `AGENTS.md` and an existing `CLAUDE.md` (§7.2) unless `--no-agents-md`. On a TTY it is a guided wizard (prompts name/first env, offers to import a discovered `.env` and to `git init`+commit); off a TTY it stays fully non-interactive with defaults. |
 | `bitfort keygen [--name <n>]` | Generate a local identity if none exists (idempotent); print public keys / invite blob. `--name` is the display name embedded in the invite. |
 | `bitfort identity new [--name <n>] [--force]` | Mint a fresh identity for a machine with no keyring (CI, containers) and print both secrets plus its invite blob (§7.1); never touches the keyring. Refuses a terminal without `--force`. `--json` prints one object with the keys `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY` and `invite`; that form is not an identity file. |
-| `bitfort import <path> [--env <name>] [--delete-source]` | Migrate an existing `.env` (or dotenv-format file) into the vault. The adoption on-ramp; advises deleting the source `.env` (or deletes it with `--delete-source`). |
+| `bitfort import <path> [--env <name>] [--from dotenvx] [--delete-source]` | Migrate an existing `.env` (or dotenv-format file) into the vault. The adoption on-ramp; advises deleting the source `.env` (or deletes it with `--delete-source`). A value that starts with `encrypted:` stops it: that is a file dotenvx encrypted, and the value is ciphertext. `--from dotenvx` reads such a file through `dotenvx get --format json --strict --overload`, so it stores the values `dotenvx run` gives the app (decrypted, `${VAR}` expanded, `$(...)` run), through a pipe and never a file. A failed `dotenvx` run or a value still encrypted stops it, and the `dotenvx` child does not get the identity variables. Both forms skip `DOTENV_PUBLIC_KEY*`, dotenvx's public key, and stop on a `DOTENV_PRIVATE_KEY*` name, which means the file is `.env.keys`. |
 | `bitfort anchor [--share]` | Print the trust anchor (hex + 6-word phrase) to publish out-of-band; `--share` emits a plain paste block. |
 | `bitfort verify [--strict]` | Verify roster: signature chain, anti-rollback vs git history, anchor pin, env match. Exits non-zero on any hard failure; `--strict` also fails when protection is best-effort (e.g. outside a git repo), for CI. |
 | `bitfort set KEY[=VALUE]` | Add/update a secret. With the value omitted it is read without echo from the terminal (no shell history leak), or from stdin when stdin is not a terminal - `printf %s "$SECRET" \| bitfort set KEY`, the headless path, one trailing newline stripped. Re-encrypts. Overwriting an existing key confirms first (skip with `-y`). |
@@ -692,7 +692,9 @@ the dotenv parser reads it, so a quoted value with an escape is found too. A fil
 value is a warning, and a failure when git tracks it, because history keeps the value. The next
 step is to delete the file, or, for a tracked one, to `git rm --cached` it and change the
 credential. `status` also names the keys a file assigns that no open vault holds, with
-`bitfort import` as the next step. A name a vault refuses is left out, and so is a template
+`bitfort import` as the next step, or `bitfort import --from dotenvx` for a file that holds
+dotenvx ciphertext. dotenvx's own keys (`DOTENV_PUBLIC_KEY*`, `DOTENV_PRIVATE_KEY*`) are not
+counted, because `import` never adds them. A name a vault refuses is left out, and so is a template
 (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`), which lists keys on purpose. An
 environment whose vault does not open here is named as not checked, and a file that cannot be
 read is named as such, not raised as an error. The output names files and keys, never a value,

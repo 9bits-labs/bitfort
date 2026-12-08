@@ -124,7 +124,13 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
             dotenv_path.display()
         )) == Some(true)
     {
-        match import(Some(&root), Some(&env), &dotenv_path, false) {
+        match import(
+            Some(&root),
+            Some(&env),
+            &dotenv_path,
+            ImportFrom::Dotenv,
+            false,
+        ) {
             Ok(()) => imported = true,
             Err(e) => ui.report(&e),
         }
@@ -441,11 +447,21 @@ pub fn export(
     Ok(())
 }
 
+/// Where `bitfort import` reads its file from.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum ImportFrom {
+    /// A dotenv file, read directly.
+    Dotenv,
+    /// A file that dotenvx encrypted, read through `dotenvx get`.
+    Dotenvx,
+}
+
 /// `bitfort import <path>`: migrate a dotenv-format file into the vault (write path).
 pub fn import(
     start: Option<&Path>,
     env: Option<&str>,
     path: &Path,
+    from: ImportFrom,
     delete_source: bool,
 ) -> Result<()> {
     let opened = open(start, env)?;
@@ -459,18 +475,23 @@ pub fn import(
     let identity = load_identity()?;
     let mut vault = open_vault(project, env, &identity, &verified, Use::Rewrite)?;
 
-    let contents = Zeroizing::new(
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?,
-    );
-    // The advice is added here, not in the parser: an identity file goes through the same
-    // parser, and `bitfort set` is no fix for one. It fits only a line with no `=`, the
-    // shape a multi-line value's later lines take.
-    let pairs = dotenv::parse(&contents).map_err(|e| match e {
-        bitfort_core::Error::NotAnAssignment(_) => {
-            anyhow!("{e}. Multi-line values are not supported here - add them with `bitfort set`.")
-        }
-        e => e.into(),
-    })?;
+    let mut pairs = match from {
+        ImportFrom::Dotenv => read_dotenv(path)?,
+        ImportFrom::Dotenvx => read_dotenvx(path)?,
+    };
+    // dotenvx's own keys, which its files carry beside the secrets: the public one is no
+    // secret, and a private one means this is `.env.keys`, not the file it decrypts.
+    pairs.retain(|(key, _)| !dotenv::is_dotenvx_public_key(key));
+    if let Some((key, _)) = pairs
+        .iter()
+        .find(|(key, _)| dotenv::is_dotenvx_private_key(key))
+    {
+        bail!(
+            "{key} is a dotenvx private key, so {} is a dotenvx key file; import the file it \
+             decrypts instead",
+            path.display()
+        );
+    }
     if pairs.is_empty() {
         bail!("{} contained no assignments", path.display());
     }
@@ -498,13 +519,124 @@ pub fn import(
             .with_context(|| format!("imported, but failed to delete {}", path.display()))?;
         outln!("Deleted source file {}.", path.display())?;
     } else {
+        let (state, note) = match from {
+            ImportFrom::Dotenv => (
+                "still contains plaintext secrets",
+                " `.env*` is gitignored.",
+            ),
+            ImportFrom::Dotenvx => ("is still there", ""),
+        };
         outln!(
-            "Source file {} still contains plaintext secrets - delete it once you've",
+            "Source file {} {state} - delete it once you've",
             path.display()
         )?;
-        outln!("confirmed the import (or re-run with --delete-source). `.env*` is gitignored.")?;
+        outln!("confirmed the import (or re-run with --delete-source).{note}")?;
+    }
+    if matches!(from, ImportFrom::Dotenvx) {
+        outln!(
+            "Anyone with its dotenvx private key can still read it and its copies in git history."
+        )?;
     }
     Ok(())
+}
+
+/// The pairs of a dotenv file, read directly.
+fn read_dotenv(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
+    let contents = Zeroizing::new(
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?,
+    );
+    // The advice is added here, not in the parser: an identity file goes through the same
+    // parser, and `bitfort set` is no fix for one. It fits only a line with no `=`, the
+    // shape a multi-line value's later lines take.
+    let pairs = dotenv::parse(&contents).map_err(|e| match e {
+        bitfort_core::Error::NotAnAssignment(_) => {
+            anyhow!("{e}. Multi-line values are not supported here - add them with `bitfort set`.")
+        }
+        e => e.into(),
+    })?;
+    // A file that dotenvx encrypted holds ciphertext in place of each value, and storing it
+    // would hand the app that ciphertext, with exit 0.
+    if let Some((key, _)) = pairs
+        .iter()
+        .find(|(_, value)| value.starts_with(dotenv::DOTENVX_CIPHERTEXT))
+    {
+        let command = match dotenv::shell_word(path.as_os_str()) {
+            Some(word) => format!("bitfort import --from dotenvx {word}"),
+            None => "bitfort import --from dotenvx <PATH>".to_string(),
+        };
+        return Err(Failure::hinted(
+            format!(
+                "{key} in {} is encrypted by dotenvx; a plain import would store the ciphertext",
+                path.display()
+            ),
+            command,
+        ));
+    }
+    Ok(pairs)
+}
+
+/// The pairs of a file that dotenvx encrypted, read through `dotenvx get` (docs/SPEC.md §6).
+///
+/// `dotenvx get --format json` prints the values that `dotenvx run` gives the app: decrypted,
+/// with `${VAR}` expanded and `$(...)` run. Reading its `.env` syntax instead would parse the
+/// file a second time by other rules (dotenvx cuts a value at `#` and keeps `\"`). `--strict`
+/// makes a value it cannot decrypt fail the run with no output; without it dotenvx exits 1
+/// and still prints the ciphertext. `--overload` reads the file's value of a name that is also
+/// set in this environment. The values pass through a pipe, never a file (invariant 1).
+fn read_dotenvx(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
+    use std::process::{Command, Stdio};
+
+    // An absolute path never starts with `-`, so dotenvx cannot read it as an option.
+    let file =
+        std::path::absolute(path).with_context(|| format!("cannot resolve {}", path.display()))?;
+    let mut command = Command::new("dotenvx");
+    // `-f` names the file in dotenvx 1.x (`--env-file`) and 2.x (`--file`) alike. dotenvx
+    // keeps the terminal, so its own errors and any question it asks reach the user.
+    command
+        .args(["get", "--format", "json", "--strict", "--overload", "-f"])
+        .arg(&file)
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    // dotenvx is another program, and needs none of the identity variables (invariant 6).
+    for key in keystore::IDENTITY_VARS {
+        command.env_remove(key);
+    }
+    let output = command.output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Failure::hinted(
+                "`--from dotenvx` runs dotenvx to decrypt the file, and dotenvx is not on PATH",
+                "npm install --global @dotenvx/dotenvx",
+            )
+        } else {
+            anyhow!(e).context("cannot run dotenvx")
+        }
+    })?;
+    let stdout = Zeroizing::new(output.stdout);
+    if !output.status.success() {
+        bail!(
+            "dotenvx could not read {} ({}); its message is above",
+            path.display(),
+            output.status
+        );
+    }
+
+    // The output is never quoted in an error: it holds the values.
+    let object: BTreeMap<String, String> = serde_json::from_slice(&stdout)
+        .map_err(|_| anyhow!("dotenvx printed something other than a JSON object of values"))?;
+    let mut pairs = Vec::with_capacity(object.len());
+    for (key, value) in object {
+        let value = Zeroizing::new(value);
+        // Withheld, as `dotenv::parse` withholds it: dotenvx reads a line of a wrapped PEM key
+        // as a name, so a name that is not one may be key material.
+        if !dotenv::is_valid_key(&key) {
+            bail!("dotenvx printed a name that is not an environment variable name");
+        }
+        if value.starts_with(dotenv::DOTENVX_CIPHERTEXT) {
+            bail!("dotenvx printed {key} still encrypted; check that its private key is set");
+        }
+        pairs.push((key, value));
+    }
+    Ok(pairs)
 }
 
 /// `bitfort set KEY[=VALUE]`: add or update one secret (write path). With the value
@@ -2134,9 +2266,15 @@ impl Plaintext {
     /// first, so that deleting the file does not lose a key.
     fn cleanup_step(&self, env: &str) -> Option<String> {
         if let Some(file) = self.files.iter().find(|f| f.new_keys().is_some()) {
+            // A file dotenvx encrypted holds ciphertext, which only `--from dotenvx` reads.
+            let from = if file.found.dotenvx {
+                " --from dotenvx"
+            } else {
+                ""
+            };
             let import = match dotenv::shell_word(&file.name) {
-                Some(word) => format!("import them: `bitfort import {word} --env {env}`"),
-                None => "rename it and import them with `bitfort import`".to_string(),
+                Some(word) => format!("import them: `bitfort import{from} {word} --env {env}`"),
+                None => format!("rename it and import them with `bitfort import{from}`"),
             };
             // `import` refuses the whole file for one name a vault refuses.
             let first = match file.found.refused.first() {

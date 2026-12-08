@@ -231,6 +231,9 @@ enum Command {
     Import {
         /// Path to the dotenv-format file to import.
         path: PathBuf,
+        /// Where the file comes from. `dotenvx` needs dotenvx on PATH and the file's private key.
+        #[arg(long, value_enum, default_value = "dotenv")]
+        from: commands::ImportFrom,
         /// Delete the source file after a successful import.
         #[arg(long)]
         delete_source: bool,
@@ -375,8 +378,10 @@ fn main() -> ExitCode {
         },
         Command::Import {
             path,
+            from,
             delete_source,
-        } => commands::import(start.as_deref(), env.as_deref(), &path, delete_source).map(|_| 0),
+        } => commands::import(start.as_deref(), env.as_deref(), &path, from, delete_source)
+            .map(|_| 0),
         Command::Export { format, force } => {
             commands::export(&ui, start.as_deref(), env.as_deref(), format, force).map(|_| 0)
         }

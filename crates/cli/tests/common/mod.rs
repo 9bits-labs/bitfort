@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::io::Read;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,23 @@ use std::time::{Duration, Instant};
 use assert_cmd::Command;
 use bitfort_core::{clock, Identity, Member, Project, Role, Roster, Vault};
 use tempfile::TempDir;
+
+/// `PATH` with `dir` first, so a program there runs in place of one later on `PATH`.
+pub fn path_with(dir: &Path) -> OsString {
+    let mut dirs = vec![dir.to_path_buf()];
+    dirs.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    std::env::join_paths(dirs).unwrap()
+}
+
+/// An executable `script` named `name` in `dir`, to stand in for a program on `PATH`.
+pub fn fake_program(dir: &Path, name: &str, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
 
 /// An initialized project plus the identity it was initialized with.
 pub struct Fixture {

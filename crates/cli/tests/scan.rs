@@ -395,12 +395,7 @@ fn scan_outside_a_git_repository_is_an_error() {
 
 /// `PATH` with the directory of the `bitfort` under test first, as the hook needs it.
 fn path_with_bitfort() -> OsString {
-    let bin = assert_cmd::cargo::cargo_bin("bitfort");
-    let mut dirs = vec![bin.parent().unwrap().to_path_buf()];
-    dirs.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    std::env::join_paths(dirs).unwrap()
+    path_with(assert_cmd::cargo::cargo_bin("bitfort").parent().unwrap())
 }
 
 /// `git commit <args>` in `dir`, with the identity and `PATH` the hook's `bitfort` needs.
@@ -523,12 +518,11 @@ fn the_hook_prefers_the_installing_binary_to_an_older_one_on_path() {
     let f = project_with_secret();
     install(f.dir.path(), &f.id);
     let old = tempfile::tempdir().unwrap();
-    let fake = old.path().join("bitfort");
-    fs::write(&fake, "#!/bin/sh\necho old bitfort >&2\nexit 2\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    fake_program(
+        old.path(),
+        "bitfort",
+        "#!/bin/sh\necho old bitfort >&2\nexit 2\n",
+    );
     stage(f.dir.path(), "leak.txt", VALUE);
 
     let mut cmd = git_command(f.dir.path());

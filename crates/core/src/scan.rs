@@ -68,6 +68,9 @@ pub struct DotenvCheck {
     /// The names the file assigns that control how a process runs. A vault refuses them, and
     /// `bitfort import` refuses the whole file for one of them.
     pub refused: BTreeSet<String>,
+    /// Whether dotenvx encrypted the file: a value in it is dotenvx ciphertext, which only
+    /// `bitfort import --from dotenvx` reads.
+    pub dotenvx: bool,
 }
 
 /// The keys of one vault that a [`Matcher`] does not look for.
@@ -181,10 +184,20 @@ impl Matcher {
                 .or_default()
                 .extend(hit.envs.iter().map(|env| env.to_string()));
         }
+        let dotenvx = pairs
+            .iter()
+            .flatten()
+            .any(|(_, value)| value.starts_with(crate::dotenv::DOTENVX_CIPHERTEXT));
         let (mut new_keys, mut refused) = (None, BTreeSet::new());
         if let (Some(known), Some(pairs)) = (&self.keys, pairs) {
             let mut keys = BTreeSet::new();
             for (key, _) in pairs {
+                // dotenvx's own keys: `import` never adds them, so they are not missing.
+                if crate::dotenv::is_dotenvx_public_key(&key)
+                    || crate::dotenv::is_dotenvx_private_key(&key)
+                {
+                    continue;
+                }
                 if is_process_control_key(&key) {
                     refused.insert(key);
                 } else if !known.contains(&key) {
@@ -197,6 +210,7 @@ impl Matcher {
             values,
             new_keys,
             refused,
+            dotenvx,
         }
     }
 
@@ -446,6 +460,27 @@ mod tests {
             Matcher::default().check_dotenv(b"NEW_KEY=x\n").new_keys,
             None
         );
+    }
+
+    /// A file dotenvx encrypted is marked, so `status` names `--from dotenvx`, and dotenvx's own
+    /// keys are never keys the vaults lack: `import` skips the public one and refuses a private
+    /// one, so naming either sent the user to an import that adds nothing.
+    #[test]
+    fn check_dotenv_marks_a_dotenvx_file_and_leaves_out_its_keys() {
+        let m = matcher(&[("PORT", "3000")]);
+
+        let found = m.check_dotenv(b"DOTENV_PUBLIC_KEY=\"03ab\"\nAPI_KEY=encrypted:BHkEWUg2\n");
+        assert!(found.dotenvx);
+        assert_eq!(
+            found.new_keys,
+            Some(BTreeSet::from(["API_KEY".to_string()]))
+        );
+
+        let found = m.check_dotenv(b"DOTENV_PRIVATE_KEY=\"cd7c350c\"\n");
+        assert!(!found.dotenvx);
+        assert_eq!(found.new_keys, Some(BTreeSet::new()));
+
+        assert!(!m.check_dotenv(b"API_KEY=plain\n").dotenvx);
     }
 
     #[test]

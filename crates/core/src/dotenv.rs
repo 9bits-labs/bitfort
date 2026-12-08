@@ -340,6 +340,22 @@ pub fn shell_word(name: &OsStr) -> Option<String> {
     Some(word)
 }
 
+/// The prefix dotenvx writes in front of each value it encrypts: a value that starts with it is
+/// ciphertext, not the secret.
+pub const DOTENVX_CIPHERTEXT: &str = "encrypted:";
+
+/// Whether `key` is dotenvx's public key, which a file dotenvx encrypted carries beside its
+/// secrets. It encrypts and is not a secret.
+pub fn is_dotenvx_public_key(key: &str) -> bool {
+    key.starts_with("DOTENV_PUBLIC_KEY")
+}
+
+/// Whether `key` is a dotenvx private key, which dotenvx keeps in `.env.keys`. It decrypts a
+/// dotenvx file, and a vault has no use for it.
+pub fn is_dotenvx_private_key(key: &str) -> bool {
+    key.starts_with("DOTENV_PRIVATE_KEY")
+}
+
 /// Environment variable name rule: non-empty, `[A-Za-z_][A-Za-z0-9_]*`. Enforced here
 /// (and in `set`) because names that break this can't be injected by `run`.
 pub fn is_valid_key(key: &str) -> bool {
@@ -661,6 +677,30 @@ WITH_HASH=abc#notacomment
         assert!(!is_valid_key(""));
         assert!(!is_valid_key("9lives"));
         assert!(!is_valid_key("a b"));
+    }
+
+    /// dotenvx names a key after the file it belongs to (`DOTENV_PUBLIC_KEY_PRODUCTION` for
+    /// `.env.production`), so the prefix is what marks one.
+    #[test]
+    fn dotenvx_keys_are_named_by_their_prefix() {
+        for key in ["DOTENV_PUBLIC_KEY", "DOTENV_PUBLIC_KEY_PRODUCTION"] {
+            assert!(
+                is_dotenvx_public_key(key) && !is_dotenvx_private_key(key),
+                "{key}"
+            );
+        }
+        for key in ["DOTENV_PRIVATE_KEY", "DOTENV_PRIVATE_KEY_CI"] {
+            assert!(
+                is_dotenvx_private_key(key) && !is_dotenvx_public_key(key),
+                "{key}"
+            );
+        }
+        for key in ["DOTENV_KEY", "PUBLIC_KEY", "MY_DOTENV_PUBLIC_KEY"] {
+            assert!(
+                !is_dotenvx_public_key(key) && !is_dotenvx_private_key(key),
+                "{key}"
+            );
+        }
     }
 
     #[test]

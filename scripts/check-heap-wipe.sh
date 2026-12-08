@@ -92,6 +92,14 @@ watch "run --redact" 0 "" run --redact -- /bin/sh -c '/usr/bin/printenv A; /usr/
 watch "set (argument)" 0 "" set "B=$ours"
 printf 'C=%s\n' "$ours" >"$work/import.env"
 watch "import" 0 "" import "$work/import.env"
+# A stand-in for `dotenvx get`: the value comes through a pipe as JSON, as from dotenvx.
+mkdir "$work/bin"
+cat >"$work/bin/dotenvx" <<EOF
+#!/bin/sh
+echo '{"D":"$ours"}'
+EOF
+chmod +x "$work/bin/dotenvx"
+PATH="$work/bin:$PATH" watch "import --from dotenvx" 0 "" import --from dotenvx "$work/import.env"
 watch "unset" 0 "" unset --yes C
 watch "rotate" 0 "" rotate
 # A staged file that holds a value, so `scan` decrypts, matches, and exits 1.

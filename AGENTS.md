@@ -147,7 +147,8 @@ Load-bearing. A change that breaks one is a regression even if tests pass. Detai
    moving reallocation leaves, so removing or bypassing it is a regression even though every test
    still passes; `scripts/check-heap-wipe.sh` is what catches it. Any other binary that decrypts a
    vault installs it too. `run` strips `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY` and
-   `BITFORT_IDENTITY_FILE` from the child. A variable that decides how a process runs (`PATH`,
+   `BITFORT_IDENTITY_FILE` from the child, and `import --from dotenvx` from the `dotenvx` it
+   runs. A variable that decides how a process runs (`PATH`,
    `NODE_OPTIONS`, `PYTHONPATH`, `PERL5LIB`, `LD_*`, `DYLD_*`, `GIT_*`, `BITFORT_*`) is refused
    at two boundaries: `Project::save_vault`, which every vault write goes through, and `run`/
    `export`, where vault contents become an environment. `Vault::decrypt` accepts one on

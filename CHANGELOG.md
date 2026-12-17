@@ -4,11 +4,18 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
-## Unreleased
+## 0.1.0-rc.4 - 2026-12-17
 
 - `bitfort import --from dotenvx <file>` moves a file that dotenvx encrypted into the vault. It
   runs `dotenvx get` and stores the values that `dotenvx run` gives the app. A plain
   `bitfort import` of such a file now stops, where it stored the ciphertext as the values. (#31)
+- Before dotenvx decrypts with a `.env.keys` that git does not track, `import --from dotenvx`
+  shows the key file's path and asks whether it is yours; off a terminal, add `--yes`. It stops
+  when any repository above the folder tracks that key file, when the file or its key file is a
+  symbolic link, and when the file's path has a comma or ends in white space. The command that a
+  plain `import` suggests for a dotenvx file now keeps `--env` and `--dir`. (#32)
+- Every git call that bitfort makes refuses a bare repository it finds in a folder, so a
+  repository cannot plant one for git to read in place of `.git`. (#32)
 
 ## 0.1.0-rc.3 - 2026-12-06
 

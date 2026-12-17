@@ -4,6 +4,12 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## 0.1.0-rc.5 - 2026-12-17
+
+- The macOS binaries are signed with the 9bits LLC Developer ID and notarized by Apple, so macOS
+  also runs a copy downloaded with a web browser. In 0.1.0-rc.4 they were signed but not
+  notarized. The commands do not change.
+
 ## 0.1.0-rc.4 - 2026-12-17
 
 - `bitfort import --from dotenvx <file>` moves a file that dotenvx encrypted into the vault. It

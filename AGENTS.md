@@ -104,6 +104,7 @@ cargo run -p bitfort -- --version                # run the CLI without building 
 cargo build --release                            # optimized binary at target/release/bitfort
 ./scripts/check-cli-build.sh                     # dependency audit (see invariant 5)
 cargo mutants -j 4 --in-diff <(git diff "$(git merge-base main HEAD)")  # lines you changed
+cargo +nightly fuzz run vault fuzz/corpus/vault fuzz/seeds/vault -- -max_total_time=300  # fuzz/README.md
 ```
 
 Test harnesses arrive with the code that needs them: `assert_cmd` + `tempfile` are in use for the

@@ -1,0 +1,63 @@
+# Fuzz targets for the parsers that read input someone else can write: the files in
+# `.bitfort/` (anyone with write access to the repository) and the invite blob (pasted from a
+# chat message). See README.md for how to run them.
+[package]
+name = "bitfort-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bitfort-core = { path = "../crates/core" }
+libfuzzer-sys = "0.4.13"
+serde_json = "1.0.150"
+
+# A workspace of its own, not a member of the root one, so that libfuzzer-sys never enters the
+# build of the shipped CLI (invariant 5) and `cargo test --workspace` does not need nightly.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "chain"
+path = "fuzz_targets/chain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dotenv"
+path = "fuzz_targets/dotenv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "invite"
+path = "fuzz_targets/invite.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roster"
+path = "fuzz_targets/roster.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vault"
+path = "fuzz_targets/vault.rs"
+test = false
+doc = false
+bench = false

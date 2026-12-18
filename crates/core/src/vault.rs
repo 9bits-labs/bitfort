@@ -1049,6 +1049,180 @@ mod format_vectors {
             String::from_utf8_lossy(&serde_jcs::to_vec(&doc).unwrap())
         );
     }
+
+    /// RFC 8785 written out from the RFC, with no code shared with `serde_jcs`, for the JSON
+    /// that the signed views hold: objects, arrays, strings, unsigned integers and null. Object
+    /// members are sorted by the UTF-16 code units of their names (section 3.2.3). A string
+    /// escapes `"`, `\` and the control characters, with the two-character form where JSON has
+    /// one and lowercase `\u00xx` for the rest, and writes every other character as itself,
+    /// U+007F and U+2028 included (section 3.2.2.2).
+    ///
+    /// A number is an IEEE-754 double written as ECMAScript writes it (section 3.2.2.3), so an
+    /// integer above 2^53 is written as the nearest double: `9007199254740993` signs as
+    /// `9007199254740992`. Rust prints a double the same way as ECMAScript below 1e21, and the
+    /// largest `u64` is about 1.8e19.
+    fn rfc8785(value: &serde_json::Value, out: &mut String) {
+        use serde_json::Value;
+        match value {
+            Value::Null => out.push_str("null"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Number(n) => {
+                let n = n
+                    .as_u64()
+                    .expect("a signed view holds unsigned integers only");
+                out.push_str(&(n as f64).to_string());
+            }
+            Value::String(s) => rfc8785_string(s, out),
+            Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    rfc8785(item, out);
+                }
+                out.push(']');
+            }
+            Value::Object(members) => {
+                let mut members: Vec<_> = members.iter().collect();
+                members.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+                out.push('{');
+                for (i, (name, item)) in members.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    rfc8785_string(name, out);
+                    out.push(':');
+                    rfc8785(item, out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    fn rfc8785_string(s: &str, out: &mut String) {
+        out.push('"');
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\u{8}' => out.push_str("\\b"),
+                '\t' => out.push_str("\\t"),
+                '\n' => out.push_str("\\n"),
+                '\u{c}' => out.push_str("\\f"),
+                '\r' => out.push_str("\\r"),
+                c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
+    /// Any text, or a run of the characters whose escaping RFC 8785 fixes.
+    fn text() -> impl proptest::strategy::Strategy<Value = String> {
+        proptest::prop_oneof![
+            proptest::arbitrary::any::<String>(),
+            "[a\"\\\\/\\x00-\\x1f\\x7f\u{2028}\u{2029}é😀]*",
+        ]
+    }
+
+    proptest::proptest! {
+        /// The vault's signing bytes are the domain tag and RFC 8785 of the signed fields, for
+        /// any content. The pinned vector above holds plain ASCII; this covers the escaping of
+        /// every character a secret can hold (invariant 4). The expected JSON is written out
+        /// field by field, not serialized from the view, so a field that is added to the view,
+        /// or left out of it for some values, fails here too.
+        #[test]
+        fn vault_signing_bytes_are_rfc_8785(
+            vars in proptest::collection::btree_map("[A-Za-z_][A-Za-z0-9_]{0,8}", text(), 0..4),
+            project_id in text(),
+            env in text(),
+            roster_version in proptest::arbitrary::any::<u64>(),
+            written_at in text(),
+        ) {
+            let doc = Document {
+                schema_version: SCHEMA_VERSION,
+                project_id: Cow::Owned(project_id.clone()),
+                env: Cow::Owned(env.clone()),
+                roster_version,
+                vars: Cow::Owned(Secrets(vars.clone())),
+                written_at: Cow::Owned(written_at.clone()),
+                signature: Signature::placeholder(),
+            };
+            let mut want = String::from("bitfort-vault-v1\n");
+            rfc8785(
+                &serde_json::json!({
+                    "schema_version": 1,
+                    "project_id": project_id,
+                    "env": env,
+                    "roster_version": roster_version,
+                    "vars": vars,
+                    "written_at": written_at,
+                }),
+                &mut want,
+            );
+            proptest::prop_assert_eq!(String::from_utf8(doc.signing_bytes().unwrap()).unwrap(), want);
+        }
+
+        /// The same for the roster, whose text fields a client older than the name rule, or a
+        /// patched one, can fill with anything. Signing does not parse the keys, so they are
+        /// any text too. `prev_digest` is `null` at version 1, never left out (invariant 4).
+        #[test]
+        fn roster_signing_bytes_are_rfc_8785(
+            members in proptest::collection::vec(
+                (text(), text(), text(), proptest::arbitrary::any::<bool>(), text(), text()),
+                1..4,
+            ),
+            project_id in text(),
+            env in text(),
+            roster_version in proptest::arbitrary::any::<u64>(),
+            prev_digest in proptest::option::of(text()),
+        ) {
+            let members = members
+                .into_iter()
+                .map(|(name, enc_pubkey, sign_pubkey, maintainer, added_by, added_at)| Member {
+                    name,
+                    enc_pubkey,
+                    sign_pubkey,
+                    role: if maintainer { Role::Maintainer } else { Role::Member },
+                    added_by,
+                    added_at,
+                })
+                .collect();
+            let roster = Roster {
+                roster_version,
+                prev_digest,
+                ..Roster::new_v1(project_id, env, members)
+            };
+            let members: Vec<serde_json::Value> = roster
+                .members
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "name": m.name,
+                        "enc_pubkey": m.enc_pubkey,
+                        "sign_pubkey": m.sign_pubkey,
+                        "role": if m.role == Role::Maintainer { "maintainer" } else { "member" },
+                        "added_by": m.added_by,
+                        "added_at": m.added_at,
+                    })
+                })
+                .collect();
+            let mut want = String::from("bitfort-roster-v1\n");
+            rfc8785(
+                &serde_json::json!({
+                    "schema_version": 1,
+                    "project_id": roster.project_id,
+                    "env": roster.env,
+                    "roster_version": roster.roster_version,
+                    "prev_digest": roster.prev_digest,
+                    "members": members,
+                }),
+                &mut want,
+            );
+            proptest::prop_assert_eq!(String::from_utf8(roster.signing_bytes().unwrap()).unwrap(), want);
+        }
+    }
 }
 
 #[cfg(test)]

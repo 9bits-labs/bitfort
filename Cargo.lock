@@ -391,6 +391,7 @@ dependencies = [
  "clap_mangen",
  "libc",
  "predicates",
+ "proptest",
  "rpassword",
  "serde_json",
  "signal-hook",

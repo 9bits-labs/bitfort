@@ -4,6 +4,11 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## 0.1.0 - 2026-12-17
+
+The first stable release. It holds every change in the release candidates below, and
+`brew install 9bits-labs/tap/bitfort` installs it. The commands are the same as in 0.1.0-rc.5.
+
 ## 0.1.0-rc.5 - 2026-12-17
 
 - The macOS binaries are signed with the 9bits LLC Developer ID and notarized by Apple, so macOS

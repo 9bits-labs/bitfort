@@ -425,6 +425,49 @@ mod tests {
             proptest::prop_assert_eq!(text.lines().count(), 1, "value broke the line structure");
             proptest::prop_assert_eq!(parse_plain(&text), vec![("K".to_string(), value)]);
         }
+
+        /// `eval` of `to_shell` output in a strict POSIX shell gives back every value byte for
+        /// byte, which is what the documented `eval "$(bitfort export --format shell)"` recipe
+        /// depends on. The fixed cases below pin the form; this tries any value, several in one
+        /// script, so that the quoting of one value cannot run into the next. A process
+        /// environment cannot carry NUL, so no value holds one.
+        #[test]
+        fn to_shell_survives_any_value_through_a_posix_shell(
+            values in proptest::collection::vec(
+                proptest::prop_oneof!["[^\\x00]*", "[a' \"\\\\$`;#\n\t\r\u{1b}]*"],
+                1..4,
+            )
+        ) {
+            let keys: Vec<String> = (0..values.len()).map(|i| format!("K{i}")).collect();
+            let text = to_shell(keys.iter().map(String::as_str).zip(values.iter().map(String::as_str))).unwrap();
+            let mut script = String::from("eval \"$1\" || exit 99\n");
+            for key in &keys {
+                script.push_str(&format!("printf '%s\\0' \"${key}\"\n"));
+            }
+            let out = std::process::Command::new(posix_shell())
+                .env_clear()
+                .arg("-c")
+                .arg(script)
+                .arg("sh")
+                .arg(&text)
+                .output()
+                .unwrap();
+            proptest::prop_assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let shown = String::from_utf8(out.stdout).unwrap();
+            proptest::prop_assert_eq!(shown.split_terminator('\0').collect::<Vec<_>>(), values);
+        }
+    }
+
+    /// A strict POSIX shell: dash where it is installed (`/bin/sh` on Debian and Ubuntu, and
+    /// `/bin/dash` on macOS), else `/bin/sh`. The macOS `/bin/sh` is bash, which also reads
+    /// `$'...'` (see `to_shell_stays_posix_single_quoted_for_every_value`), so it cannot catch
+    /// that regression.
+    fn posix_shell() -> &'static str {
+        if std::path::Path::new("/bin/dash").exists() {
+            "/bin/dash"
+        } else {
+            "/bin/sh"
+        }
     }
 
     #[test]

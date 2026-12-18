@@ -1,0 +1,5 @@
+schema_version = 1
+project_id = "3e56652ecce0ae4978fdc6881a4df072"
+default_env = "development"
+environments = ["development"]
+trust_anchor_fingerprint = "bf1:b2ef9d3c874d8377"

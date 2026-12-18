@@ -97,6 +97,10 @@ and `git rebase --signoff origin/main` adds it to the commits you already made. 
 `./scripts/check-dco.sh` before you push; the `dco` check runs the same script on the pull
 request.
 
+## Releases
+
+Maintainers make a release with the steps in [`RELEASING.md`](RELEASING.md).
+
 ## Licence
 
 BitFort is licensed under Apache-2.0. See [`LICENSE`](LICENSE). The licence covers the code,

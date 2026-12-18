@@ -1,0 +1,83 @@
+# Releasing
+
+How a `bitfort` release is made. The release workflow (`.github/workflows/release.yml`, built
+with dist) builds, signs, notarizes and publishes; these are the steps around it, in order.
+
+## 1. The version PR
+
+- Set the version in `Cargo.toml` (`[workspace.package]`). `cargo build` updates `Cargo.lock`.
+- In `CHANGELOG.md`, rename `## Unreleased` to `## <version> - <YYYY-MM-DD>` (the UTC date of the
+  tag), and check that it lists every change a user sees since the last release. dist uses this
+  section as the release notes and its heading as the release title.
+- In `README.md`, set the install pin to `TAG=v<version>`. The test
+  `the_readme_installs_this_version` fails until it matches `Cargo.toml`.
+- Check it: `./target/debug/bitfort --version` prints the new version, and
+  `dist plan --tag=v<version>` announces the release (use dist 0.33.1 from
+  `scripts/install-dist.sh`). dist refuses a tag that does not match `Cargo.toml`.
+- Commit with `git commit -s`, titled `chore(release): set the version to <version>`.
+
+## 2. Approval, merge and tag
+
+- A maintainer approves the PR, the merge and the tag. Merge only when every check passes.
+- Tag the merge commit with an annotated tag, then push it:
+
+  ```sh
+  git tag -a v<version> -m "v<version>" <merge commit>
+  git push origin v<version>
+  ```
+
+- A tag with a `-` in it (`v0.1.0-rc.5`) makes a pre-release. A stable tag also publishes the
+  Homebrew formula to `9bits-labs/homebrew-tap`.
+
+## 3. The release run
+
+Watch it with `gh run watch <run id>`. The macOS jobs sign the binaries with the Developer ID,
+then send them to Apple for notarization and wait up to 30 minutes for the answer.
+
+## 4. Verify the release
+
+Download every file into an empty folder:
+`gh release download v<version> -R 9bits-labs/bitfort -D <folder>`. Then:
+
+- `shasum -a 256 -c sha256.sum` reports OK for each archive. On macOS it also warns about one
+  badly formatted line: the empty last line that dist writes.
+- `gh release verify v<version> -R 9bits-labs/bitfort` passes.
+- Each file passes:
+
+  ```sh
+  gh attestation verify <file> --repo 9bits-labs/bitfort \
+    --signer-workflow 9bits-labs/bitfort/.github/workflows/release.yml \
+    --source-ref refs/tags/v<version> --deny-self-hosted-runners
+  ```
+
+- Each macOS binary: `codesign -dvvv` shows `Identifier=dev.9bits.bitfort`,
+  `Authority=Developer ID Application: 9bits LLC (4PPGM73DWS)`, `TeamIdentifier=4PPGM73DWS`, the
+  hardened runtime (`flags=0x10000(runtime)`) and a `Timestamp=`, and
+  `codesign --verify --strict` passes.
+- Notarization: the log of each macOS job says `notarize-macos: Apple accepted ...`. On a copy of
+  each binary with the download flag set
+  (`xattr -w com.apple.quarantine "0081;$(printf %x $(date +%s));Safari;" <copy>`),
+  `spctl -a -t install -vv <copy>` says `accepted source=Notarized Developer ID`.
+  `spctl -a -t exec` rejects every bare command-line binary as "not an app", so it is not the
+  check here.
+- A stable release: `brew install 9bits-labs/tap/bitfort` installs it, and `bitfort --version`
+  prints its version.
+
+## 5. After the release
+
+Tell the maintainers of the website the new tag. Its install pages and its CLI reference name a
+release, and they move to the new one.
+
+## Traps
+
+- **Releases are immutable.** Once a release is published, its tag and files cannot change, and a
+  tag whose release failed to publish can be used up. After a failed release, make the next
+  version (`-rc.N+1`) instead of moving the tag.
+- **Notarization can take longer than 30 minutes.** Apple's first review for a new team did. The
+  macOS jobs then fail, and no release is made, so the tag stays usable. Once Apple
+  accepts the submissions (`xcrun notarytool history`), run the failed jobs again with
+  `gh run rerun <run id> --failed`.
+- **The signing secrets.** A stable tag fails without the six secrets that the header of
+  `release.yml` names (`CODESIGN_*`, `NOTARY_*`). A pre-release tag without them still publishes,
+  with macOS binaries that are not signed or not notarized. Read the step logs: a secret that is
+  set shows as `***`, and an empty one shows as nothing.

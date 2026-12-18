@@ -109,3 +109,19 @@ fn reference_names_every_long_flag() {
          document them in docs/cli.mdx, or in its global flags table"
     );
 }
+
+/// The README's install steps pin the release this build is, so a version PR cannot leave them
+/// on an older tag (they stayed on `v0.1.0-rc.3` through rc.4 and rc.5). The whole first word of
+/// the line is compared, so `TAG=v0.1.0` does not match `TAG=v0.1.0-rc.5`.
+#[test]
+fn the_readme_installs_this_version() {
+    let readme = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
+    let readme = std::fs::read_to_string(readme).expect("failed to read README.md");
+    let want = format!("TAG=v{}", env!("CARGO_PKG_VERSION"));
+    assert!(
+        readme
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some(want.as_str())),
+        "README.md must pin {want}"
+    );
+}

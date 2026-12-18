@@ -10,6 +10,7 @@ edition = "2021"
 rust-version = "1.96"
 license = "Apache-2.0"
 repository = "https://github.com/9bits-labs/bitfort"
+homepage = "https://bitfort.dev"
 # Nothing here goes to crates.io: the supported artifact is the `bitfort` binary, and the
 # crates carry no stable API (see README.md).
 publish = false

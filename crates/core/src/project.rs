@@ -1766,6 +1766,35 @@ impl Project {
         if apart.is_empty() {
             return Ok(());
         }
+        // git never looks at a file with a mark, so it does not list the change, record it in a
+        // commit, or store it again: the stored copy stays what the file was.
+        if let Some((path, entry, _)) = stored.iter().find(|(path, entry, _)| {
+            (entry.assume_unchanged || entry.skip_worktree) && apart.iter().any(|a| a == path)
+        }) {
+            let marks = [
+                (entry.assume_unchanged, "assume-unchanged"),
+                (entry.skip_worktree, "skip-worktree"),
+            ];
+            let marks: Vec<_> = marks.iter().filter(|(set, _)| *set).collect();
+            let named: Vec<&str> = marks.iter().map(|(_, name)| *name).collect();
+            let undo: Vec<String> = marks
+                .iter()
+                .map(|(_, name)| {
+                    format!(
+                        "`git update-index --no-{name} -- {}`",
+                        dotenv::quoted_path(Path::new(path))
+                    )
+                })
+                .collect();
+            return Err(Error::Verification(format!(
+                "git stores {} in another form than the file on disk, and the file is marked {}, \
+                 so git does not record a change to it in a commit, and rollback protection \
+                 reads the stored form. Remove the mark in the top folder of the work tree: {}.",
+                dotenv::quoted_path(Path::new(path)),
+                named.join(" and "),
+                undo.join(" and ")
+            )));
+        }
         let changed = git::modified(root, &apart)?;
         let Some((path, entry, name)) = stored.iter().find(|(path, ..)| {
             apart.iter().any(|a| a == path) && !changed.iter().any(|c| c == path.as_bytes())
@@ -2833,6 +2862,151 @@ mod tests {
 
             let project = Project::discover(&repo.join("app")).unwrap();
             assert_downgrade(project.verify_roster("development"));
+        }
+    }
+
+    /// A project in `parent/proj` with its own repository kept elsewhere (`git init
+    /// --separate-git-dir`), so `proj/.git` is a file though the project is no submodule. v1 is
+    /// committed.
+    fn project_with_a_separate_git_dir(parent: &Path, git_dir: &Path) -> Project {
+        let proj = parent.join("proj");
+        std::fs::create_dir(&proj).unwrap();
+        let (project, _alice) = init_project_at(&proj);
+        let git_dir = git_dir.to_str().unwrap();
+        run_git(
+            parent,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                git_dir,
+                "proj",
+            ],
+        );
+        run_git(&proj, &["config", "user.email", "t@e.com"]);
+        run_git(&proj, &["config", "user.name", "t"]);
+        git_commit_all(&proj, "v1");
+        project
+    }
+
+    #[test]
+    fn a_separate_git_dir_is_not_a_submodule_of_the_shallow_repository_around_it() {
+        // Regression: any `.git` file was read as a submodule's, so the shallow clone that holds
+        // this folder was read as the project's superproject and reported the project shallow.
+        let src = tempfile::tempdir().unwrap();
+        git_init(src.path());
+        for n in 0..2 {
+            std::fs::write(src.path().join("f"), n.to_string()).unwrap();
+            git_commit_all(src.path(), "a commit");
+        }
+        let outer = tempfile::tempdir().unwrap();
+        let outer_clone = outer.path().join("outer");
+        run_git(
+            outer.path(),
+            &[
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                &format!("file://{}", src.path().display()),
+                outer_clone.to_str().unwrap(),
+            ],
+        );
+        let git_dir = tempfile::tempdir().unwrap();
+        let project = project_with_a_separate_git_dir(&outer_clone, &git_dir.path().join("g"));
+
+        let verified = project.verify_roster("development").unwrap();
+        assert_eq!(verified.guard, RollbackGuard::Enforced { highest: 1 });
+    }
+
+    #[test]
+    fn a_git_file_above_that_git_will_not_read_does_not_stop_a_project_with_its_own_repository() {
+        // Regression: the folder above held a `.git` file naming a repository that is not there,
+        // and every command failed with "git will not read the repository".
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::write(parent.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+        let git_dir = tempfile::tempdir().unwrap();
+        let project = project_with_a_separate_git_dir(parent.path(), &git_dir.path().join("g"));
+
+        let verified = project.verify_roster("development").unwrap();
+        assert_eq!(verified.guard, RollbackGuard::Enforced { highest: 1 });
+    }
+
+    #[test]
+    fn a_submodule_checked_out_in_a_linked_worktree_still_has_its_superproject() {
+        // Git keeps that submodule's repository under the worktree's own git directory.
+        let (repo, older) = project_in_app_with_bob_removed();
+        let sub = tempfile::tempdir().unwrap();
+        copy_dir(&older.path().join(DIR_NAME), &sub.path().join(DIR_NAME));
+        git_init(sub.path());
+        git_commit_all(sub.path(), "v2");
+        let repo = repo.path();
+        run_git(repo, &["rm", "-q", "-r", "app"]);
+        let file_urls = ["-c", "protocol.file.allow=always"];
+        let add = [
+            "submodule",
+            "add",
+            "-q",
+            sub.path().to_str().unwrap(),
+            "app",
+        ];
+        run_git(repo, &[&file_urls[..], &add].concat());
+        git_commit_all(repo, "app is a submodule");
+        let worktrees = tempfile::tempdir().unwrap();
+        let worktree = worktrees.path().join("wt");
+        run_git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        let update = ["submodule", "update", "-q", "--init"];
+        run_git(&worktree, &[&file_urls[..], &update].concat());
+
+        let project = Project::discover(&worktree.join("app")).unwrap();
+        assert_downgrade(project.verify_roster("development"));
+    }
+
+    /// A project committed with `keys.json` marked as `mark` (`--assume-unchanged` or
+    /// `--skip-worktree`), then changed on disk: git neither lists the change nor commits it.
+    fn project_with_a_marked_roster_changed(mark: &str) -> (tempfile::TempDir, Project) {
+        let (dir, project, alice) = init_project();
+        let root = dir.path();
+        amend_roster(&project, &alice, "alice", |_| {});
+        git_init(root);
+        git_commit_all(root, "v2");
+        let keys = ".bitfort/environments/development/keys.json";
+        run_git(root, &["update-index", mark, "--", keys]);
+        amend_roster(&project, &alice, "alice", |_| {});
+        (dir, project)
+    }
+
+    #[test]
+    fn a_signed_file_marked_as_unchanged_to_git_is_refused_with_the_mark_named() {
+        // Regression: `git ls-files -m` never lists a marked file, so the changed roster read as
+        // one that git stored converted, and the repair it named (`git add --renormalize`)
+        // stores nothing for a file with a mark.
+        for (mark, undo) in [
+            ("--assume-unchanged", "--no-assume-unchanged"),
+            ("--skip-worktree", "--no-skip-worktree"),
+        ] {
+            let (dir, project) = project_with_a_marked_roster_changed(mark);
+            let err = refusal(project.verify_roster("development"));
+            assert!(
+                matches!(&err, Error::Verification(m) if m.contains(undo) && m.contains("keys.json")),
+                "{mark}: {err:?}"
+            );
+
+            let keys = ".bitfort/environments/development/keys.json";
+            run_git(dir.path(), &["update-index", undo, "--", keys]);
+            project.verify_roster("development").unwrap();
         }
     }
 

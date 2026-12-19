@@ -436,16 +436,22 @@ pub fn read_blobs(repo_dir: &Path, ids: &[String]) -> Result<Vec<Vec<u8>>> {
 /// They are found on disk, never through git's record of its submodules, which compares names
 /// byte for byte: a submodule checked out under another spelling of its name (by case, on a
 /// disk that ignores case, or in another Unicode form) had no superproject. A work tree whose
-/// `.git` is a file - a submodule as git checks it out - is held by the nearest folder above it
-/// that has a `.git`; one whose `.git` is a folder is a repository of its own, and the walk ends
-/// there. So does a linked worktree (`git worktree add`), whose `.git` is a file too: the work
-/// tree that holds it is another checkout of the same repository, on a branch of its own, and
-/// the history this one reads is its own. Git is asked from the folder that holds each `.git`, so it reads that one first, and
-/// one it will not read is an error, never a repository fewer.
+/// `.git` is a file is a submodule as git checks it out when its git directory lies in the
+/// `modules` folder of the repository that holds it, the nearest folder above it that has a
+/// `.git`; the walk goes on there. It ends at a repository whose `.git` is a folder, at a
+/// linked worktree (`git worktree add`), which is another checkout of the same repository on a
+/// branch of its own, and at a `.git` file that is neither: a repository kept elsewhere
+/// (`git init --separate-git-dir`) is a repository of its own, whatever surrounds it. Git is
+/// asked from the folder that holds a submodule's `.git`, so it reads that one first, and one it
+/// will not read is an error, never a repository fewer.
 pub fn superproject_roots(repo_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut roots = Vec::new();
     let mut inner = repo_dir;
-    while inner.join(".git").is_file() && !is_linked_worktree(inner)? {
+    while inner.join(".git").is_file() {
+        let (git_dir, common_dir) = git_dirs(inner)?;
+        if git_dir != common_dir {
+            break;
+        }
         let Some(outer) = inner
             .ancestors()
             .skip(1)
@@ -453,6 +459,9 @@ pub fn superproject_roots(repo_dir: &Path) -> Result<Vec<PathBuf>> {
         else {
             break;
         };
+        if !keeps_submodule(outer, &git_dir) {
+            break;
+        }
         roots.push(repo_root(outer).ok_or_else(|| {
             Error::Git(format!(
                 "git will not read the repository at {}, so rollback protection cannot run",
@@ -464,9 +473,9 @@ pub fn superproject_roots(repo_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(roots)
 }
 
-/// Whether the work tree at `dir` is a linked worktree: its git directory is not the common one
-/// that its repository shares with the main work tree. A submodule's are the same.
-fn is_linked_worktree(dir: &Path) -> Result<bool> {
+/// The git directory of the work tree at `dir`, and the common one that its repository shares
+/// with the main work tree; they differ in a linked worktree. Both are absolute and resolved.
+fn git_dirs(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     let out = git_checked(
         dir,
         &["rev-parse", "--git-dir", "--git-common-dir"],
@@ -490,7 +499,33 @@ fn is_linked_worktree(dir: &Path) -> Result<bool> {
             "git rev-parse wrote an answer this build cannot read".into(),
         ));
     };
-    Ok(resolve(git_dir)? != resolve(common)?)
+    Ok((resolve(git_dir)?, resolve(common)?))
+}
+
+/// Whether `git_dir` lies in the `modules` folder of the repository whose work tree is `outer`:
+/// its git directory, or the common one when `outer` is a linked worktree. Read from the files
+/// git keeps, without asking git, so a `.git` that git will not read holds nothing.
+fn keeps_submodule(outer: &Path, git_dir: &Path) -> bool {
+    let dot_git = outer.join(".git");
+    let own = if dot_git.is_dir() {
+        Some(dot_git)
+    } else {
+        std::fs::read_to_string(&dot_git).ok().and_then(|text| {
+            text.trim()
+                .strip_prefix("gitdir:")
+                .map(|p| outer.join(p.trim()))
+        })
+    };
+    let Some(own) = own.and_then(|dir| dir.canonicalize().ok()) else {
+        return false;
+    };
+    let common = std::fs::read_to_string(own.join("commondir"))
+        .ok()
+        .and_then(|text| own.join(text.trim()).canonicalize().ok());
+    [Some(own), common]
+        .into_iter()
+        .flatten()
+        .any(|dir| git_dir.starts_with(dir.join("modules")))
 }
 
 /// The remote's default branch (`origin/HEAD`, which `git clone` sets), else a local `main`, else
@@ -844,6 +879,10 @@ pub struct IndexEntry {
     pub id: String,
     /// 0 for a file, 1 to 3 for a side of a merge conflict.
     pub stage: u8,
+    /// Marked with `git update-index --assume-unchanged`: git does not look at the file.
+    pub assume_unchanged: bool,
+    /// Marked with `git update-index --skip-worktree`: git does not look at the file.
+    pub skip_worktree: bool,
     /// Relative to the directory git ran in, as git wrote it (bytes: it need not be UTF-8).
     pub path: Vec<u8>,
 }
@@ -853,25 +892,28 @@ pub struct IndexEntry {
 pub fn index_entries(dir: &Path, pathspec: &str) -> Result<Vec<IndexEntry>> {
     let out = git_checked(
         dir,
-        &["ls-files", "-z", "--stage", "--", pathspec],
+        &["ls-files", "-z", "--stage", "-v", "--", pathspec],
         "git ls-files",
     )?;
     let malformed = || Error::Git("git ls-files wrote a record this build cannot read".into());
     out.split(|&b| b == 0)
         .filter(|record| !record.is_empty())
         .map(|record| {
-            // `<mode> <id> <stage>\t<path>`
+            // `<tag> <mode> <id> <stage>\t<path>`; the tag is lowercase for a file marked
+            // assume-unchanged, and `S` for one marked skip-worktree.
             let tab = record
                 .iter()
                 .position(|&b| b == b'\t')
                 .ok_or_else(malformed)?;
             let meta = std::str::from_utf8(&record[..tab]).map_err(|_| malformed())?;
-            let [_, id, stage] = meta.split(' ').collect::<Vec<_>>()[..] else {
+            let [tag, _, id, stage] = meta.split(' ').collect::<Vec<_>>()[..] else {
                 return Err(malformed());
             };
             Ok(IndexEntry {
                 id: id.to_string(),
                 stage: stage.parse().map_err(|_| malformed())?,
+                assume_unchanged: tag.chars().all(|c| c.is_ascii_lowercase()),
+                skip_worktree: tag.eq_ignore_ascii_case("s"),
                 path: record[tab + 1..].to_vec(),
             })
         })
@@ -1680,6 +1722,8 @@ mod tests {
             [IndexEntry {
                 id: staged_id(repo.path(), "Dir/a b.txt"),
                 stage: 0,
+                assume_unchanged: false,
+                skip_worktree: false,
                 path: b"Dir/a b.txt".to_vec()
             }]
         );

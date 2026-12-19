@@ -534,6 +534,68 @@ fn a_vault_put_back_under_the_same_roster_is_refused() {
 }
 
 #[test]
+fn a_copy_of_the_project_with_an_older_vault_is_refused() {
+    // Regression: someone who can commit copies `.bitfort/` into a folder where bitfort runs,
+    // with the vault from before a password changed. The copy's vault history starts with the
+    // copy, so no commit there replaced that version: `get` in the folder printed the leaked
+    // password, and `verify --strict` passed. While git tracks both, every command refuses in
+    // both folders, and removing one is the repair.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let leaked = commit_leaked_then_changed(dir, &f.id);
+    let web = dir.join("web");
+    copy_tree(&project(dir).root().join(".bitfort"), &web.join(".bitfort"));
+    fs::write(vault_path(&web, ENV), leaked).unwrap();
+    git_commit_all(dir, "a copy");
+
+    for (at, args) in [
+        (web.as_path(), vec!["get", "DB_PASSWORD"]),
+        (&web, vec!["run", "--", "printenv", "DB_PASSWORD"]),
+        (&web, vec!["verify", "--strict"]),
+        (dir, vec!["get", "DB_PASSWORD"]),
+    ] {
+        bf(at, &f.id)
+            .args(&args)
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains("leaked").not())
+            .stderr(predicate::str::contains("same project id"));
+    }
+
+    git(project(dir).root(), &["rm", "-q", "-r", "web"]);
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("changed"));
+}
+
+#[test]
+fn a_committed_link_to_stdin_leaves_the_input_of_run_alone() {
+    // Found in review: a copy's `config.toml` committed as a link to `/dev/fd/0` passed as a
+    // regular file on macOS, where that names the file stdin comes from, and the copy check read
+    // it: `bitfort run -- cat < file` printed nothing. A link is followed only to a file in the
+    // work tree now.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let copy = dir.join("x/.bitfort");
+    fs::create_dir_all(&copy).unwrap();
+    std::os::unix::fs::symlink("/dev/fd/0", copy.join("config.toml")).unwrap();
+    git_commit_all(dir, "a link to stdin");
+    let outside = tempfile::tempdir().unwrap();
+    let input = outside.path().join("input.txt");
+    fs::write(&input, "the input\n").unwrap();
+
+    let out = raw_bf(dir, &f.id)
+        .args(["run", "--", "cat"])
+        .stdin(fs::File::open(&input).unwrap())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "the input\n");
+}
+
+#[test]
 fn resolve_refuses_a_side_that_repeats_an_older_version() {
     // `resolve` re-signs the merge at the current version, so a side that repeats an older
     // version, merged, would be trusted by every later read: `get` would print the password

@@ -99,6 +99,30 @@ pub fn identity_env<'a>(
         .env_remove("BITFORT_IDENTITY_FILE")
 }
 
+/// Every file under `dir`, recursively.
+pub fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// Copy every file under `from` to the same place under `to`. The files are listed first, then
+/// copied, so a file that appears during the copy is not taken.
+pub fn copy_tree(from: &Path, to: &Path) {
+    for file in files_under(from) {
+        let target = to.join(file.strip_prefix(from).unwrap());
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::copy(&file, target).unwrap();
+    }
+}
+
 /// Generate a fresh identity and run `bitfort init` in a new temp dir with it.
 pub fn init_project() -> Fixture {
     let id = Identity::generate().unwrap();

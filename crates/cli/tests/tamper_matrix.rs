@@ -433,6 +433,17 @@ fn tampers() -> Vec<Tamper> {
             },
         },
         Tamper {
+            // Whoever runs bitfort in the subfolder gets a project whose vault history starts
+            // with the copy. Both folders refuse.
+            name: ".bitfort copied into a subfolder",
+            hits: Roster,
+            apply: |dir, _| {
+                let root = project(dir).root().to_path_buf();
+                copy_tree(&root.join(".bitfort"), &root.join("sub/.bitfort"));
+                git(&root, &["add", "sub"]);
+            },
+        },
+        Tamper {
             name: "vault.enc byte altered",
             hits: RosterAndVault,
             apply: |dir, _| {
@@ -670,20 +681,6 @@ fn restore_v1(dir: &Path, path: &Path) {
     git(project.root(), &["checkout", "-q", "v1", "--", relative]);
 }
 
-/// Every file under `dir`, recursively.
-fn files_under(dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    for entry in fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            files.extend(files_under(&path));
-        } else {
-            files.push(path);
-        }
-    }
-    files
-}
-
 /// `copy_project` lists the files of a repository and then copies each one, so no process
 /// may still change the repository after the git command that made it returns.
 #[test]
@@ -703,11 +700,7 @@ fn a_test_git_commit_starts_no_background_process() {
 /// A copy of the project at `from`, its git repository included.
 fn copy_project(from: &Path) -> TempDir {
     let to = tempfile::tempdir().unwrap();
-    for file in files_under(from) {
-        let target = to.path().join(file.strip_prefix(from).unwrap());
-        fs::create_dir_all(target.parent().unwrap()).unwrap();
-        fs::copy(&file, target).unwrap();
-    }
+    copy_tree(from, to.path());
     to
 }
 

@@ -835,7 +835,7 @@ fn git_tracks_file(root: &Path, dir: &Path, path: &Path) -> Result<bool> {
     let mut same_folder = BTreeMap::new();
     // Every entry of the work tree, relative to `root`.
     for name in bitfort_core::git::tracked(root, &[])? {
-        let entry = root.join(path_from_bytes(&name));
+        let entry = root.join(bitfort_core::git::path_from_bytes(&name));
         let Some(parent) = entry.parent() else {
             continue;
         };
@@ -888,17 +888,6 @@ type FileId = std::path::PathBuf;
 #[cfg(not(unix))]
 fn file_id(path: &Path) -> std::io::Result<FileId> {
     std::fs::canonicalize(path)
-}
-
-#[cfg(unix)]
-fn path_from_bytes(name: &[u8]) -> &Path {
-    use std::os::unix::ffi::OsStrExt as _;
-    Path::new(std::ffi::OsStr::from_bytes(name))
-}
-
-#[cfg(not(unix))]
-fn path_from_bytes(name: &[u8]) -> std::path::PathBuf {
-    std::path::PathBuf::from(String::from_utf8_lossy(name).into_owned())
 }
 
 /// `bitfort set KEY[=VALUE]`: add or update one secret (write path). With the value

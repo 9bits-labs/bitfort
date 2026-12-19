@@ -10,6 +10,7 @@ pub mod config;
 pub mod dotenv;
 pub mod error;
 pub mod git;
+mod history;
 pub mod identity;
 pub mod invite;
 pub mod keystore;

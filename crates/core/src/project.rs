@@ -127,6 +127,9 @@ pub struct Verified {
     /// The vault's path relative to the git root as the index spells it, found while the case
     /// spelling was checked. `None` outside a repository or where nothing is tracked yet.
     pub(crate) vault_rel: Option<String>,
+    /// The commit HEAD named when the roster was verified, `None` where the repository has no
+    /// commits or there is none. The vault's history is read from it.
+    pub(crate) head: Option<String>,
 }
 
 /// The `.bitfort` directory name, found by walking up from the working directory.
@@ -200,9 +203,9 @@ struct Staged {
 }
 
 impl Staged {
-    /// Write `contents` to `target`'s staging path and fsync them, at the process umask's
-    /// permissions.
-    fn write(target: &Path, contents: &[u8], seq: u64) -> Result<Self> {
+    /// Write `contents` to `target`'s staging path, at the process umask's permissions, and fsync
+    /// them where `durable` asks for it.
+    fn write(target: &Path, contents: &[u8], seq: u64, durable: bool) -> Result<Self> {
         let tmp = staging_path(target, seq);
         // `create_new`, not `create`: the staging name is predictable, and `create` follows a
         // symlink, so anyone able to write into `.bitfort/` could pre-plant a link and have a
@@ -219,7 +222,7 @@ impl Staged {
             target: target.to_path_buf(),
         };
         f.write_all(contents)
-            .and_then(|()| f.sync_all())
+            .and_then(|()| if durable { f.sync_all() } else { Ok(()) })
             .map_err(|e| Error::file("write", &staged.tmp, e))?;
         Ok(staged)
     }
@@ -312,6 +315,11 @@ fn put_agent_block(path: &Path, read: impl FnOnce() -> AgentRead) -> AgentFile {
     }
 }
 
+/// [`write_atomic`] without the flush to disk, for a file nothing depends on surviving a crash.
+pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> Result<()> {
+    Staged::write(path, contents, next_seq(), false)?.publish()
+}
+
 /// Write `contents` to `path` atomically: stage them, then `rename` over the target.
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     write_atomic_seq(path, contents, next_seq())
@@ -326,7 +334,7 @@ fn staging_path(path: &Path, seq: u64) -> PathBuf {
 
 /// [`write_atomic`] with the sequence number supplied, so a test can pin the staging name.
 fn write_atomic_seq(path: &Path, contents: &[u8], seq: u64) -> Result<()> {
-    Staged::write(path, contents, seq)?.publish()?;
+    Staged::write(path, contents, seq, true)?.publish()?;
     if let Some(dir) = path.parent() {
         sync_dir(dir);
     }
@@ -648,18 +656,12 @@ pub enum MergeBase {
 #[derive(Debug, Clone)]
 pub struct Project {
     root: PathBuf,
-    /// The signed files of every environment in the anti-rollback history, from the one walk
-    /// that read them (see [`Project::committed_signed_files`]).
-    history: OnceLock<CommittedFiles>,
-}
-
-/// What one walk of the anti-rollback history found: every committed `keys.json` and
-/// `chain.json` of every environment, and the commits each repository's walk started from.
-#[derive(Debug, Clone)]
-struct CommittedFiles {
-    tips: Vec<(PathBuf, Vec<String>)>,
-    /// The repository, the path as git spells it, and the blob id.
-    files: Vec<(PathBuf, Vec<u8>, String)>,
+    /// What the anti-rollback walks of each repository found, read once per process and kept
+    /// between runs (see [`crate::history`]).
+    histories: crate::history::Histories,
+    /// The work tree that holds the project and whether its history is shallow, once git has
+    /// found one (see [`Project::located`]).
+    located: OnceLock<(PathBuf, bool)>,
 }
 
 impl Project {
@@ -672,7 +674,8 @@ impl Project {
             if dir.join(DIR_NAME).is_dir() {
                 return Ok(Self {
                     root: dir.to_path_buf(),
-                    history: OnceLock::new(),
+                    histories: Default::default(),
+                    located: OnceLock::new(),
                 });
             }
         }
@@ -699,7 +702,8 @@ impl Project {
         let root = root.canonicalize().unwrap_or(root);
         let project = Self {
             root,
-            history: OnceLock::new(),
+            histories: Default::default(),
+            located: OnceLock::new(),
         };
         // First, because it is the step that can fail on a file the user already had: it
         // refuses a `.gitignore` it cannot read as UTF-8, which one Latin-1 comment is enough
@@ -999,17 +1003,20 @@ impl Project {
                 &self.chain_path(env),
                 pretty_json(&chain)?.as_bytes(),
                 next_seq(),
+                true,
             )?);
         }
         staged.push(Staged::write(
             &self.roster_path(env),
             pretty_json(next)?.as_bytes(),
             next_seq(),
+            true,
         )?);
         staged.push(Staged::write(
             &self.vault_path(env),
             armored.as_bytes(),
             next_seq(),
+            true,
         )?);
 
         // The directory is fsynced whatever the loop does: a rename that already landed has to
@@ -1145,9 +1152,14 @@ impl Project {
         let root = self
             .git_root()?
             .ok_or_else(|| Error::Git("git reported a work tree but no root".into()))?;
-        let rel = self.history_rel(&root, env, verified)?;
-        let history = git::path_history(&root, &rel, &[], crate::vault::version)?;
-        Ok(git::replaced_by(&history, &version))
+        let rel = self.history_rel(&root, env, verified.vault_rel.as_deref())?;
+        let head = verified
+            .head
+            .as_deref()
+            .ok_or_else(|| Error::Git("git reported history but no HEAD".into()))?;
+        let history = self.histories.vault_history(&root, head, &rel);
+        self.histories.flush();
+        Ok(git::replaced_by(&history?, &version))
     }
 
     /// The path of this environment's `vault.enc` relative to the git root, as git spells it,
@@ -1189,9 +1201,9 @@ impl Project {
 
     /// The vault's path relative to the git root for reading its history: as the index spells
     /// it, else as built from the project path, which is as good where nothing is tracked.
-    fn history_rel(&self, root: &Path, env: &str, verified: &Verified) -> Result<String> {
-        match &verified.vault_rel {
-            Some(rel) => Ok(rel.clone()),
+    fn history_rel(&self, root: &Path, env: &str, vault_rel: Option<&str>) -> Result<String> {
+        match vault_rel {
+            Some(rel) => Ok(rel.to_string()),
             None => relativize_under_root(root, &self.vault_path(env)),
         }
     }
@@ -1224,7 +1236,7 @@ impl Project {
         let Some(root) = self.git_root()? else {
             return Ok(VaultConflict::NoRepository);
         };
-        let rel = self.history_rel(&root, env, verified)?;
+        let rel = self.history_rel(&root, env, verified.vault_rel.as_deref())?;
         let [base, ours, theirs] = git::unmerged_stages(&root, &rel)?;
 
         // Two versions is the only shape that can be merged. Everything else is reported as
@@ -1255,8 +1267,9 @@ impl Project {
         // file on disk gets. History is that of HEAD and of the other commit being merged,
         // which holds the change that replaced a side that came from a branch that never saw it.
         let (ours_replaced_by, theirs_replaced_by) = if verified.guard.can_witness_replays() {
-            let heads = git::in_progress_heads(&root)?;
-            let history = git::path_history(&root, &rel, &heads, crate::vault::version)?;
+            let mut from: Vec<String> = verified.head.iter().cloned().collect();
+            from.extend(git::in_progress_heads(&root)?);
+            let history = git::path_history(&root, &rel, &from, crate::vault::version)?;
             let replaced = |side: &Vault| {
                 side.version()
                     .and_then(|version| git::replaced_by(&history, &version))
@@ -1317,7 +1330,29 @@ impl Project {
     ///
     /// A `.git` that git will not read, as [`git::repo_root`] reports it.
     fn git_root(&self) -> Result<Option<PathBuf>> {
-        Ok(git::repo_root(&self.root)?.map(|root| root.canonicalize().unwrap_or(root)))
+        Ok(self
+            .located()?
+            .map(|(root, _)| root.canonicalize().unwrap_or(root)))
+    }
+
+    /// [`git::repo_state`] of the repository that holds the project, from the one [`Self::located`]
+    /// keeps.
+    fn repo_state(&self) -> Result<git::RepoState> {
+        git::state_at(self.located()?)
+    }
+
+    /// [`git::locate`] for the project folder, asked once per process: every check that reads the
+    /// repository asked again, a git process apiece. Only a repository found is kept, since
+    /// `init` can create one later in the same process, and a refusal is asked again.
+    fn located(&self) -> Result<Option<(PathBuf, bool)>> {
+        if let Some(found) = self.located.get() {
+            return Ok(Some(found.clone()));
+        }
+        let found = git::locate(&self.root)?;
+        if let Some(found) = &found {
+            let _ = self.located.set(found.clone());
+        }
+        Ok(found)
     }
 
     /// Whether the project sits inside a git work tree. Used by the `init` wizard to decide
@@ -1527,41 +1562,31 @@ impl Project {
         Ok(HookInstall::Installed(hook))
     }
 
-    /// Every committed `keys.json` and `chain.json` of every environment in `repositories`,
-    /// from one history walk in each, kept for the rest of the process while HEAD and the
-    /// default branch stay where they were. A pattern that can match any path lets git skip no
-    /// commit, so each walk reads all of history, and `status` and `env list` verify every
+    /// Every committed `keys.json` and `chain.json` of every environment in the repositories of
+    /// `tips` (each with the commits its history is read from), from one history walk in each,
+    /// kept for later runs ([`crate::history`]). A pattern that can match any path lets git skip
+    /// no commit, so each walk reads all of history, and `status` and `env list` verify every
     /// environment: one walk serves them all.
     fn committed_signed_files(
         &self,
-        repositories: &[PathBuf],
+        tips: &[(PathBuf, Vec<String>)],
     ) -> Result<Vec<(PathBuf, Vec<u8>, String)>> {
-        let tips = repositories
-            .iter()
-            .map(|repository| Ok((repository.clone(), git::history_tips(repository)?)))
-            .collect::<Result<Vec<_>>>()?;
-        if let Some(found) = self.history.get() {
-            if found.tips == tips {
-                return Ok(found.files.clone());
-            }
-        }
         // Any name three folders below a `.bitfort`: which of them are this environment's files
         // is decided by what the disk folds them to (see [`signed_name`]), not by a pattern.
         let pattern = format!(":(top,glob,icase)**/{DIR_NAME}/*/*/*");
         let mut files = Vec::new();
-        for (repository, from) in &tips {
-            for (path, id) in git::committed_files(repository, from, &pattern)? {
-                if signed_name(&path).is_some() {
-                    files.push((repository.clone(), path, id));
-                }
-            }
+        for (repository, from) in tips {
+            let found = self
+                .histories
+                .signed_files(repository, from, &pattern, |path| {
+                    signed_name(path).is_some()
+                })?;
+            files.extend(
+                found
+                    .into_iter()
+                    .map(|(path, id)| (repository.clone(), path, id)),
+            );
         }
-        // Only the first walk is kept: the tips move only when this process commits, and the
-        // walk after that is not worth keeping for the little that runs after it.
-        let _ = self.history.set(CommittedFiles {
-            tips,
-            files: files.clone(),
-        });
         Ok(files)
     }
 
@@ -1588,6 +1613,7 @@ impl Project {
     ///   after `current`. A forged one cannot carry that signature, so the denial of service
     ///   above stays closed.
     ///
+    /// `own` is the state of the repository that holds the project ([`Self::repo_state`]), and
     /// `outers` are the repositories that hold `root` as a submodule
     /// ([`git::superproject_roots`]).
     fn rollback_guard(
@@ -1596,12 +1622,12 @@ impl Project {
         current: &Roster,
         config: &Config,
         root: Option<&Path>,
+        own: &git::RepoState,
         outers: &[PathBuf],
     ) -> Result<RollbackGuard> {
-        let own = git::repo_state(&self.root)?;
-        if own == git::RepoState::Outside {
+        let Some(tips) = own.tips() else {
             return Ok(RollbackGuard::NoRepository);
-        }
+        };
         // Confirmed inside a repo, so a missing root is anomalous: an error, never a pass, which
         // would silently open a rollback hole.
         let root = root
@@ -1614,14 +1640,15 @@ impl Project {
         // out. A shallow repository is read too: what its history holds is real, so a downgrade
         // it shows is one.
         let mut shallow = matches!(own, git::RepoState::Shallow { .. });
-        let mut repositories = vec![root.clone()];
+        let mut repositories = vec![(root.clone(), tips.all())];
         for outer in outers {
             match git::repo_state(outer)? {
                 // No commits yet: no history that could have held the project.
                 git::RepoState::Outside => {}
-                state => {
-                    shallow |= matches!(state, git::RepoState::Shallow { .. });
-                    repositories.push(outer.clone());
+                git::RepoState::Full { tips, .. } => repositories.push((outer.clone(), tips.all())),
+                git::RepoState::Shallow { tips, .. } => {
+                    shallow = true;
+                    repositories.push((outer.clone(), tips.all()));
                 }
             }
         }
@@ -1629,7 +1656,7 @@ impl Project {
         // This environment's committed `file`s, read by id from the repository that holds each.
         let committed = |file: &str| -> Result<Vec<Vec<u8>>> {
             let mut blobs = Vec::new();
-            for repository in &repositories {
+            for (repository, _) in &repositories {
                 let mut seen = HashSet::new();
                 let ids: Vec<String> = files
                     .iter()
@@ -1639,7 +1666,7 @@ impl Project {
                     .map(|(_, _, id)| id.clone())
                     .filter(|id| seen.insert(id.clone()))
                     .collect();
-                blobs.extend(git::read_blobs(repository, &ids)?);
+                blobs.extend(self.histories.blobs(repository, &ids)?);
             }
             Ok(blobs)
         };
@@ -2120,6 +2147,22 @@ impl Project {
     /// could supply one. Callers refuse on `Err`; `--strict` additionally refuses a guard
     /// that is not enforced (docs/SPEC.md §4.3, §5.5).
     pub fn verify_roster(&self, env: &str) -> Result<Verified> {
+        let verified = self.verify(env, false);
+        self.histories.flush();
+        verified
+    }
+
+    /// [`Self::verify_roster`] for a command that goes on to read the vault: the vault's history,
+    /// which does not depend on the roster, is read at the same time as the roster's, and
+    /// [`Self::vault_replaced_by`] finds it kept.
+    pub fn verify_roster_for_vault(&self, env: &str) -> Result<Verified> {
+        let verified = self.verify(env, true);
+        self.histories.flush();
+        verified
+    }
+
+    /// [`Self::verify_roster`], reading the vault's history too where `with_vault` asks for it.
+    fn verify(&self, env: &str, with_vault: bool) -> Result<Verified> {
         let root = self.git_root()?;
         let index = self.indexed_files(root.as_deref())?;
         self.refuse_redirected_paths(env, root.as_deref(), &index)?;
@@ -2138,7 +2181,26 @@ impl Project {
         let roster = self.load_roster(env)?;
         let chain = self.load_chain(env)?;
 
-        let guard = self.rollback_guard(env, &roster, &config, root.as_deref(), &outers)?;
+        let own = self.repo_state()?;
+        let head = own.tips().map(|tips| tips.head.clone());
+        // Only a full history serves the replay check. A failure here is left for that check to
+        // report.
+        let vault_walk = match (with_vault, &own, &root, &head) {
+            (true, git::RepoState::Full { .. }, Some(root), Some(head)) => Some((
+                root,
+                head,
+                self.history_rel(root, env, vault_rel.as_deref())?,
+            )),
+            _ => None,
+        };
+        let guard = std::thread::scope(|scope| {
+            if let Some((root, head, rel)) = &vault_walk {
+                scope.spawn(move || {
+                    let _ = self.histories.vault_history(root, head, rel);
+                });
+            }
+            self.rollback_guard(env, &roster, &config, root.as_deref(), &own, &outers)
+        })?;
         chain.verify(
             &roster,
             &config.trust_anchor_fingerprint,
@@ -2151,6 +2213,7 @@ impl Project {
             chain,
             guard,
             vault_rel,
+            head,
         })
     }
 }
@@ -2165,7 +2228,8 @@ mod tests {
     fn at(dir: &Path) -> Project {
         Project {
             root: dir.to_path_buf(),
-            history: OnceLock::new(),
+            histories: Default::default(),
+            located: OnceLock::new(),
         }
     }
 
@@ -5067,6 +5131,7 @@ mod tests {
             chain: Chain::new(),
             guard: RollbackGuard::NoRepository,
             vault_rel: None,
+            head: None,
         };
         let base = merge_base(
             Some(armored.into_bytes()),

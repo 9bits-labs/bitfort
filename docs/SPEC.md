@@ -345,7 +345,24 @@ can provide.
   Each roster is read by its object id, never by its path, since a committed path git cannot be
   asked about by name (one with a newline in it) failed every command for good. A deletion and a
   submodule entry are not rosters and are skipped; a roster blob the history names and the clone
-  cannot read (a partial clone that cannot fetch it) is an error, not a lower ceiling.
+  cannot read (a partial clone that cannot fetch it) is an error, not a lower ceiling. What the
+  walks find is kept in the repository's git directory (`bitfort/history`), because reading every
+  path of a long history is slow (12 s for 83,000 commits) and what a walk finds depends only on the
+  commits it starts from, the `shallow` file and `info/grafts`: a later run with the same ones
+  reads the kept result, and one whose tips moved walks only the commits that are new to it and
+  drops the files of commits the tips no longer reach. The vault's history (§4.4) is kept the same
+  way, walked from the commit HEAD named when the run began, never from `HEAD` itself, which a
+  checkout can move during the walk; it is read again unless HEAD moved on to a commit whose
+  history holds the old one and git lists no commit between them as changing the vault. Every
+  commit between them then holds the old HEAD's file, so a listing from the new HEAD differs at
+  most by such commits, which change no answer. A record that does not read back with its SHA-256
+  is ignored, one larger than 16 MiB is not written (anyone who can push can commit files at as
+  many paths as they like), and where the git directory cannot be written each run walks, as
+  before.
+  The git directory is the one place a commit or a push cannot write, and whoever can write it can
+  already make git run any command through `.git/config`. A first walk of a long history is cut
+  into ranges along HEAD's first-parent line, read several at a time; git decides for each commit
+  from that commit and its parents, so the ranges find what one walk finds.
 - **`env` must match** the directory the roster lives in (`environments/<env>/keys.json`); a
   mismatch is rejected (prevents copying a dev roster over prod). **`project_id` must match**
   `config.toml`.

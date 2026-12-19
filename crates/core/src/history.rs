@@ -1,0 +1,974 @@
+//! What the anti-rollback walks of git history found, kept between runs.
+//!
+//! Every command that reads a roster or a vault walks git history (docs/SPEC.md §4.3, §4.4), and
+//! the walk of every path a roster can be committed at grows with the whole history: 12 s for a
+//! repository of 83,000 commits. What a walk finds depends on nothing but the commits it starts
+//! from and what git reads as their history, which only the shallow boundary and the grafts file
+//! change, and a commit never changes. So the result of each walk is kept in the repository's git
+//! directory under exactly those inputs: a later run with the same ones reads it instead of
+//! walking, and one whose tips moved walks only the commits that are new to it.
+//!
+//! The file is an optimization only. One that does not read back as this build wrote it is
+//! ignored and written again, a failed write is skipped, and a repository whose git directory
+//! cannot be found or written is walked once per process, as before.
+//!
+//! It lives in the git directory, which a commit or a push cannot write: what an attacker with
+//! write access to the repository can change is history, which the walks read. Whoever can write
+//! the git directory can already make git run any command, through `.git/config`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::{Error, Result};
+use crate::git::{self, Held, Revision, Written};
+use crate::identity::B64;
+
+/// Changed whenever what a saved walk means changes, so a file from another build is not read
+/// as this one's.
+const FORMAT: u32 = 1;
+
+/// The largest record kept on disk. Anyone who can push can commit as many files as they like at
+/// paths the walk reads; a record that large would cost more to read back than the walk, so that
+/// history is walked once per process instead, as before.
+const MAX_RECORD: usize = 16 << 20;
+
+/// Everything kept for one repository.
+#[derive(Debug, Serialize, Deserialize)]
+struct Saved {
+    format: u32,
+    /// The SHA-256 of the repository's `shallow` file and of its `info/grafts`, each empty when
+    /// the file is absent: either one changes which commits git reads as history.
+    shallow: String,
+    grafts: String,
+    /// The walk of every path the signed-file pattern matches.
+    signed: Option<Signed>,
+    /// The content of each roster or chain blob read so far, base64, by blob id. An id names its
+    /// content, so the kept bytes are the blob.
+    blobs: BTreeMap<String, String>,
+    /// The history of each vault read so far.
+    vaults: Vec<Vault>,
+}
+
+impl Saved {
+    fn empty(shallow: &str, grafts: &str) -> Self {
+        Self {
+            format: FORMAT,
+            shallow: shallow.to_string(),
+            grafts: grafts.to_string(),
+            signed: None,
+            blobs: BTreeMap::new(),
+            vaults: Vec::new(),
+        }
+    }
+}
+
+/// One walk of every path `pattern` matches.
+#[derive(Debug, Serialize, Deserialize)]
+struct Signed {
+    pattern: String,
+    /// Commits whose whole history the walk has read.
+    tips: Vec<String>,
+    /// The files kept from what [`git::written_files`] found in that history: commit, path (hex),
+    /// blob id.
+    written: Vec<(String, String, String)>,
+}
+
+/// One vault's history, as [`git::path_history`] lists it from `head`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Vault {
+    path: String,
+    head: String,
+    /// Each revision: commit, parents, and the version it holds (hex), or none.
+    revisions: Vec<(String, Vec<String>, Option<String>)>,
+}
+
+/// Where one repository keeps what its walks found, and the inputs besides the tips that decide
+/// what a walk finds.
+#[derive(Debug)]
+struct Store {
+    file: PathBuf,
+    /// The repository's `shallow` file and `info/grafts`, and their digests when it was opened.
+    inputs: [PathBuf; 2],
+    shallow: String,
+    grafts: String,
+}
+
+impl Store {
+    /// The store of the work tree at `repo_dir`, or `None` when its git directory or one of the
+    /// files that shape its history cannot be read.
+    fn open(repo_dir: &Path) -> Option<Self> {
+        let (git_dir, common) = git::git_dirs_on_disk(repo_dir)?;
+        let inputs = [common.join("shallow"), common.join("info").join("grafts")];
+        Some(Self {
+            file: git_dir.join("bitfort").join("history"),
+            shallow: digest_of(&inputs[0])?,
+            grafts: digest_of(&inputs[1])?,
+            inputs,
+        })
+    }
+
+    /// Whether the shallow boundary and the grafts are what they were when the store was opened:
+    /// a `git fetch --unshallow` during a walk would have the walk of the cut history kept under
+    /// the key of the whole one.
+    fn inputs_unchanged(&self) -> bool {
+        digest_of(&self.inputs[0]).as_ref() == Some(&self.shallow)
+            && digest_of(&self.inputs[1]).as_ref() == Some(&self.grafts)
+    }
+
+    /// What is kept, or an empty record when the file is missing, does not read back as this
+    /// build wrote it, or was written for other history inputs.
+    fn load(&self) -> Saved {
+        std::fs::read(&self.file)
+            .ok()
+            .and_then(|bytes| {
+                let (digest, body) = bytes.split_at(bytes.iter().position(|&b| b == b'\n')?);
+                let body = &body[1..];
+                (hex::encode(Sha256::digest(body)).as_bytes() == digest).then_some(())?;
+                serde_json::from_slice::<Saved>(body).ok()
+            })
+            .filter(|saved| {
+                saved.format == FORMAT
+                    && saved.shallow == self.shallow
+                    && saved.grafts == self.grafts
+            })
+            .unwrap_or_else(|| Saved::empty(&self.shallow, &self.grafts))
+    }
+
+    /// Keep `saved`, the SHA-256 of the record first, so a file that changed outside this module
+    /// is not read back. Skipped when it cannot be written or is larger than [`MAX_RECORD`].
+    fn save(&self, saved: &Saved) {
+        let Ok(body) = serde_json::to_vec(saved) else {
+            return;
+        };
+        if body.len() > MAX_RECORD {
+            return;
+        }
+        let mut bytes = hex::encode(Sha256::digest(&body)).into_bytes();
+        bytes.push(b'\n');
+        bytes.extend(body);
+        if let Some(dir) = self.file.parent() {
+            if std::fs::create_dir_all(dir).is_ok() {
+                let _ = crate::project::replace_file(&self.file, &bytes);
+            }
+        }
+    }
+}
+
+/// The SHA-256 of the file at `path`, empty when there is none, `None` when it cannot be read.
+fn digest_of(path: &Path) -> Option<String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(hex::encode(Sha256::digest(bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    }
+}
+
+/// What one repository's walks found, read once, and whether this process changed it.
+#[derive(Debug)]
+struct Kept {
+    store: Option<Store>,
+    saved: Saved,
+    changed: bool,
+}
+
+impl Kept {
+    fn open(repo_dir: &Path) -> Self {
+        let store = Store::open(repo_dir);
+        let saved = store
+            .as_ref()
+            .map_or_else(|| Saved::empty("", ""), Store::load);
+        Self {
+            store,
+            saved,
+            changed: false,
+        }
+    }
+}
+
+/// What the walks of each repository a project reads have found: read from the git directory
+/// once per process, changed in memory, and written back by [`Histories::flush`]. The lock is
+/// held while a record is read or changed, never while git walks, so the roster's walk and the
+/// vault's run at the same time. Clones share the records.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Histories(Arc<Mutex<HashMap<PathBuf, Kept>>>);
+
+impl Histories {
+    /// Run `use_kept` on the record of the repository at `repo_dir`, read on first use.
+    fn with<T>(&self, repo_dir: &Path, use_kept: impl FnOnce(&mut Kept) -> T) -> T {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        use_kept(
+            all.entry(repo_dir.to_path_buf())
+                .or_insert_with(|| Kept::open(repo_dir)),
+        )
+    }
+
+    /// Write each record this process changed, holding only the blobs its walk still names, and
+    /// none whose shallow boundary or grafts changed since it was read.
+    pub(crate) fn flush(&self) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for kept in all.values_mut().filter(|kept| kept.changed) {
+            let named: std::collections::HashSet<&String> = kept
+                .saved
+                .signed
+                .iter()
+                .flat_map(|signed| signed.written.iter().map(|(_, _, id)| id))
+                .collect();
+            let blobs = std::mem::take(&mut kept.saved.blobs);
+            kept.saved.blobs = blobs
+                .into_iter()
+                .filter(|(id, _)| named.contains(id))
+                .collect();
+            if let Some(store) = kept.store.as_ref().filter(|store| store.inputs_unchanged()) {
+                store.save(&kept.saved);
+            }
+            kept.changed = false;
+        }
+    }
+
+    /// [`git::committed_files`] limited to the paths `keep` accepts: every such file a commit in
+    /// the history of `tips` wrote at a path `pattern` matches, each once. Kept from the walk made
+    /// for the same tips; when the tips moved, only the commits new to the walk are read, and the
+    /// files of commits the tips no longer reach are dropped.
+    pub(crate) fn signed_files(
+        &self,
+        repo_dir: &Path,
+        tips: &[String],
+        pattern: &str,
+        keep: impl Fn(&[u8]) -> bool,
+    ) -> Result<Vec<(Vec<u8>, String)>> {
+        let prior = self.with(repo_dir, |kept| {
+            let signed = kept.saved.signed.as_ref()?;
+            (signed.pattern == pattern)
+                .then(|| Some((decode_written(&signed.written)?, signed.tips.clone())))?
+        });
+        let written = match prior {
+            Some((written, walked)) if same_commits(&walked, tips) => written,
+            prior => {
+                // On any failure in an update the history is read again in full, which is what
+                // the first walk does.
+                let updated = prior.map(|(written, walked)| {
+                    moved_on(repo_dir, written, &walked, tips, pattern, &keep)
+                });
+                let written = match updated {
+                    Some(Ok(written)) => written,
+                    _ => kept_files(git::written_files(repo_dir, tips, &[], pattern)?, &keep),
+                };
+                let signed = encode_signed(pattern, tips, &written);
+                self.with(repo_dir, |kept| {
+                    kept.saved.signed = Some(signed);
+                    kept.changed = true;
+                });
+                written
+            }
+        };
+        Ok(git::distinct_files(written))
+    }
+
+    /// [`git::read_blobs`], with the content of each blob read once kept.
+    pub(crate) fn blobs(&self, repo_dir: &Path, ids: &[String]) -> Result<Vec<Vec<u8>>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut found: HashMap<String, Vec<u8>> = self.with(repo_dir, |kept| {
+            ids.iter()
+                .filter_map(|id| Some((id.clone(), B64.decode(kept.saved.blobs.get(id)?).ok()?)))
+                .collect()
+        });
+        let missing: Vec<String> = ids
+            .iter()
+            .filter(|id| !found.contains_key(id.as_str()))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            let read = git::read_blobs(repo_dir, &missing)?;
+            self.with(repo_dir, |kept| {
+                for (id, bytes) in missing.iter().zip(&read) {
+                    kept.saved.blobs.insert(id.clone(), B64.encode(bytes));
+                }
+                kept.changed = true;
+            });
+            found.extend(missing.into_iter().zip(read));
+        }
+        ids.iter()
+            .map(|id| {
+                found
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| Error::Git("git read fewer blobs than were asked".into()))
+            })
+            .collect()
+    }
+
+    /// [`git::path_history`] of `rel_path` from `head` (HEAD's commit), each file read as a vault
+    /// version. Walked from that commit, not from HEAD, so the listing kept under it is its own
+    /// whatever HEAD names by the time the walk ends. Read again from the record while HEAD stays,
+    /// and also when HEAD moved on to a commit whose history holds the old one and git lists no
+    /// commit between them as changing the file: each such commit then holds the old HEAD's file,
+    /// so a listing from the new HEAD differs at most by commits holding that file, which change
+    /// no answer [`git::replaced_by`] gives.
+    pub(crate) fn vault_history(
+        &self,
+        repo_dir: &Path,
+        head: &str,
+        rel_path: &str,
+    ) -> Result<Vec<Revision<[u8; 32]>>> {
+        let kept = self.with(repo_dir, |kept| {
+            kept.saved
+                .vaults
+                .iter()
+                .find(|vault| vault.path == rel_path)
+                .cloned()
+        });
+        // A failure to tell whether the file changed is read as a change: the history is read
+        // again.
+        let reusable = kept.filter(|kept| {
+            kept.head == head
+                || unchanged_since(repo_dir, &kept.head, head, rel_path).unwrap_or(false)
+        });
+        if let Some(kept) = reusable {
+            if let Some(history) = decode_revisions(&kept.revisions) {
+                if kept.head != head {
+                    // Only the entry read: another thread may have kept one for another HEAD since.
+                    self.with(repo_dir, |record| {
+                        for vault in &mut record.saved.vaults {
+                            if vault.path == rel_path && vault.head == kept.head {
+                                vault.head = head.to_string();
+                                record.changed = true;
+                            }
+                        }
+                    });
+                }
+                return Ok(history);
+            }
+        }
+        let history = git::path_history(
+            repo_dir,
+            rel_path,
+            &[head.to_string()],
+            crate::vault::version,
+        )?;
+        let vault = Vault {
+            path: rel_path.to_string(),
+            head: head.to_string(),
+            revisions: history
+                .iter()
+                .map(|revision| {
+                    let version = match &revision.held {
+                        Held::Version(version) => Some(hex::encode(version)),
+                        Held::Absent => None,
+                    };
+                    (revision.commit.clone(), revision.parents.clone(), version)
+                })
+                .collect(),
+        };
+        self.with(repo_dir, |kept| {
+            kept.saved.vaults.retain(|other| other.path != rel_path);
+            kept.saved.vaults.push(vault);
+            kept.changed = true;
+        });
+        Ok(history)
+    }
+}
+
+/// The files of `written` at paths `keep` accepts.
+fn kept_files(written: Vec<Written>, keep: impl Fn(&[u8]) -> bool) -> Vec<Written> {
+    written
+        .into_iter()
+        .filter(|(_, path, _)| keep(path))
+        .collect()
+}
+
+/// The files of the history of `tips`, from those of the history of `walked`: the ones whose
+/// commit `tips` do not reach are dropped, and the commits that `tips` reach and `walked` does not
+/// are walked. The two never share a commit. A file is kept or found again either way, since the
+/// first commit that held it is in one of the two.
+fn moved_on(
+    repo_dir: &Path,
+    mut written: Vec<Written>,
+    walked: &[String],
+    tips: &[String],
+    pattern: &str,
+    keep: impl Fn(&[u8]) -> bool,
+) -> Result<Vec<Written>> {
+    let dropped = git::commits_between(repo_dir, walked, tips)?;
+    written.retain(|(commit, _, _)| !dropped.contains(commit));
+    written.extend(kept_files(
+        git::written_files(repo_dir, tips, walked, pattern)?,
+        keep,
+    ));
+    Ok(written)
+}
+
+/// Whether `a` and `b` name the same commits, in any order.
+fn same_commits(a: &[String], b: &[String]) -> bool {
+    a.iter().collect::<BTreeSet<_>>() == b.iter().collect::<BTreeSet<_>>()
+}
+
+fn encode_signed(pattern: &str, tips: &[String], written: &[Written]) -> Signed {
+    Signed {
+        pattern: pattern.to_string(),
+        tips: tips.to_vec(),
+        written: written
+            .iter()
+            .map(|(commit, path, id)| (commit.clone(), hex::encode(path), id.clone()))
+            .collect(),
+    }
+}
+
+fn decode_written(written: &[(String, String, String)]) -> Option<Vec<Written>> {
+    written
+        .iter()
+        .map(|(commit, path, id)| Some((commit.clone(), hex::decode(path).ok()?, id.clone())))
+        .collect()
+}
+
+/// Whether HEAD moved from `old` to `new` with nothing at `rel_path` changing on the way: `old` is
+/// in the history of `new`, and git lists no commit that `new` reaches and `old` does not as
+/// changing the file. Each commit on the way from `old` has a parent that git compares it with
+/// (`old` itself, or a commit on the way), so a commit there that holds another file is listed,
+/// a merge that takes the file from a side branch included.
+fn unchanged_since(repo_dir: &Path, old: &str, new: &str, rel_path: &str) -> Result<bool> {
+    Ok(
+        git::all_in_history(repo_dir, &[old.to_string()], &[new.to_string()])?
+            && !git::changed_since(repo_dir, new, old, rel_path)?,
+    )
+}
+
+fn decode_revisions(
+    revisions: &[(String, Vec<String>, Option<String>)],
+) -> Option<Vec<Revision<[u8; 32]>>> {
+    revisions
+        .iter()
+        .map(|(commit, parents, version)| {
+            let held = match version {
+                Some(version) => Held::Version(hex::decode(version).ok()?.try_into().ok()?),
+                None => Held::Absent,
+            };
+            Some(Revision {
+                commit: commit.clone(),
+                parents: parents.clone(),
+                held,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::BTreeSet;
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    const VAULT: &str = ".bitfort/environments/dev/vault.enc";
+    /// The files a random history writes: the vault, the roster, a copy of the roster at another
+    /// path and in another case, and a file no walk reads.
+    const PATHS: [&str; 4] = [
+        VAULT,
+        ".bitfort/environments/dev/keys.json",
+        "copy/.BITFORT/environments/dev/keys.json",
+        "app/readme",
+    ];
+    const PATTERN: &str = ":(top,glob,icase)**/.bitfort/*/*/*";
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// One commit of a random history: how far back its parents are (a second one makes it a
+    /// merge), what it does at each of [`PATHS`] (see [`Spec::file`]), and its date, which is
+    /// random so that nothing may depend on commit dates.
+    #[derive(Debug, Clone)]
+    struct Spec {
+        first: usize,
+        second: Option<usize>,
+        files: [u8; 4],
+        time: u32,
+    }
+
+    impl Spec {
+        /// The version a commit holds at a path, from what it does there: most often what its
+        /// first parent holds, else what its second one holds, no file, or version 0, 1 or 2.
+        fn file(code: u8, first: Option<u8>, second: Option<u8>) -> Option<u8> {
+            match code {
+                0..6 => first,
+                6..8 => second,
+                8 => None,
+                version => Some(version - 9),
+            }
+        }
+    }
+
+    fn histories() -> impl Strategy<Value = Vec<Spec>> {
+        proptest::collection::vec(
+            (
+                any::<usize>(),
+                proptest::option::weighted(0.3, any::<usize>()),
+                (0u8..12, 0u8..12, 0u8..12, 0u8..12),
+                0u32..100_000,
+            ),
+            2..20,
+        )
+        .prop_map(|raw| {
+            raw.into_iter()
+                .map(|(first, second, (a, b, c, d), time)| Spec {
+                    first,
+                    second,
+                    files: [a, b, c, d],
+                    time,
+                })
+                .collect()
+        })
+    }
+
+    /// A repository holding the history `specs` describes, and each commit's id. Each commit's
+    /// parents are earlier commits; the first is a root.
+    fn build(specs: &[Spec]) -> (tempfile::TempDir, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        run_git(repo, &["init", "-q", "-b", "main"]);
+        let mut stream = String::new();
+        let mut held: Vec<[Option<u8>; 4]> = Vec::new();
+        for (i, spec) in specs.iter().enumerate() {
+            stream += &format!(
+                "commit refs/heads/main\nmark :{}\ncommitter t <t@example.com> {} +0000\ndata 1\nc\n",
+                i + 1,
+                1_000_000 + spec.time
+            );
+            let (mut first, mut second) = ([None; 4], [None; 4]);
+            if i > 0 {
+                let one = i - 1 - spec.first % i;
+                stream += &format!("from :{}\n", one + 1);
+                first = held[one];
+                second = first;
+                if let Some(two) = spec.second.map(|back| i - 1 - back % i) {
+                    if two != one {
+                        stream += &format!("merge :{}\n", two + 1);
+                        second = held[two];
+                    }
+                }
+            }
+            let files: [Option<u8>; 4] =
+                std::array::from_fn(|at| Spec::file(spec.files[at], first[at], second[at]));
+            stream += "deleteall\n";
+            for (path, version) in PATHS.iter().zip(files) {
+                if let Some(version) = version {
+                    stream += &format!("M 100644 inline {path}\ndata 2\nv{version}\n");
+                }
+            }
+            held.push(files);
+        }
+        let marks = repo.join("marks");
+        let mut import = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["fast-import", "--quiet"])
+            .arg(format!("--export-marks={}", marks.display()))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        import
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stream.as_bytes())
+            .unwrap();
+        assert!(import.wait().unwrap().success());
+        let mut ids = vec![String::new(); specs.len()];
+        for line in std::fs::read_to_string(&marks).unwrap().lines() {
+            let (mark, id) = line.split_once(' ').unwrap();
+            ids[mark[1..].parse::<usize>().unwrap() - 1] = id.to_string();
+        }
+        (dir, ids)
+    }
+
+    /// Point HEAD (detached) and `main` at the given commits.
+    fn point(repo: &Path, head: &str, main: &str) {
+        run_git(repo, &["update-ref", "--no-deref", "HEAD", head]);
+        run_git(repo, &["update-ref", "refs/heads/main", main]);
+    }
+
+    fn as_set(files: Vec<(Vec<u8>, String)>) -> BTreeSet<(Vec<u8>, String)> {
+        files.into_iter().collect()
+    }
+
+    /// [`Histories::signed_files`] in a new process, as it were: read from the record on disk,
+    /// and written back.
+    fn signed_files(repo: &Path, tips: &[String]) -> Vec<(Vec<u8>, String)> {
+        let histories = Histories::default();
+        let files = histories
+            .signed_files(repo, tips, PATTERN, |_| true)
+            .unwrap();
+        histories.flush();
+        files
+    }
+
+    /// The listing [`git::path_history`] gives for HEAD, as a set, each file as its bytes.
+    fn vault_listing(repo: &Path) -> BTreeSet<(String, Vec<String>, Option<Vec<u8>>)> {
+        git::path_history(repo, VAULT, &["HEAD".to_string()], |blob| {
+            Some(blob.to_vec())
+        })
+        .unwrap()
+        .into_iter()
+        .map(|revision| {
+            let mut parents = revision.parents;
+            parents.sort();
+            let held = match revision.held {
+                Held::Version(bytes) => Some(bytes),
+                Held::Absent => None,
+            };
+            (revision.commit, parents, held)
+        })
+        .collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
+
+        /// Whatever way HEAD and the default branch move - on, back, to another line - the kept
+        /// walk finds exactly what a walk of the whole history finds.
+        #[test]
+        fn the_kept_walk_finds_what_a_full_walk_finds(
+            specs in histories(),
+            moves in proptest::collection::vec((any::<usize>(), any::<usize>()), 1..6),
+        ) {
+            let (dir, ids) = build(&specs);
+            let repo = dir.path();
+            for (step, (head, main)) in moves.iter().enumerate() {
+                point(repo, &ids[head % ids.len()], &ids[main % ids.len()]);
+                let tips = git::history_tips(repo).unwrap();
+                let full = as_set(git::committed_files(repo, &tips, PATTERN).unwrap());
+                let kept = as_set(signed_files(repo, &tips));
+                prop_assert_eq!(kept, full, "move {}", step);
+            }
+        }
+
+        /// A first walk cut into ranges along HEAD's first-parent line finds what one walk finds.
+        #[test]
+        fn a_walk_cut_into_ranges_finds_what_one_walk_finds(
+            specs in histories(),
+            (head, main) in (any::<usize>(), any::<usize>()),
+            parts in 2usize..5,
+        ) {
+            let (dir, ids) = build(&specs);
+            let repo = dir.path();
+            point(repo, &ids[head % ids.len()], &ids[main % ids.len()]);
+            let tips = git::history_tips(repo).unwrap();
+            let spine = run_git(repo, &["rev-list", "--first-parent", &tips[0]]);
+            let spine: Vec<&str> = spine.lines().collect();
+            let files = |ranges: &[(Vec<String>, Vec<String>)]| {
+                git::written_files_in(repo, ranges, PATTERN)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, path, id)| (path, id))
+                    .collect::<BTreeSet<_>>()
+            };
+            let ranges = git::split_ranges(&spine, parts.min(spine.len()), &tips);
+            prop_assert_eq!(files(&ranges), files(&[(tips.clone(), Vec::new())]));
+        }
+
+        /// Wherever [`Histories::vault_history`] reuses a kept listing - HEAD moved on to a commit
+        /// whose history holds the old one, and git lists no commit between them as changing the
+        /// file - [`git::replaced_by`] answers the same for every version from it as from a new
+        /// listing. The two listings can differ, by commits that hold the old HEAD's file.
+        #[test]
+        fn a_vault_history_is_reused_only_where_it_answers_the_same(
+            specs in histories(),
+            picks in proptest::collection::vec((any::<usize>(), any::<usize>()), 1..6),
+        ) {
+            let (dir, ids) = build(&specs);
+            let repo = dir.path();
+            for (new, back) in picks {
+                let new = &ids[new % ids.len()];
+                let history = run_git(repo, &["rev-list", new]);
+                let history: Vec<&str> = history.lines().collect();
+                let old = history[back % history.len()];
+                if !unchanged_since(repo, old, new, VAULT).unwrap() {
+                    continue;
+                }
+                let listing = |head: &str| {
+                    git::path_history(repo, VAULT, &[head.to_string()], |b| Some(b.to_vec()))
+                        .unwrap()
+                };
+                let (before, after) = (listing(old), listing(new));
+                let versions: BTreeSet<Vec<u8>> = before
+                    .iter()
+                    .chain(&after)
+                    .filter_map(|revision| match &revision.held {
+                        Held::Version(version) => Some(version.clone()),
+                        Held::Absent => None,
+                    })
+                    .chain([b"never committed".to_vec()])
+                    .collect();
+                for version in versions {
+                    let answer = |history: &[Revision<Vec<u8>>]| {
+                        git::replaced_by(history, &version).map(|r| std::mem::discriminant(&r))
+                    };
+                    prop_assert_eq!(answer(&before), answer(&after), "{} -> {}", old, new);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_merge_that_takes_the_side_branch_vault_is_read_again() {
+        // HEAD was A, which changed the vault. HEAD is now the merge of a commit after A and a side
+        // branch that left the root's vault alone, and the merge kept the side's file: it holds a
+        // version after A's, so the listing changed, and the kept one is not reused. Git lists
+        // the merge, as a change against the commit after A; the merge of A itself and the side
+        // is listed against A.
+        let spec = |first, second, vault| Spec {
+            first,
+            second,
+            files: [vault, 8, 8, 8],
+            time: 0,
+        };
+        let (dir, ids) = build(&[
+            spec(0, None, 9),    // X: version 0
+            spec(0, None, 10),   // A: from X, version 1
+            spec(1, None, 0),    // S: from X, the same file as X
+            spec(1, Some(0), 6), // M: from A and S, S's file
+            spec(2, None, 0),    // C: from A, the same file as A
+            spec(0, Some(2), 6), // N: from C and S, S's file
+        ]);
+        let repo = dir.path();
+        let a = &ids[1];
+        point(repo, a, a);
+        let before = vault_listing(repo);
+        for merge in [&ids[3], &ids[5]] {
+            assert!(!unchanged_since(repo, a, merge, VAULT).unwrap());
+            point(repo, merge, merge);
+            assert_ne!(vault_listing(repo), before);
+        }
+    }
+
+    #[test]
+    fn what_one_walk_keeps_does_not_drop_what_another_kept() {
+        // The roster's walk and the vault's run at the same time, and each changes the one record
+        // the process holds: what both found is written.
+        let specs: Vec<Spec> = (0..3)
+            .map(|i| Spec {
+                first: 0,
+                second: None,
+                files: [9 + i % 3, 9 + i % 3, 8, 8],
+                time: u32::from(i),
+            })
+            .collect();
+        let (dir, ids) = build(&specs);
+        let repo = dir.path();
+        point(repo, &ids[2], &ids[2]);
+        let tips = git::history_tips(repo).unwrap();
+        let histories = Histories::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| histories.vault_history(repo, &ids[2], VAULT).unwrap());
+            histories
+                .signed_files(repo, &tips, PATTERN, |_| true)
+                .unwrap();
+        });
+        histories.flush();
+        let saved = Store::open(repo).unwrap().load();
+        assert!(saved.signed.is_some());
+        assert_eq!(saved.vaults.len(), 1);
+    }
+
+    #[test]
+    fn a_vault_history_is_the_history_of_the_commit_it_is_kept_under() {
+        // Found in review: the walk read HEAD while the listing was kept under the commit HEAD
+        // named before, so a checkout during a long walk kept one commit's listing under
+        // another's, and a later run missed a replay. The walk starts from that commit.
+        let spec = |first, vault| Spec {
+            first,
+            second: None,
+            files: [vault, 8, 8, 8],
+            time: 0,
+        };
+        let (dir, ids) = build(&[spec(0, 9), spec(0, 10), spec(1, 11)]);
+        let repo = dir.path();
+        let (kept_under, elsewhere) = (&ids[1], &ids[2]);
+        point(repo, elsewhere, elsewhere);
+        let listing = |history: Vec<Revision<[u8; 32]>>| {
+            history
+                .into_iter()
+                .map(|revision| revision.commit)
+                .collect::<BTreeSet<_>>()
+        };
+        let kept = Histories::default()
+            .vault_history(repo, kept_under, VAULT)
+            .unwrap();
+        let own = git::path_history(
+            repo,
+            VAULT,
+            std::slice::from_ref(kept_under),
+            crate::vault::version,
+        )
+        .unwrap();
+        assert_eq!(listing(kept), listing(own));
+    }
+
+    #[test]
+    fn a_record_larger_than_the_limit_is_not_written() {
+        // Found in review: a pushed commit with 200,000 files at paths the walk reads made a
+        // record of 50 MB, parsed on every command. Such a history is walked as before instead.
+        let (dir, _) = build(&[Spec {
+            first: 0,
+            second: None,
+            files: [8, 9, 8, 8],
+            time: 0,
+        }]);
+        let store = Store::open(dir.path()).unwrap();
+        let mut saved = Saved::empty(&store.shallow, &store.grafts);
+        saved.blobs.insert("id".into(), "x".repeat(MAX_RECORD));
+        store.save(&saved);
+        assert!(!store.file.exists());
+        saved.blobs.clear();
+        store.save(&saved);
+        assert!(store.file.exists());
+    }
+
+    #[test]
+    fn a_walk_is_not_kept_when_the_history_was_cut_during_it() {
+        // Found in review: the digests of `shallow` and `info/grafts` were read when the record
+        // was, so a `git fetch --depth` during a walk kept the walk under the other key.
+        let specs: Vec<Spec> = (0..3)
+            .map(|i| Spec {
+                first: 0,
+                second: None,
+                files: [8, 9 + i % 3, 8, 8],
+                time: u32::from(i),
+            })
+            .collect();
+        let (dir, ids) = build(&specs);
+        let repo = dir.path();
+        point(repo, &ids[2], &ids[2]);
+        let tips = git::history_tips(repo).unwrap();
+        let histories = Histories::default();
+        histories
+            .signed_files(repo, &tips, PATTERN, |_| true)
+            .unwrap();
+        std::fs::write(repo.join(".git/shallow"), format!("{}\n", ids[1])).unwrap();
+        histories.flush();
+        assert!(!Store::open(repo).unwrap().file.exists());
+    }
+
+    #[test]
+    fn a_blob_no_walk_names_is_not_kept() {
+        // Found in review: blobs read for a walk that later moved on were kept for good, and could
+        // fill the record up to its limit.
+        let (dir, ids) = build(&[Spec {
+            first: 0,
+            second: None,
+            files: [8, 9, 8, 10],
+            time: 0,
+        }]);
+        let repo = dir.path();
+        point(repo, &ids[0], &ids[0]);
+        let tips = git::history_tips(repo).unwrap();
+        let histories = Histories::default();
+        let roster = histories
+            .signed_files(repo, &tips, PATTERN, |_| true)
+            .unwrap()[0]
+            .1
+            .clone();
+        let other = run_git(repo, &["rev-parse", &format!("{}:{}", ids[0], PATHS[3])]);
+        histories
+            .blobs(repo, &[roster.clone(), other.trim().to_string()])
+            .unwrap();
+        histories.flush();
+        let kept = Store::open(repo).unwrap().load().blobs;
+        assert_eq!(kept.keys().collect::<Vec<_>>(), [&roster]);
+    }
+
+    #[test]
+    fn a_damaged_store_is_read_as_empty() {
+        let specs: Vec<Spec> = (0..4)
+            .map(|i| Spec {
+                first: 0,
+                second: None,
+                files: [8, 9 + i % 3, 8, 8],
+                time: u32::from(i),
+            })
+            .collect();
+        let (dir, ids) = build(&specs);
+        let repo = dir.path();
+        point(repo, &ids[3], &ids[3]);
+        let tips = git::history_tips(repo).unwrap();
+        let full = as_set(git::committed_files(repo, &tips, PATTERN).unwrap());
+        assert_eq!(as_set(signed_files(repo, &tips)), full);
+
+        // An edit that drops a file leaves the record's digest wrong: it is not read.
+        let store = Store::open(repo).unwrap();
+        let kept = std::fs::read_to_string(&store.file).unwrap();
+        let (digest, body) = kept.split_once('\n').unwrap();
+        let mut saved: Saved = serde_json::from_str(body).unwrap();
+        saved.signed.as_mut().unwrap().written.clear();
+        let edited = format!("{digest}\n{}", serde_json::to_string(&saved).unwrap());
+        std::fs::write(&store.file, edited).unwrap();
+        assert_eq!(as_set(signed_files(repo, &tips)), full);
+    }
+
+    #[test]
+    fn a_store_kept_before_the_history_was_cut_is_not_read() {
+        // A shallow boundary changes which commits git reads as history: the record was made for
+        // the whole history, and is not read for the cut one.
+        let specs: Vec<Spec> = (0..4)
+            .map(|i| Spec {
+                first: 0,
+                second: None,
+                files: [8, 9 + i % 3, 8, 8],
+                time: u32::from(i),
+            })
+            .collect();
+        let (dir, ids) = build(&specs);
+        let repo = dir.path();
+        point(repo, &ids[3], &ids[3]);
+        let tips = git::history_tips(repo).unwrap();
+        signed_files(repo, &tips);
+        std::fs::write(repo.join(".git/shallow"), format!("{}\n", ids[2])).unwrap();
+        let cut = as_set(git::committed_files(repo, &tips, PATTERN).unwrap());
+        assert_eq!(cut.len(), 2, "the cut history holds two versions");
+        assert_eq!(as_set(signed_files(repo, &tips)), cut);
+    }
+
+    #[test]
+    fn a_git_directory_that_cannot_be_written_is_walked_every_time() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let specs: Vec<Spec> = (0..3)
+            .map(|i| Spec {
+                first: 0,
+                second: None,
+                files: [8, 9 + i % 3, 8, 8],
+                time: u32::from(i),
+            })
+            .collect();
+        let (dir, ids) = build(&specs);
+        let repo = dir.path();
+        point(repo, &ids[2], &ids[2]);
+        let tips = git::history_tips(repo).unwrap();
+        let git_dir = repo.join(".git");
+        std::fs::set_permissions(&git_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let found = signed_files(repo, &tips);
+        std::fs::set_permissions(&git_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            as_set(found),
+            as_set(git::committed_files(repo, &tips, PATTERN).unwrap())
+        );
+        assert!(!git_dir.join("bitfort").exists());
+    }
+}

@@ -396,7 +396,8 @@ fn a_deletion_after_a_merge_that_held_a_version_is_named_as_the_removal() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(format!(
-            "commit {deletion} removed it, and no later version would pass this check"
+            "commit {deletion} removed it or replaced it with a file that is no vault, and no later \
+             version would pass this check"
         )))
         .stderr(predicate::str::contains("git checkout").not());
 }
@@ -506,8 +507,8 @@ fn a_vault_put_back_under_the_same_roster_is_refused() {
         .success()
         .stdout(predicate::str::contains("repeats an older version"));
 
-    // The repair the refusal names: the version the rollback undid. The commit that put the old
-    // file back replaced nothing, so restoring that version reads again.
+    // The commit that stored the old file converted holds no version, so it replaced the
+    // newer one too: restoring that version is refused as well, and `rotate` is the repair.
     git(
         project(dir).root(),
         &["checkout", "-q", "HEAD~1", "--", &relative],
@@ -515,8 +516,8 @@ fn a_vault_put_back_under_the_same_roster_is_refused() {
     bf(dir, &f.id)
         .args(["get", "DB_PASSWORD"])
         .assert()
-        .success()
-        .stdout(predicate::str::contains("changed"));
+        .failure()
+        .stderr(predicate::str::contains("a file that is no vault"));
 
     // `rotate` is the deliberate way to keep the older version, and it says what it re-signs.
     fs::write(&vault, &leaked).unwrap();
@@ -728,6 +729,45 @@ fn a_replayed_vault_is_refused_in_a_folder_with_a_decomposed_name() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("repeats an older version"));
+}
+
+#[test]
+fn a_vault_stored_converted_replaces_the_version_before_it() {
+    // A `.gitattributes` rule that arrives between `bitfort set` and `git commit -a` makes git
+    // store the new vault converted, so that commit holds no version of it. It replaces the
+    // version before it, as a deletion does: after the rule is removed, the older vault put
+    // back is refused instead of read.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let leaked = commit_leaked(dir, &f.id);
+    bf(dir, &f.id)
+        .args(["set", "DB_PASSWORD=changed", "--yes"])
+        .assert()
+        .success();
+    let root = project(dir).root().to_path_buf();
+    fs::write(
+        root.join(".gitattributes"),
+        format!("{} working-tree-encoding=CP037\n", vault_rel(dir)),
+    )
+    .unwrap();
+    git_commit_all(dir, "pull the rule and commit everything");
+    git(&root, &["rm", "-q", ".gitattributes"]);
+    git(&root, &["commit", "-q", "-m", "remove the rule"]);
+    fs::write(vault_path(dir, ENV), leaked).unwrap();
+
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("leaked").not())
+        .stderr(predicate::str::contains("repeats an older version"))
+        .stderr(predicate::str::contains("git checkout").not());
+    bf(dir, &f.id).arg("rotate").assert().success();
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("leaked"));
 }
 
 #[test]

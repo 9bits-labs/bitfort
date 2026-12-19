@@ -3347,7 +3347,8 @@ fn replaced(replacement: &Replacement) -> String {
             )
         }
         Replacement::Removed(commit) => format!(
-            "commit {} removed it, and no later version would pass this check",
+            "commit {} removed it or replaced it with a file that is no vault, and no later \
+             version would pass this check",
             bitfort_core::git::short(commit)
         ),
         Replacement::Replaced(commit) => format!(

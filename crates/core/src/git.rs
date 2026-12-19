@@ -411,13 +411,13 @@ pub fn committed_blobs(repo_dir: &Path, rel_path: &str) -> Result<Vec<Vec<u8>>> 
 
 /// What a commit's tree holds at a path.
 pub enum Held<I> {
-    /// Nothing at the path, or a submodule whose commit this repository does not have.
+    /// No file that is a version: nothing at the path, a folder, a symbolic link, a submodule,
+    /// or a file the caller could not identify as any version. A vault that git stored
+    /// converted is such a file, and so is text that is no vault: whoever committed it
+    /// replaced the version before it, and none of them can be restored.
     Absent,
     /// A file the caller identified as this version.
     Version(I),
-    /// Something the caller could not identify as any version: another file, a symbolic link,
-    /// a folder, or a submodule whose commit this repository has.
-    Other,
 }
 
 /// One commit in a file's history: the commit, its parents among the commits listed, and what
@@ -526,18 +526,25 @@ pub fn path_history<I>(
         .iter()
         .map(|revision| format!("{}:{rel_path}", revision.commit))
         .collect();
+    let mut found = Vec::with_capacity(history.len());
     let mut slots = history.iter_mut();
     cat_file_each(repo_dir, &specs, |blob| {
+        found.push(blob.is_some());
         if let (Some(revision), Some(blob)) = (slots.next(), blob) {
-            revision.held = identify(&blob).map_or(Held::Other, Held::Version);
+            if let Some(version) = identify(&blob) {
+                revision.held = Held::Version(version);
+            }
         }
         Ok(())
     })?;
+    // Only a file git could not read is checked against the tree: one it read and could not
+    // identify is held, and is no version.
     let absent: Vec<(&str, &str)> = history
         .iter()
         .zip(trees)
-        .filter(|(revision, _)| matches!(revision.held, Held::Absent))
-        .map(|(revision, tree)| (revision.commit.as_str(), tree))
+        .zip(found)
+        .filter(|((_, _), found)| !found)
+        .map(|((revision, tree), _)| (revision.commit.as_str(), tree))
         .collect();
     if let Some(commit) = absent_but_named(repo_dir, rel_path, &absent)? {
         return Err(Error::Git(format!(
@@ -739,12 +746,12 @@ impl<'a, I: Eq + std::hash::Hash> Graph<'a, I> {
 /// itself pass this check, to restore, else the commit that removed the file. `None` when
 /// `current` is new, or the newest version committed.
 ///
-/// A file the caller could not identify ([`Held::Other`]) neither holds a version nor replaces
-/// one. A commit replaced `current` when it descends from a commit that holds it, and either
-/// holds no file or holds a version that no ancestor of it held. A version put back replaces
-/// nothing, so restoring the one it undid is not itself a repeat; a version written fresh
-/// always counts. A commit with no file always counts: a merge from before the file existed
-/// holds none either.
+/// A commit replaced `current` when it descends from a commit that holds it, and either holds
+/// no version ([`Held::Absent`]) or holds a version that no ancestor of it held. A version put
+/// back replaces nothing, so restoring the one it undid is not itself a repeat; a version
+/// written fresh always counts. A commit that holds no version always counts, whether it holds
+/// no file, a file that is no vault, or a vault stored converted: a merge from before the file
+/// existed holds none either, and a converted copy is a way to hide the version before it.
 ///
 /// The commit to restore is chosen apart from the decision. A merge commit that keeps one
 /// side's file holds a version an ancestor held, so it replaced nothing, yet it is the file
@@ -1716,25 +1723,27 @@ mod tests {
     }
 
     #[test]
-    fn replaced_by_passes_over_a_commit_whose_file_is_no_version() {
+    fn replaced_by_counts_a_commit_whose_file_is_no_version_as_a_replacement() {
         // A file the caller cannot read as a version - a vault stored converted by an attribute
-        // someone committed - neither holds one nor replaces one: it cannot make the version
-        // before it look replaced, and it cannot hide a real replacement.
+        // someone committed, or text that is no vault - holds no version, so it replaces the
+        // one before it, as a deletion does: it is a way to hide that version, and the older
+        // file put back after it would otherwise pass. It is never a version to restore.
         let dir = tempfile::tempdir().unwrap();
         init_at(dir.path());
         commit_file(dir.path(), VAULT, "x");
-        let change = commit_file(dir.path(), VAULT, "y");
-        commit_file(dir.path(), VAULT, "garbage");
+        commit_file(dir.path(), VAULT, "y");
+        let garbage = commit_file(dir.path(), VAULT, "garbage");
         let history = path_history(dir.path(), VAULT, &[], |b| {
             (b != b"garbage").then(|| b.to_vec())
         })
         .unwrap();
 
-        assert_eq!(replaced_by(&history, &b"y".to_vec()), None);
-        assert_eq!(
-            replaced_by(&history, &b"x".to_vec()),
-            Some(Replacement::Newer(change))
-        );
+        for version in [b"x", b"y"] {
+            assert_eq!(
+                replaced_by(&history, &version.to_vec()),
+                Some(Replacement::Removed(garbage.clone()))
+            );
+        }
     }
 
     #[test]

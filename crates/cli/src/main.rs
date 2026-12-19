@@ -64,7 +64,7 @@ fn styled_banner(color: bool) -> String {
 
 /// Print the wordmark above clap's help/version output when that is what the parse resolved
 /// to, and only on a terminal - so a piped or scripted `bitfort --version` stays a clean,
-/// parseable `bitfort 0.1.0`. Keying off clap's own [`ErrorKind`](clap::error::ErrorKind)
+/// parseable `bitfort <version>`. Keying off clap's own [`ErrorKind`](clap::error::ErrorKind)
 /// (not a hand-rolled arg scan) means a wrapped child's `--help` (`bitfort run tool --help`,
 /// which parses as a `run` argument) never trips it, and a bad flag prints its error with no
 /// banner. Color follows `NO_COLOR`.

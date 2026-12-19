@@ -581,7 +581,7 @@ fn banner_is_terminal_only_never_piped() {
         .assert()
         .success()
         .stdout(
-            predicate::str::contains("bitfort 0.1.0")
+            predicate::str::contains(concat!("bitfort ", env!("CARGO_PKG_VERSION")))
                 .and(predicate::str::contains("/_____/").not()),
         );
     bf(dir.path(), &id)

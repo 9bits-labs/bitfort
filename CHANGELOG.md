@@ -4,6 +4,44 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## 0.2.0 - 2026-12-20
+
+Rollback protection now covers more ways to bring back an older roster or vault, and every
+command refuses a few repository states that hid history from it. If your CI checks the
+repository out as another user, read the first item before you upgrade.
+
+- A repository that git will not read now stops every command. Before, bitfort treated it as no
+  repository and only warned. In a container whose checkout belongs to another user, which is
+  common in CI, add `git config --global --add safe.directory <path>` for that checkout. Add it
+  only for a repository that you or your CI created: git runs commands that a repository's
+  config names. (#41, #45)
+- An older `vault.enc` put back under the current roster is refused: every read and write checks
+  that no later commit in HEAD's history replaced that version, and the message names the commit
+  to restore. `rotate` re-signs such a vault on purpose, with a warning. `resolve` checks both
+  sides of a merge the same way and names each key whose value the other side changed.
+  `status --json` reports `newer_in`, `removed_in` or `replaced_in`. (#43)
+- The roster check reads every path a roster was ever committed at, in the repository and in
+  each repository that holds it as a submodule. A copy of `.bitfort/` in another folder, a link
+  or a submodule in place of the project no longer brings back an older roster. Only a roster
+  that a current maintainer signed raises the version a roster must reach, so a removed
+  maintainer can no longer stop every command with a roster of a huge version number. (#42)
+- New refusals, each with the command that repairs it: a `.bitfort`, `environments` or
+  environment folder that is a link, holds a `.git`, or is spelled another way on disk or in the
+  index; a `.gitattributes` rule that converts `keys.json`, `chain.json` or `vault.enc`; one of
+  those files that git stores in another form than the file on disk; a second `.bitfort/` with
+  the same project id in the repository; a `config.toml` that is larger than 64 KiB or is not a
+  regular file. (#42, #44)
+- The default branch (`origin/HEAD`, else `main`, else `master`) is read by its exact name. In a
+  clone whose remote has another name, a pushed tag named `refs/remotes/origin/HEAD` no longer
+  stands in for it. (#46)
+- Error messages escape direction overrides and invisible characters in the paths and names they
+  show, so a folder name cannot make a message read as another one. (#45)
+- Commands are fast again on long histories: what the history walks find is kept in
+  `.git/bitfort/history`. On a repository of 83,000 commits a repeated `bitfort run` takes about
+  0.04 s. The first run in a fresh clone or in CI reads the whole history once, 1.7 s at that
+  size. (#46)
+- The package homepage is bitfort.dev. (#39)
+
 ## 0.1.0 - 2026-12-17
 
 The first stable release. It holds every change in the release candidates below, and

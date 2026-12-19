@@ -5,6 +5,7 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 
 use bitfort_core::{Identity, Role, Vault};
 use common::*;
@@ -225,6 +226,537 @@ fn a_vault_that_predates_a_revocation_is_refused() {
         .assert()
         .success()
         .stdout(predicate::str::contains("bob-knows-this"));
+}
+
+/// The environment's `vault.enc` relative to the project folder, for a git command or a
+/// `.gitattributes` line.
+fn vault_rel(dir: &Path) -> String {
+    vault_path(dir, ENV)
+        .strip_prefix(project(dir).root())
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Commit a vault holding `DB_PASSWORD=leaked`, with the project at `dir`, and return the file.
+/// `git add -A` stages the whole repository, so `dir` can be a folder inside it.
+fn commit_leaked(dir: &Path, id: &Identity) -> Vec<u8> {
+    bf(dir, id)
+        .args(["set", "DB_PASSWORD=leaked"])
+        .assert()
+        .success();
+    git_commit_all(dir, "set the password");
+    fs::read(vault_path(dir, ENV)).unwrap()
+}
+
+/// [`commit_leaked`], then a vault holding `DB_PASSWORD=changed`. Returns the first file: an
+/// older version that a later commit replaced.
+fn commit_leaked_then_changed(dir: &Path, id: &Identity) -> Vec<u8> {
+    let leaked = commit_leaked(dir, id);
+    bf(dir, id)
+        .args(["set", "DB_PASSWORD=changed", "--yes"])
+        .assert()
+        .success();
+    git_commit_all(dir, "change the leaked password");
+    leaked
+}
+
+#[test]
+fn a_vault_put_back_after_a_deletion_is_refused_with_rotate_as_the_repair() {
+    // A vault that a later commit removed (a deletion, or a rename) and that is put back is
+    // refused like any other repeat. No version after it would pass, so the refusal does not
+    // offer one to restore: `git checkout <that commit> -- vault.enc` fails, since that commit
+    // holds no file there. It points at `git log` and `rotate`, the repair.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let leaked = commit_leaked(dir, &f.id);
+    git(dir, &["rm", "-q", &vault_rel(dir)]);
+    git(dir, &["commit", "-q", "-m", "remove the vault"]);
+    fs::create_dir_all(vault_path(dir, ENV).parent().unwrap()).unwrap();
+    fs::write(vault_path(dir, ENV), &leaked).unwrap();
+
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("removed it"))
+        .stderr(predicate::str::contains("git log"))
+        .stderr(predicate::str::contains("git checkout").not())
+        .stderr(predicate::str::contains("bitfort rotate"));
+    bf(dir, &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("removed it"));
+    bf(dir, &f.id)
+        .args(["--json", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"removed_in\""));
+
+    bf(dir, &f.id).arg("rotate").assert().success();
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("leaked"));
+}
+
+/// The first 12 characters of HEAD, as the refusal names a commit.
+fn short_head(dir: &Path) -> String {
+    let out = git_command(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)[..12].to_string()
+}
+
+/// Set `KEY=<value>` and commit.
+fn set_and_commit(dir: &Path, id: &Identity, assignment: &str) {
+    bf(dir, id)
+        .args(["set", assignment, "--yes"])
+        .assert()
+        .success();
+    git_commit_all(dir, assignment);
+}
+
+#[test]
+fn the_restore_target_is_the_merge_that_kept_the_newer_vault() {
+    // A (KEY=v0) is put back after B rotated KEY, on a line where a side branch changed
+    // another key and kept KEY=v0. A merge M keeps B's vault. After a merge git lists the side
+    // line first, but that line is not what the history ends with: restoring it would bring
+    // back KEY=v0. The refusal names M, and restoring M reads the rotated value.
+    for strategy in [vec!["--ours"], vec!["-s", "ours"]] {
+        let f = init_git_project();
+        let dir = f.dir.path();
+        git(dir, &["branch", "-M", "main"]);
+        set_and_commit(dir, &f.id, "KEY=v0");
+        let first = fs::read(vault_path(dir, ENV)).unwrap();
+        git(dir, &["branch", "feature"]);
+        set_and_commit(dir, &f.id, "KEY=v1");
+        git(dir, &["checkout", "-q", "feature"]);
+        set_and_commit(dir, &f.id, "OTHER=foo");
+        git(dir, &["checkout", "-q", "main"]);
+        if strategy[0] == "-s" {
+            git(
+                dir,
+                &["merge", "-q", "-s", "ours", "feature", "-m", "merge"],
+            );
+        } else {
+            assert!(!git_try(dir, &["merge", "--no-edit", "feature"]));
+            git(dir, &["checkout", "--ours", "--", &vault_rel(dir)]);
+            git_commit_all(dir, "merge");
+        }
+        let merge = short_head(dir);
+        fs::write(vault_path(dir, ENV), first).unwrap();
+
+        bf(dir, &f.id)
+            .args(["get", "KEY"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "commit {merge} holds a newer one"
+            )));
+        git(dir, &["checkout", &merge, "--", &vault_rel(dir)]);
+        bf(dir, &f.id)
+            .args(["get", "KEY"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("v1"));
+    }
+}
+
+#[test]
+fn a_deletion_after_a_merge_that_held_a_version_is_named_as_the_removal() {
+    // M keeps the side's vault, D deletes the file, and the main line's vault is put back. M
+    // holds a version, but D removed it, so no later version would pass: the refusal names D
+    // as the removal and offers nothing to restore.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    git(dir, &["branch", "-M", "main"]);
+    set_and_commit(dir, &f.id, "KEY=v0");
+    git(dir, &["branch", "side"]);
+    git(dir, &["checkout", "-q", "side"]);
+    set_and_commit(dir, &f.id, "KEY=v1");
+    git(dir, &["checkout", "-q", "main"]);
+    set_and_commit(dir, &f.id, "KEY=v2");
+    let main_line = fs::read(vault_path(dir, ENV)).unwrap();
+    assert!(!git_try(dir, &["merge", "--no-edit", "side"]));
+    git(dir, &["checkout", "--theirs", "--", &vault_rel(dir)]);
+    git_commit_all(dir, "merge");
+    git(dir, &["rm", "-q", &vault_rel(dir)]);
+    git(dir, &["commit", "-q", "-m", "delete"]);
+    let deletion = short_head(dir);
+    fs::create_dir_all(vault_path(dir, ENV).parent().unwrap()).unwrap();
+    fs::write(vault_path(dir, ENV), main_line).unwrap();
+
+    bf(dir, &f.id)
+        .args(["get", "KEY"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "commit {deletion} removed it, and no later version would pass this check"
+        )))
+        .stderr(predicate::str::contains("git checkout").not());
+}
+
+#[test]
+fn the_restore_command_works_from_a_folder_of_the_project() {
+    // The restore command names the vault by its absolute path, since git resolves a relative
+    // one against the current folder and bitfort runs from any folder of the project.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let leaked = commit_leaked_then_changed(dir, &f.id);
+    fs::write(vault_path(dir, ENV), leaked).unwrap();
+    let nested = dir.join("src/deep");
+    fs::create_dir_all(&nested).unwrap();
+
+    let refused = bf(&nested, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("holds a newer one"));
+    let stderr = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
+    let command = stderr
+        .split('`')
+        .find(|part| part.starts_with("git checkout"))
+        .expect("the refusal prints a git checkout command");
+    let status = std::process::Command::new("sh")
+        .args(["-c", command])
+        .current_dir(&nested)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{command}");
+    bf(&nested, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("changed"));
+}
+
+#[test]
+fn a_vault_put_back_under_the_same_roster_is_refused() {
+    // The same attack where the roster did not change: the older vault is authentic and
+    // written for the current roster, so only git history shows that a later commit replaced
+    // it. Anyone who can commit can do it, with no key; here it brings back a password that was
+    // changed because it leaked.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let leaked = commit_leaked_then_changed(dir, &f.id);
+
+    // Copies the armor parser reads as the same file, but whose bytes no commit holds: the
+    // check identifies a version by the age file inside the armor, not by the text.
+    let mut trailing = leaked.clone();
+    trailing.push(b'\n');
+    let crlf = String::from_utf8(leaked.clone())
+        .unwrap()
+        .replace('\n', "\r\n")
+        .into_bytes();
+    for copy in [trailing, crlf] {
+        fs::write(vault_path(dir, ENV), &copy).unwrap();
+        bf(dir, &f.id)
+            .args(["get", "DB_PASSWORD"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("repeats an older version"));
+    }
+
+    // The exact old bytes, committed under an encoding rule: git stores them converted, so their
+    // converted hash is one no other commit holds, while every checkout holds the old file.
+    let vault = vault_path(dir, ENV);
+    let relative = vault_rel(dir);
+    fs::write(
+        project(dir).root().join(".gitattributes"),
+        format!("{relative} working-tree-encoding=CP037\n"),
+    )
+    .unwrap();
+    fs::write(&vault, &leaked).unwrap();
+    git_commit_all(dir, "an unrelated change");
+    assert_eq!(fs::read(&vault).unwrap(), leaked);
+    // While the rule applies, every command refuses, so no change is stored converted. Without
+    // it, the history shows the repeat.
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("gitattributes rule"));
+    git(project(dir).root(), &["rm", "-q", ".gitattributes"]);
+
+    for args in [
+        vec!["run", "--", "printenv", "DB_PASSWORD"],
+        vec!["get", "DB_PASSWORD"],
+        vec!["set", "NEW=1"],
+    ] {
+        bf(dir, &f.id)
+            .args(&args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("repeats an older version"))
+            .stdout(predicate::str::contains("leaked").not());
+    }
+    bf(dir, &f.id)
+        .arg("verify")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("repeats an older version"));
+    bf(dir, &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("repeats an older version"));
+
+    // The repair the refusal names: the version the rollback undid. The commit that put the old
+    // file back replaced nothing, so restoring that version reads again.
+    git(
+        project(dir).root(),
+        &["checkout", "-q", "HEAD~1", "--", &relative],
+    );
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("changed"));
+
+    // `rotate` is the deliberate way to keep the older version, and it says what it re-signs.
+    fs::write(&vault, &leaked).unwrap();
+    bf(dir, &f.id)
+        .arg("rotate")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("repeats an older version"));
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("leaked"));
+}
+
+#[test]
+fn resolve_refuses_a_side_that_repeats_an_older_version() {
+    // `resolve` re-signs the merge at the current version, so a side that repeats an older
+    // version, merged, would be trusted by every later read: `get` would print the password
+    // that had been changed. Each side gets the replay check the file on disk gets.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    git(dir, &["branch", "-M", "main"]);
+    let leaked = commit_leaked_then_changed(dir, &f.id);
+    git(dir, &["branch", "attacker"]);
+    git(dir, &["checkout", "-q", "attacker"]);
+    fs::write(vault_path(dir, ENV), leaked).unwrap();
+    git_commit_all(dir, "restore the vault");
+    git(dir, &["checkout", "-q", "main"]);
+    bf(dir, &f.id).args(["set", "KEY2=v"]).assert().success();
+    git_commit_all(dir, "add a key");
+
+    // A merge: the replayed side is theirs.
+    assert!(!git_try(dir, &["merge", "--no-edit", "attacker"]));
+    bf(dir, &f.id)
+        .arg("resolve")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("their side"))
+        .stderr(predicate::str::contains("repeats an older version"));
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .stdout(predicate::str::contains("leaked").not());
+    git(dir, &["merge", "--abort"]);
+
+    // A rebase onto the branch (what `git pull --rebase` does): the replayed side is ours.
+    assert!(!git_try(dir, &["rebase", "attacker"]));
+    bf(dir, &f.id)
+        .arg("resolve")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("our side"))
+        .stderr(predicate::str::contains("repeats an older version"));
+    git(dir, &["rebase", "--abort"]);
+}
+
+#[test]
+fn resolve_still_merges_two_sides_that_hold_new_versions() {
+    // The refusal is about a repeated version, not about a conflict: two branches that each
+    // set a value hold bytes no commit held, and merge as before.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    git(dir, &["branch", "-M", "main"]);
+    commit_leaked_then_changed(dir, &f.id);
+    git(dir, &["branch", "feature"]);
+    bf(dir, &f.id).args(["set", "MAIN_K=m"]).assert().success();
+    git_commit_all(dir, "main edit");
+    git(dir, &["checkout", "-q", "feature"]);
+    bf(dir, &f.id).args(["set", "FEAT_K=f"]).assert().success();
+    git_commit_all(dir, "feature edit");
+    git(dir, &["checkout", "-q", "main"]);
+    assert!(!git_try(dir, &["merge", "--no-edit", "feature"]));
+    bf(dir, &f.id).arg("resolve").assert().success();
+    bf(dir, &f.id)
+        .args(["get", "FEAT_K"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("f"));
+}
+
+/// Whether the disk under the temp dir treats `a` and `A` as one name, as macOS does by default.
+#[cfg(target_os = "macos")]
+fn case_insensitive_disk(dir: &std::path::Path) -> bool {
+    fs::write(dir.join("case-probe"), "").unwrap();
+    let same = dir.join("CASE-PROBE").exists();
+    fs::remove_file(dir.join("case-probe")).unwrap();
+    same
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_vault_tracked_under_another_case_is_refused() {
+    // A commit that renames `vault.enc` to `VAULT.ENC` leaves the index with that spelling on a
+    // case-insensitive disk, so every later commit records the vault there. History is read at
+    // the spelling bitfort asks for, which holds none of them, so every command refuses.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    if !case_insensitive_disk(dir) {
+        return;
+    }
+    commit_leaked_then_changed(dir, &f.id);
+    let lower = vault_rel(dir);
+    let upper = lower.replace("vault.enc", "VAULT.ENC");
+    git(dir, &["mv", &lower, &upper]);
+    git(dir, &["commit", "-q", "-m", "rename"]);
+
+    for args in [
+        vec!["get", "DB_PASSWORD"],
+        vec!["set", "NEW=1"],
+        vec!["verify"],
+    ] {
+        bf(dir, &f.id)
+            .args(&args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("VAULT.ENC"))
+            .stderr(predicate::str::contains("git mv"));
+    }
+
+    // Renamed back, the spelling is no longer the problem. The rename commit deleted the file
+    // at the name history is read at, so the vault now repeats a version that commit replaced:
+    // `rotate` is the repair, and reads work after it.
+    git(dir, &["mv", &upper, &lower]);
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("git mv").not())
+        .stderr(predicate::str::contains("repeats an older version"));
+    bf(dir, &f.id).arg("rotate").assert().success();
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("changed"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_project_folder_renamed_by_case_is_refused() {
+    // A commit that renames the project folder `App` to `app` leaves the index with that
+    // spelling, while the folder is still opened as `App`: the refusal covers a case difference
+    // in any component of the path, not only in the last four.
+    let f = init_project();
+    let root = f.dir.path().canonicalize().unwrap();
+    if !case_insensitive_disk(&root) {
+        return;
+    }
+    let app = root.join("App");
+    fs::create_dir(&app).unwrap();
+    bf(&app, &f.id).arg("init").assert().success();
+    git(&root, &["init", "-q"]);
+    git_commit_all(&root, "init");
+    let leaked = commit_leaked_then_changed(&app, &f.id);
+
+    // The attacker, in a clone, renames the folder by case and puts the older vault back. The
+    // victim has an untracked file in `App`, so the pull leaves the folder named `App`.
+    let upstream = tempfile::tempdir().unwrap();
+    let clone = upstream.path().join("clone");
+    git(&root, &["clone", "-q", ".", clone.to_str().unwrap()]);
+    git(&clone, &["mv", "App", "app-tmp"]);
+    git(&clone, &["mv", "app-tmp", "app"]);
+    fs::write(vault_path(&clone.join("app"), ENV), leaked).unwrap();
+    git_commit_all(&clone, "rename");
+    fs::create_dir(app.join("node_modules")).unwrap();
+    fs::write(app.join("node_modules/m.js"), "x").unwrap();
+    fs::write(root.join(".gitignore"), "node_modules\n").unwrap();
+    git_commit_all(&root, "ignore");
+    git(
+        &root,
+        &[
+            "pull",
+            "-q",
+            "--no-rebase",
+            "--no-edit",
+            clone.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let tracked = git_command(&root).arg("ls-files").output().unwrap();
+    assert!(root.join("App").exists());
+    assert!(String::from_utf8_lossy(&tracked.stdout).contains("app/.bitfort"));
+    bf(&app, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("leaked").not())
+        .stderr(predicate::str::contains("git mv"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_replayed_vault_is_refused_in_a_folder_with_a_decomposed_name() {
+    // The project folder's name is stored decomposed (an `e` and a combining accent). Git
+    // composes its arguments but not what `cat-file --batch` reads from stdin, so history is
+    // read at the path as git spells it.
+    let f = init_project();
+    let root = f.dir.path().canonicalize().unwrap();
+    let folder = root.join("cafe\u{301}");
+    fs::create_dir(&folder).unwrap();
+    bf(&folder, &f.id).arg("init").assert().success();
+    git(&root, &["init", "-q"]);
+    git_commit_all(&root, "init");
+    let leaked = commit_leaked_then_changed(&folder, &f.id);
+    fs::write(vault_path(&folder, ENV), leaked).unwrap();
+    bf(&folder, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("repeats an older version"));
+}
+
+#[test]
+fn a_gitattributes_rule_that_converts_the_signed_files_is_refused() {
+    // A rule committed before a maintainer's next change has git store that change converted,
+    // where history no longer shows it as a roster or a vault, so the older file it replaced
+    // could be put back past both rollback checks. Every command refuses while such a rule
+    // applies to the signed files, so no change is written under it.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let root = project(dir).root().to_path_buf();
+    bf(dir, &f.id).args(["set", "API_KEY=v"]).assert().success();
+    let invite = invite_for(&Identity::generate().unwrap(), "carol");
+    for rule in ["working-tree-encoding=CP037", "filter=lfs", "ident"] {
+        fs::write(root.join(".gitattributes"), format!(".bitfort/** {rule}\n")).unwrap();
+        for args in [
+            vec!["set", "API_KEY=w", "--yes"],
+            vec!["get", "API_KEY"],
+            vec!["member", "add", &invite],
+        ] {
+            bf(dir, &f.id)
+                .args(&args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("gitattributes rule"));
+        }
+    }
+    fs::remove_file(root.join(".gitattributes")).unwrap();
+    bf(dir, &f.id).args(["get", "API_KEY"]).assert().success();
 }
 
 #[test]

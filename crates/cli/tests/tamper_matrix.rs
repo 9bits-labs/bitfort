@@ -48,6 +48,12 @@ const BY_DESIGN: &[(&str, &str)] = &[
     // `rotate` re-signs a vault older than the roster: it is the repair for an interrupted
     // membership change, and it warns first. vault_auth.rs covers the warning.
     ("rotate", "vault.enc from an older commit"),
+    // The same repair for an older vault put back under the current roster: it warns first.
+    // vault_auth.rs covers the warning.
+    (
+        "rotate",
+        "vault.enc from before a later change, same roster",
+    ),
 ];
 
 /// Which signed files a command reads. Each level includes the one before it.
@@ -369,6 +375,29 @@ fn tampers() -> Vec<Tamper> {
             name: "vault.enc from an older commit",
             hits: RosterAndVault,
             apply: |dir, _| restore_v1(dir, &vault_path(dir, ENV)),
+        },
+        Tamper {
+            // Under the roster it was written for, so it is authentic and current: only the git
+            // history shows that a later commit replaced it. A value changes and is committed,
+            // then the file from before the change is put back.
+            name: "vault.enc from before a later change, same roster",
+            hits: RosterAndVault,
+            apply: |dir, maintainer| {
+                let vault = vault_path(dir, ENV);
+                let before = fs::read(&vault).unwrap();
+                bf(dir, maintainer)
+                    .args(["--yes", "set", "API_KEY=changed-value"])
+                    .assert()
+                    .success();
+                let root = project(dir).root().to_path_buf();
+                let relative = vault.strip_prefix(&root).unwrap().to_str().unwrap();
+                // Only the vault: the staged file `scan --staged` reads stays staged.
+                git(
+                    &root,
+                    &["commit", "-q", "-m", "change API_KEY", "--", relative],
+                );
+                fs::write(&vault, before).unwrap();
+            },
         },
         Tamper {
             name: "vault.enc byte altered",

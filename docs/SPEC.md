@@ -52,9 +52,9 @@ the SOPS/age model with a signed team roster and a runtime injector, packaged as
 | Attacker with repo write access adds their own public key to the roster to be encrypted-to on next update | **Yes (v1 core feature)** | Roster is signed by a maintainer; unverified roster changes are rejected before any encryption. See §5. |
 | Removed developer decrypting **future** secrets | Yes | `bitfort rotate` re-encrypts without them. |
 | Attacker with repo write access overwriting `vault.enc` with **their own** values (e.g. `LD_PRELOAD`, `NODE_OPTIONS`) to attack whatever `run` starts | **Yes** | Every `enc_pubkey` is public, so anyone can encrypt a file the team decrypts. The payload is therefore **signed** inside the ciphertext, and every read verifies that signature against the verified roster and refuses a vault no member wrote (§4.4). |
-| Attacker with repo write access restoring an **older, validly-signed** `vault.enc` from history, to bring back a superseded value | Partially | A payload signed for an older `roster_version` is refused on every read, which covers the case that matters most: a vault predating a `member rm` cannot be replayed to hand back what the removed member knew. A vault restored from *within the same roster version* (an ordinary `set`, later changed) still verifies and is **not** detected; the vault has no monotonic version of its own yet. Rotating the underlying credential remains the real fix for a leaked value (§8). |
+| Attacker with repo write access restoring an **older, validly-signed** `vault.enc` from history, to bring back a superseded value | Yes for a file git holds, in a full git repository | A payload signed for an older `roster_version` is refused on every read, which covers the case that matters most: a vault predating a `member rm` cannot be replayed to hand back what the removed member knew. A vault restored from *within the same roster version* (an ordinary `set`, later changed) verifies, so git is the witness: a `vault.enc` that repeats a version that a later commit in HEAD's history replaced is refused (§4.4). Like anti-rollback, this needs the history; outside a repository or in a shallow clone it cannot run, and that is reported (§4.3). It does not see the same signed payload encrypted again by a holder of a decryption key, which makes a version no commit holds (§4.4, §7.2), nor a version that only ever existed on a branch, merged or not (§4.4). Rotating the underlying credential remains the real fix for a leaked value (§8). |
 | Replaying a valid vault from another environment or another project | Yes | The signed payload carries `env` and `project_id`; both are checked on decrypt (§4.4). |
-| A secret removed with `bitfort unset` coming back through an ordinary merge, so a value withdrawn on one branch is live again | Partially | `resolve` merges three-way against the common ancestor, so an *accidental* merge no longer undoes a deletion (§4.5). All three inputs are index stages, never the conflict markers in the file, so nobody can hand the merge a chosen ancestor or force it onto a two-way path by writing `vault.enc`. What remains is that whoever can push chooses the *branch point*, and so the ancestor: a branch taken before a secret was first set makes their side read as **adding** it, which is an ordinary conflict-free merge, and a branch taken before the vault existed produces an add/add with no ancestor at all. Both are indistinguishable from a teammate legitimately adding that name. `resolve` therefore names every secret a merge adds or removes, and warns whenever it has no ancestor. Closing it needs a monotonic vault version or deletion tombstones in the signed payload (§4.4). |
+| A secret removed with `bitfort unset` coming back through an ordinary merge, so a value withdrawn on one branch is live again | Partially | `resolve` merges three-way against the common ancestor, so an *accidental* merge no longer undoes a deletion (§4.5). All three inputs are index stages, never the conflict markers in the file, so nobody can hand the merge a chosen ancestor or force it onto a two-way path by writing `vault.enc`. What remains is that whoever can push chooses the *branch point*, and so the ancestor: a branch taken before a secret was first set makes their side read as **adding** it, which is an ordinary conflict-free merge, and a branch taken before the vault existed produces an add/add with no ancestor at all. Both are indistinguishable from a teammate legitimately adding that name. `resolve` therefore names every secret a merge adds, changes or removes, and warns whenever it has no ancestor. Closing it needs a monotonic vault version or deletion tombstones in the signed payload (§4.4). |
 | A **roster member** re-encrypting the vault to their own extra key, so someone with no seat can read every value | Partially | A signature says who wrote a file, not who can open it, so every read also checks that the ciphertext carries exactly as many recipient stanzas as the roster it was written for has members (§4.4). Only the size of the audience is checkable - a stanza does not name its recipient - and a member who can read the values can pass them on by other means; the check catches the file that quietly stays readable to an outsider. |
 | A **roster member** (or anyone who compromises one member's key) putting `LD_PRELOAD`, `PATH`, `NODE_OPTIONS`, `GIT_CONFIG_*`, ... in the vault, to run their own code in every teammate's `bitfort run` | Partially | A signature says a member wrote the vault, not that a member may execute code on every teammate's machine. No command writes such a name into a vault, and `run` and `export` refuse to turn one into an environment (§7), which bounds the blast radius; it is a bound, not a sandbox, since an interpreter has other hooks. |
 | A secret's **name** being a shell command (`BAD; touch /tmp/PWNED #`), to run under the documented `eval "$(bitfort export --format shell)"` recipe | Yes | Every name entering a vault must be an environment variable name, checked on `set`, on a merge, and on decrypt; both exporters refuse to render one that is not (§4.4, §6). |
@@ -282,7 +282,13 @@ can provide.
   the roster ended the history at the rename. A revision whose roster git reports missing
   counts as a deletion, or a submodule entry, only when that revision's tree does not hold a
   blob there; a roster blob the tree names and the clone cannot read (a partial clone that
-  cannot fetch it) is an error, not a lower ceiling.
+  cannot fetch it) is an error, not a lower ceiling. History holds each file as git stores it,
+  and a `.gitattributes` rule with `working-tree-encoding`, `filter` or `ident` makes git store a
+  file in another form than the one checked out: committed before a maintainer's next change, it
+  would have that change stored where it no longer reads as a roster or a vault, so it could not
+  count. Every command refuses while such a rule applies to the environment's `keys.json`,
+  `chain.json` or `vault.enc`, so no change is written under one (`text` and `eol` change line
+  endings only, which both parsers accept).
 - **`env` must match** the directory the roster lives in (`environments/<env>/keys.json`); a
   mismatch is rejected (prevents copying a dev roster over prod). **`project_id` must match**
   `config.toml`.
@@ -367,10 +373,40 @@ sibling file means a vault without one is not representable.
     the roster on disk.
   - **`resolve`** applies the same rule to *both* sides of a conflict before merging. Its output
     is re-signed at the current version, so an accepted side becomes a vault every later read
-    trusts: it is the laundering path around every other refusal, and it is closed.
-- **Limit worth stating plainly**: the vault has no monotonic version of its own, so restoring an
-  older vault written *under the same roster version* is not detected. Closing that needs a
-  `vault_version` plus a git witness, the way `keys.json` has one (§4.3).
+    trusts: it is the laundering path around every other refusal, and it is closed. A side
+    that repeats an older version (above) is refused too, read against the history of HEAD and
+    of the other commit being merged, `MERGE_HEAD`, `REBASE_HEAD` or `CHERRY_PICK_HEAD`.
+- **An older vault under the same roster version** verifies: it is authentic and written for the
+  current roster. Git is the witness for it, as it is for `keys.json` (§4.3): a `vault.enc` that
+  repeats a version that a later commit in HEAD's history replaced is refused by every read
+  and write, and `verify` and `status` report it. Only a commit that holds a version none of its
+  ancestors held counts as replacing a version, so a commit that put an older file back replaces
+  nothing, and restoring the version it undid reads again. A `set` never writes the same version
+  twice (each encryption is fresh), so ordinary use never repeats a version; a `git revert` of a
+  secret change does, and is refused too, since the commit that put the file back says nothing
+  about who chose it. The commit graph decides, not commit dates or first parents, which the
+  committer controls. A version is the age file inside the armor, never the file's text: the
+  parser reads a reformatted copy of an older file (other line endings, white space after the end
+  line) as that file, and a committed `.gitattributes` can make git store the old file converted,
+  under a blob id no other commit holds; a committed file that is not age armor is no version at
+  all. Only HEAD's history is read: a branch forked before a value changed holds the older file as
+  its newest. History is read at the path as git spells it, which is not always the path built
+  from the project folder: git composes the Unicode of a file name in the arguments it is given
+  but not in what `cat-file --batch` reads, so a project folder with a decomposed name (macOS)
+  read as having no history. Where git ignores case, a vault the index tracks under a path that
+  differs from the one built from the project folder in case, in any component (a case-only rename
+  of the file or of a folder above it), while exactly that path finds nothing, is refused as a
+  roster failure by every command, with the `git mv` that renames it back: history is read at the
+  exact name, so a vault recorded at another one would escape. `rotate` re-signs a repeated version
+  with a warning, the repair when that older version is the one wanted. Not seen: versions from a
+  branch never merged into HEAD, a limit that holds after such a branch is merged too (`git merge -s
+  ours`, then the branch's vault checked out and committed: a version the merge holds and an
+  ancestor on the branch held, which no commit replaced; squash and rebase merges leave such
+  versions on pull request refs); old values a member re-signs, since a member may write any
+  values; and an older signed payload encrypted again by any holder of a decryption key, a
+  read-only agent included, since the new version is in no commit (§7.2). Anyone can encrypt to the
+  roster's public keys, so a non-member can also commit a new age file: every read refuses it as
+  unsigned, and it makes the version before it look replaced until `rotate` re-signs that version.
 - The file stays a plain `age` document, so `age -d -i <key> vault.enc` remains the break-glass
   path when BitFort itself refuses to open it. It needs an `age` that reads post-quantum keys:
   Go `age` 1.3.0 or later, or the `age` crate 0.13.0 or later.
@@ -428,12 +464,13 @@ the usual sense. The v1 stance:
   refused, since no real merge produces one. An ancestor this identity cannot read, or one holding
   a name today's rules reject, degrades the merge to a two-way union with a warning rather than
   stopping it.
-- **`resolve` names every secret the merge added or removed**, because a three-way merge is only
-  as good as its ancestor and the ancestor follows from the branch point, which whoever pushes
-  chooses. Branching before a secret was first set makes the other side read as *adding* it: an
-  ordinary merge, no conflict, no warning, and no way for the tool to tell it from a teammate
-  adding that name. Counts alone read as success, so the names are what the person who withdrew a
-  secret needs to see. Values are never printed.
+- **`resolve` names every secret the merge added, changed or removed**, because a three-way
+  merge is only as good as its ancestor and the ancestor follows from the branch point, which
+  whoever pushes chooses. Branching before a secret was first set makes the other side read as
+  *adding* it: an ordinary merge, no conflict, no warning, and no way for the tool to tell it from
+  a teammate adding that name. A key both sides hold can come back with another value, so a
+  changed value is named too. Counts alone read as success, so the names are what the person who
+  withdrew a secret needs to see. Values are never printed.
 - **`roster_version` collisions** (two maintainers both bump v7 -> v8 on separate branches) are a
   **defined error**, not undefined behavior: `verify` detects two distinct v8 rosters in history
   and refuses until one maintainer rebases and re-signs the loser as v9. Version is authoritative
@@ -923,11 +960,14 @@ member of. Run such an agent as another user or in a container that holds only i
 
 A vault that a read-only agent writes is refused by every reader: it can encrypt to the
 roster's public keys, and it cannot sign. It can still put back an older vault that a member
-signed under the current roster version, which no reader detects (§2, the older validly-signed
-`vault.enc` row); a read-only key does not close that gap. An agent added with `--read-write` is a member that writes, as
-any other: each vault revision it writes carries its signature, and a reader resolves the
-author from the roster (§4.4). The roster records no read-only role; read-only is which keys
-the holder has, so the roster format does not change.
+signed under the current roster version. Git history refuses that file when a commit
+holds that version (§2, the older validly-signed `vault.enc` row), but the agent holds a
+decryption key: it can decrypt that vault and encrypt the same signed payload again, which
+makes a version that no commit holds, and no reader detects it; a read-only key does not close
+that gap. An agent added with `--read-write` is a member that writes, as any other: each vault
+revision it writes carries its signature, and a reader resolves the author from the roster
+(§4.4). The roster records no read-only role; read-only is which keys the holder has, so the
+roster format does not change.
 
 If the secrets cannot be written after the roster changed, the command fails, says that the
 agent is now a member whose key was not printed, and names the `member rm` command that removes

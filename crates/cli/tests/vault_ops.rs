@@ -249,16 +249,17 @@ fn resolve_names_a_secret_the_merge_brings_back() {
         .success();
     common::git_commit_all(f.dir.path(), "withdraw the secret");
 
-    // A branch from before the secret existed, carrying the vault that still holds it.
+    // A branch from before the secret existed, on which a member sets it again. Putting back
+    // the old vault file that holds it is refused instead (vault_auth.rs).
     common::git(
         f.dir.path(),
         &["checkout", "-q", "-b", "old", before_secret.trim()],
     );
-    common::git(
-        f.dir.path(),
-        &["checkout", "-q", "main~1", "--", ".bitfort"],
-    );
-    common::git_commit_all(f.dir.path(), "restore the old vault");
+    bf(f.dir.path(), &f.id)
+        .args(["set", "SECRET=leaked"])
+        .assert()
+        .success();
+    common::git_commit_all(f.dir.path(), "set the secret again");
 
     common::git(f.dir.path(), &["checkout", "-q", "main"]);
     assert!(
@@ -387,6 +388,27 @@ fn resolve_warns_when_the_branches_share_no_version_of_the_vault() {
         .stderr(predicate::str::contains("no common version"))
         // And the summary names what came across, which is what a resurrection looks like.
         .stdout(predicate::str::contains("added by the other branch: FEAT"));
+}
+
+#[test]
+fn resolve_names_a_key_whose_value_the_other_side_changed() {
+    // A side can bring an older value of a key back, with no key added or removed. The person
+    // merging sees which key changed hands before committing; the value is never printed.
+    let f = init_git_project();
+    make_vault_conflict(&f, "MAIN_K=m", |f| {
+        bf(f.dir.path(), &f.id)
+            .args(["set", "BASE=value-from-the-branch", "--yes"])
+            .assert()
+            .success();
+    });
+    bf(f.dir.path(), &f.id)
+        .arg("resolve")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "changed by the other branch: BASE",
+        ))
+        .stdout(predicate::str::contains("value-from-the-branch").not());
 }
 
 #[test]

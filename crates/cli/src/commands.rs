@@ -10,6 +10,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 use zeroize::Zeroizing;
 
+use bitfort_core::git::Replacement;
 use bitfort_core::keystore::LocalKey;
 use bitfort_core::project::{
     AgentFile, DotenvFile, HookInstall, MergeBase, VaultConflict, Verified,
@@ -2136,8 +2137,20 @@ pub fn resolve(start: Option<&Path>, env: Option<&str>, side: Option<Side>) -> R
     let verified = opened.verified("resolve")?;
     let identity = load_identity()?;
 
-    let (base, ours, theirs) = match project.load_vault_conflict(env, &identity, &verified)? {
-        VaultConflict::Sides { base, ours, theirs } => (base, ours, theirs),
+    let (base, sides) = match project.load_vault_conflict(env, &identity, &verified)? {
+        VaultConflict::Sides {
+            base,
+            ours,
+            theirs,
+            ours_replaced_by,
+            theirs_replaced_by,
+        } => (
+            base,
+            [
+                ("our", ours, ours_replaced_by),
+                ("their", theirs, theirs_replaced_by),
+            ],
+        ),
         VaultConflict::NoRepository | VaultConflict::None => {
             return no_conflict_to_resolve(project, env)
         }
@@ -2160,14 +2173,16 @@ pub fn resolve(start: Option<&Path>, env: Option<&str>, side: Option<Side>) -> R
         return Ok(());
     }
 
-    // Both sides get the full check - signature, signer, project, environment, and version -
-    // before anything is merged. A merge is otherwise the laundering path around every other
-    // refusal: the output is re-signed at the current roster version, so a side this command
-    // accepts becomes a vault every later read trusts.
-    check_drift(&ours, &verified.roster, env, Use::Rewrite)
-        .with_context(|| format!("our side of the '{env}' conflict cannot be merged"))?;
-    check_drift(&theirs, &verified.roster, env, Use::Rewrite)
-        .with_context(|| format!("their side of the '{env}' conflict cannot be merged"))?;
+    // Both sides get the full check - signature, signer, project, environment, version and
+    // replay - before anything is merged. A merge is otherwise the laundering path around every
+    // other refusal: the output is re-signed at the current roster version, so a side this
+    // command accepts becomes a vault every later read trusts.
+    for (side, vault, replaced_by) in &sides {
+        check_drift(vault, &verified.roster, env, Use::Rewrite)
+            .and_then(|()| check_replay(project, env, replaced_by.clone(), Use::Rewrite))
+            .with_context(|| format!("{side} side of the '{env}' conflict cannot be merged"))?;
+    }
+    let [(_, ours, _), (_, theirs, _)] = &sides;
     let base = merge_base(base, &verified, env)?;
 
     let mut outcome = bitfort_core::resolve::merge_vars(
@@ -2207,10 +2222,11 @@ pub fn resolve(start: Option<&Path>, env: Option<&str>, side: Option<Side>) -> R
         vault.vars().len(),
         outcome.conflicts.len()
     )?;
-    report_merge_effect(&ours, &vault)
+    report_merge_effect(ours, &vault)
 }
 
-/// Name every secret the merge added to our side, and every one it took away.
+/// Name every secret the merge added to our side, every one whose value it changed, and every
+/// one it took away.
 ///
 /// This is what makes a resurrection visible, and it does not depend on trusting the common
 /// ancestor. A three-way merge is only as good as its ancestor, and whoever can push chooses
@@ -2218,6 +2234,8 @@ pub fn resolve(start: Option<&Path>, env: Option<&str>, side: Option<Side>) -> R
 /// their side read as *adding* it, which is an ordinary merge with no conflict and no warning.
 /// The tool cannot tell that from a teammate legitimately adding the same name. What it can do
 /// is say which names changed hands, so the user who withdrew one sees it come back.
+///
+/// A changed value is named too: a side can bring back an older value of a key both sides hold.
 ///
 /// Names only. Counts alone read as success, and values would put plaintext on the terminal.
 fn report_merge_effect(ours: &Vault, merged: &Vault) -> Result<()> {
@@ -2228,8 +2246,15 @@ fn report_merge_effect(ours: &Vault, merged: &Vault) -> Result<()> {
             .cloned()
             .collect()
     };
+    let changed: Vec<String> = merged
+        .vars()
+        .iter()
+        .filter(|(k, v)| ours.vars().get(*k).is_some_and(|before| before != *v))
+        .map(|(k, _)| k.clone())
+        .collect();
     for (label, keys) in [
         ("added by the other branch", names(merged, ours)),
+        ("changed by the other branch", changed),
         ("removed", names(ours, merged)),
     ] {
         if !keys.is_empty() {
@@ -2612,6 +2637,9 @@ enum VaultState {
     /// written before this member was added. Not [`VaultState::Locked`], which would call it
     /// healthy.
     NotAddressed(String),
+    /// Authentic and written for this roster, but it repeats a version that a later commit
+    /// replaced: an older file put back. Carries the [`Replacement`] that says which commit.
+    Replayed(Replacement),
     /// The file is missing or damaged - not a key problem.
     Unreadable(String),
     /// No identity source is configured.
@@ -2684,7 +2712,11 @@ impl VaultState {
                     return Self::ProcessControl(key.clone());
                 }
                 match vault.drift(&verified.roster) {
-                    Drift::Current => Self::Unlocked(Box::new(vault)),
+                    Drift::Current => match project.vault_replaced_by(env, verified, &vault) {
+                        Ok(None) => Self::Unlocked(Box::new(vault)),
+                        Ok(Some(replacement)) => Self::Replayed(replacement),
+                        Err(e) => Self::Unreadable(e.to_string()),
+                    },
                     drift => Self::Drifted(drift),
                 }
             }
@@ -2727,6 +2759,7 @@ impl VaultState {
                 | Self::NotAddressed(_)
                 | Self::Unreadable(_)
                 | Self::ProcessControl(_)
+                | Self::Replayed(_)
                 | Self::Drifted(Drift::Behind { .. } | Drift::Ahead { .. })
         )
     }
@@ -2786,6 +2819,13 @@ impl VaultState {
             Self::Unauthentic(why) => (Level::Fail, why.clone()),
             Self::WrongAudience(why) => (Level::Fail, why.clone()),
             Self::NotAddressed(why) => (Level::Fail, why.clone()),
+            Self::Replayed(replacement) => (
+                Level::Fail,
+                format!(
+                    "repeats an older version - {}; refused by every read path",
+                    replaced(replacement)
+                ),
+            ),
             Self::Unreadable(why) => (Level::Fail, format!("unreadable - {why}")),
             Self::NoIdentity => (
                 Level::Warn,
@@ -2831,6 +2871,12 @@ impl VaultState {
             ),
             Self::Unreadable(_) => Some(
                 "the vault is missing or damaged - restore it from git history; `bitfort verify` fails on this state too",
+            ),
+            Self::Replayed(Replacement::Newer(_)) => Some(
+                "the vault repeats an older version that a later commit replaced - restore the newer one from git history, or re-sign this one with `bitfort rotate` if it is the one you want",
+            ),
+            Self::Replayed(Replacement::Removed(_) | Replacement::Replaced(_)) => Some(
+                "check `git log` for the vault file to see what became of it, then re-sign it with `bitfort rotate` if this older version is the one you want",
             ),
             Self::Drifted(Drift::Behind { .. }) => Some(
                 "the vault predates the current roster - re-sign it with `bitfort rotate` once you have checked what it holds, or restore the vault you want from git history first",
@@ -2882,6 +2928,15 @@ impl VaultState {
             }
             Self::NotAddressed(why) => {
                 json!({ "unlocked": false, "reason": "not-addressed", "error": why })
+            }
+            Self::Replayed(Replacement::Newer(commit)) => {
+                json!({ "unlocked": false, "reason": "replayed", "newer_in": commit })
+            }
+            Self::Replayed(Replacement::Removed(commit)) => {
+                json!({ "unlocked": false, "reason": "replayed", "removed_in": commit })
+            }
+            Self::Replayed(Replacement::Replaced(commit)) => {
+                json!({ "unlocked": false, "reason": "replayed", "replaced_in": commit })
             }
             Self::Unreadable(why) => {
                 json!({ "unlocked": false, "reason": "unreadable", "error": why })
@@ -3218,7 +3273,88 @@ fn open_vault(
 ) -> Result<Vault> {
     let vault = project.load_vault(env, key, verified)?;
     check_drift(&vault, &verified.roster, env, intent)?;
+    check_replay(
+        project,
+        env,
+        project.vault_replaced_by(env, verified, &vault)?,
+        intent,
+    )?;
     Ok(vault)
+}
+
+/// Apply the replay policy for `intent` to a vault, given what replaced the version it repeats
+/// (see [`bitfort_core::Project::vault_replaced_by`]). One that repeats a version a later
+/// commit replaced is an older file put back: authentic, and written for this roster, so only
+/// git history shows it, and its values may be ones changed since. Refused like a vault behind
+/// the roster; `rotate` re-signs it with a warning, the repair when that older version is the
+/// one wanted. Only a commit that holds a version has one to restore: `git checkout` of a
+/// commit that removed the file fails.
+fn check_replay(
+    project: &bitfort_core::Project,
+    env: &str,
+    replaced_by: Option<Replacement>,
+    intent: Use,
+) -> Result<()> {
+    let Some(replacement) = replaced_by else {
+        return Ok(());
+    };
+    let what = replaced(&replacement);
+    match intent {
+        Use::Resign => {
+            eprintln!(
+                "warning: re-signing the '{env}' vault, which repeats an older version ({what}); \
+                 check that it holds the values you want"
+            );
+            Ok(())
+        }
+        Use::Read | Use::Rewrite | Use::Ancestor => {
+            // The absolute path, quoted: git resolves a relative one against the current
+            // folder, and bitfort runs from any folder of the project.
+            let path = dotenv::shell_word(project.vault_path(env).as_os_str());
+            let restore = match (&replacement, path) {
+                (Replacement::Newer(commit), Some(path)) => format!(
+                    " Restore the newer one with `git checkout {} -- {path}`.",
+                    bitfort_core::git::short(commit)
+                ),
+                (Replacement::Newer(_), None) => " Restore the newer one from git history.".into(),
+                (Replacement::Removed(_) | Replacement::Replaced(_), Some(path)) => {
+                    format!(" See `git log -- {path}` before you re-sign it.")
+                }
+                (Replacement::Removed(_) | Replacement::Replaced(_), None) => {
+                    " See `git log` for the file.".into()
+                }
+            };
+            Err(Failure::hinted(
+                format!(
+                    "the '{env}' vault repeats an older version: {what}.\nIts values may have \
+                     been changed since - a rotated credential, say - and anyone who can commit \
+                     can put an older file back, so it is refused.{restore} If this older \
+                     version is the one you want, re-sign it."
+                ),
+                "bitfort rotate",
+            ))
+        }
+    }
+}
+
+/// What the commit that replaced a repeated version did, for the messages about it.
+fn replaced(replacement: &Replacement) -> String {
+    match replacement {
+        Replacement::Newer(commit) => {
+            format!(
+                "commit {} holds a newer one",
+                bitfort_core::git::short(commit)
+            )
+        }
+        Replacement::Removed(commit) => format!(
+            "commit {} removed it, and no later version would pass this check",
+            bitfort_core::git::short(commit)
+        ),
+        Replacement::Replaced(commit) => format!(
+            "commit {} replaced it, and no later version would pass this check",
+            bitfort_core::git::short(commit)
+        ),
+    }
 }
 
 fn discover(start: Option<&Path>) -> Result<bitfort_core::Project> {

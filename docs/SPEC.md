@@ -265,7 +265,14 @@ can provide.
   unmerged branch does not block the default branch for every clone that fetched it. A checked-out roster with a lower version is rejected as a downgrade with an
   explicit error naming the higher version it saw. This is the one check that can be unavailable:
   outside a repository, or in a shallow clone, BitFort reports that it is not enforced, and
-  `verify --strict` fails. The history read is the commits as they were made. Every git call
+  `verify --strict` fails. Git is asked from the nearest folder that holds a `.git`, so a bare
+  repository committed into the project folder is never taken for the repository. A `.git`
+  that git will not read (one another user owns, or one that names no repository) is not
+  "outside a repository": every command that asks git about the repository (every one that
+  verifies a roster, and `status`, `scan --staged`, `hook install`, `resolve` and `init`)
+  refuses there, names the repository and git's reason, and for another user's repository
+  names the fix, `git config --global --add safe.directory <path>`.
+  The history read is the commits as they were made. Every git call
   turns replace refs off and passes git no `GIT_*` variable but an allowlist (commit author and
   committer, and lazy-fetch authentication), since one variable after another
   (`GIT_REPLACE_REF_BASE`, `GIT_GRAFT_FILE`, `GIT_SHALLOW_FILE`, `GIT_NO_LAZY_FETCH`,

@@ -10,8 +10,9 @@
 //! weaker check, it is no check. So the three states are distinguished by
 //! [`repo_state`] and never collapsed:
 //!
-//! - [`RepoState::Outside`]: not a work tree, or no commits yet. The ceiling is unavailable
-//!   and the caller reports that (`--strict` refuses).
+//! - [`RepoState::Outside`]: no repository, or no commits yet. The ceiling is unavailable
+//!   and the caller reports that (`--strict` refuses). A `.git` that git will not read is an
+//!   error, never this state (see [`repo_root`]).
 //! - [`RepoState::Shallow`]: a work tree whose history is truncated, the `actions/checkout`
 //!   default. `git log` sees only the tip, so the ceiling would equal whatever version the
 //!   tip happens to carry - including a version an attacker just committed. Treated as
@@ -71,15 +72,15 @@ const KEPT_GIT_VARS: &[&str] = &[
 ];
 
 /// Whether Git can serve as the anti-rollback witness here. See the module docs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoState {
     /// Not inside a git work tree, or the repository has no commits yet.
     Outside,
-    /// A work tree with truncated history (`git clone --depth`). The ceiling is not
-    /// trustworthy: `git log` sees only what the shallow boundary kept.
-    Shallow,
-    /// Full history. The ceiling is enforceable.
-    Full,
+    /// A work tree with truncated history (`git clone --depth`), and its root. The ceiling is
+    /// not trustworthy: `git log` sees only what the shallow boundary kept.
+    Shallow { root: PathBuf },
+    /// Full history, and the work-tree root. The ceiling is enforceable.
+    Full { root: PathBuf },
 }
 
 /// Start a `git -C <repo_dir>` command with every `GIT_*` variable but [`KEPT_GIT_VARS`]
@@ -129,35 +130,113 @@ fn checked(cmd: &mut Command, what: &str) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// The work-tree root containing `dir` and whether its history is shallow, from one git call.
+/// `None` when no folder in or above `dir` holds a `.git`, or when git is not installed. See
+/// [`repo_root`] for where git is asked and for the errors.
+fn locate(dir: &Path) -> Result<Option<(PathBuf, bool)>> {
+    // Walked from the resolved path: a relative one has no folders above the current one, so a
+    // `.git` there went unseen, and a `..` in it would walk folders that do not hold `dir`.
+    let dir = match dir.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(_) => std::path::absolute(dir).map_err(|e| Error::file("resolve", dir, e))?,
+    };
+    let Some(repo) = dir.ancestors().find(|d| d.join(".git").exists()) else {
+        return Ok(None);
+    };
+    let Some(out) = git(
+        repo,
+        &[
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-toplevel",
+            "--is-shallow-repository",
+        ],
+    ) else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    // One line for each option, in the order given. The root is the lines between the other two,
+    // as a folder name may hold a newline.
+    let answer = text
+        .trim_end()
+        .split_once('\n')
+        .and_then(|(inside, rest)| Some((inside, rest.rsplit_once('\n')?)));
+    // Git before 2.15 does not know `--is-shallow-repository` and prints it back, so only
+    // `true` or `false` counts; anything else is not an answer, and a shallow clone must not
+    // read as a full one.
+    let shallow = |flag: &str| match flag {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    };
+    match answer {
+        Some(("true", (root, flag))) if out.status.success() && !root.is_empty() => {
+            let shallow = shallow(flag).ok_or_else(|| {
+                Error::Git(format!(
+                    "git at {} did not say whether its history is shallow; git 2.15 or later is \
+                     needed",
+                    repo.join(".git").display()
+                ))
+            })?;
+            Ok(Some((PathBuf::from(root), shallow)))
+        }
+        _ => {
+            let why = String::from_utf8_lossy(&out.stderr);
+            let why = match why.trim() {
+                "" => "it finds no work tree there",
+                why => why,
+            };
+            Err(Error::Git(format!(
+                "git will not read the repository at {}: {why}",
+                repo.join(".git").display()
+            )))
+        }
+    }
+}
+
+/// The absolute path of the work-tree root containing `dir`, or `None` when no folder in or
+/// above `dir` holds a `.git` or `git` is unavailable. Anti-rollback pathspecs are computed
+/// relative to this root so `git log`/`git show` agree on the roster file (both must be
+/// repo-root-relative), regardless of where `.bitfort/` sits under the repo.
+///
+/// Git is asked from the nearest folder that holds a `.git`, never from `dir`. Git reads that
+/// `.git` before anything else in the folder, so a bare repository committed into a folder
+/// below it (its `HEAD`, `objects/`, `refs/` and `config`) is never taken for the repository,
+/// by any version of git. Asked from the project folder, git found the planted one first: git
+/// 2.38 and later refuse it (`safe.bareRepository=explicit`), which read as "no repository" and
+/// made anti-rollback a warning anyone able to commit could cause. Older git, still the packaged
+/// git of Ubuntu 22.04, read it as the repository, with a `core.worktree` in its `config` that
+/// made it answer as a work tree, and so served the anti-rollback witness from history the
+/// attacker wrote.
+///
+/// # Errors
+///
+/// A `.git` that git will not read - one another user owns, or one that names no repository -
+/// is an error naming the repository and git's reason. It is never `None`, because that turns
+/// anti-rollback into a warning.
+pub fn repo_root(dir: &Path) -> Result<Option<PathBuf>> {
+    Ok(locate(dir)?.map(|(root, _)| root))
+}
+
 /// Classify `dir` for anti-rollback purposes. Never returns an error for "no repository":
 /// that is a legitimate state the caller reports. It does error when git is present but
-/// answering anomalously, because that must not read as "no history".
+/// answering anomalously, because that must not read as "no history", and for a `.git` git
+/// will not read (see [`repo_root`]).
 pub fn repo_state(dir: &Path) -> Result<RepoState> {
-    // git missing, or not a work tree -> outside. This is the one place a non-zero exit is
-    // an expected answer rather than a failure.
-    let Some(inside) = git(dir, &["rev-parse", "--is-inside-work-tree"]) else {
+    let Some((root, shallow)) = locate(dir)? else {
         return Ok(RepoState::Outside);
     };
-    if !inside.status.success() {
-        return Ok(RepoState::Outside);
-    }
     // A repo with no commits yet has no history to witness anything.
-    let Some(head) = git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]) else {
+    let Some(head) = git(&root, &["rev-parse", "--verify", "--quiet", "HEAD"]) else {
         return Ok(RepoState::Outside);
     };
     if !head.status.success() {
         return Ok(RepoState::Outside);
     }
-    // From here we are in a readable repo, so a failure is anomalous and is surfaced.
-    let shallow = git_checked(
-        dir,
-        &["rev-parse", "--is-shallow-repository"],
-        "shallow check",
-    )?;
-    if String::from_utf8_lossy(&shallow).trim() == "true" {
-        return Ok(RepoState::Shallow);
+    if shallow {
+        return Ok(RepoState::Shallow { root });
     }
-    Ok(RepoState::Full)
+    Ok(RepoState::Full { root })
 }
 
 /// Feed `specs` to one `git cat-file --batch` and hand each object's contents to `visit`, in
@@ -294,23 +373,6 @@ fn read_batch(
         )));
     }
     Ok(())
-}
-
-/// The absolute path of the work-tree root containing `dir`, or `None` if `dir` is not
-/// inside a Git work tree (or `git` is unavailable). Anti-rollback pathspecs are computed
-/// relative to this root so `git log`/`git show` agree on the roster file (both must be
-/// repo-root-relative), regardless of where `.bitfort/` sits under the repo.
-pub fn repo_root(dir: &Path) -> Option<PathBuf> {
-    let out = git(dir, &["rev-parse", "--show-toplevel"])?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if path.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(path))
-    }
 }
 
 /// The content of every committed revision of `rel_path` (relative to `repo_dir`) in the
@@ -609,6 +671,23 @@ fn parse_diff_index(raw: &[u8]) -> Result<Vec<(Vec<u8>, String)>> {
         return Err(malformed());
     }
     Ok(entries)
+}
+
+/// Whether git compares file names without regard to case here (`core.ignorecase`), which it
+/// sets when the disk does: on such a disk one name can reach a file tracked under another.
+pub fn ignores_case(repo_dir: &Path) -> Result<bool> {
+    let out = git_checked(
+        repo_dir,
+        &[
+            "config",
+            "--type=bool",
+            "--default=false",
+            "--get",
+            "core.ignorecase",
+        ],
+        "git config",
+    )?;
+    Ok(out.trim_ascii() == b"true")
 }
 
 /// The value of `core.hooksPath`, when it is set. A hook manager such as husky sets it, and
@@ -957,6 +1036,51 @@ mod tests {
     }
 
     #[test]
+    fn repo_state_reads_the_repository_and_never_a_bare_one_planted_below_it() {
+        // Regression: a bare repository committed into a project folder (its `HEAD`,
+        // `objects/` and `refs/`) answered instead of the repository (see [`repo_root`]).
+        let dir = tempfile::tempdir().unwrap();
+        init_at(dir.path());
+        commit_version(dir.path(), 1);
+        let app = dir.path().join("app");
+        fs::create_dir_all(app.join("objects")).unwrap();
+        fs::create_dir_all(app.join("refs")).unwrap();
+        fs::write(app.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(app.join("config"), "[core]\n\tworktree = .\n").unwrap();
+
+        let root = dir.path().canonicalize().unwrap();
+        assert_eq!(
+            repo_state(&app).unwrap(),
+            RepoState::Full { root: root.clone() }
+        );
+        assert_eq!(
+            repo_root(&app).unwrap().unwrap().canonicalize().unwrap(),
+            root
+        );
+    }
+
+    #[test]
+    fn a_repository_git_will_not_read_is_refused_and_never_outside() {
+        // A `.git` that git will not read (here one that names no repository; one another user
+        // owns is the common case) is not "no repository": that would turn anti-rollback into
+        // a warning.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+        let app = dir.path().join("app");
+        fs::create_dir_all(&app).unwrap();
+
+        let repo = dir.path().join(".git");
+        for err in [repo_state(&app).unwrap_err(), repo_root(&app).unwrap_err()] {
+            assert!(
+                matches!(&err, Error::Git(m) if m.contains("will not read")
+                    && m.contains(&repo.display().to_string())),
+                "expected a refusal that names {}, got {err:?}",
+                repo.display()
+            );
+        }
+    }
+
+    #[test]
     fn repo_state_distinguishes_outside_full_and_shallow() {
         // Shallow is the `actions/checkout` default. `git log` there sees only the tip, so a
         // ceiling read from it equals whatever version the tip carries - including one an
@@ -975,7 +1099,7 @@ mod tests {
 
         commit_version(&src, 1);
         commit_version(&src, 2);
-        assert_eq!(repo_state(&src).unwrap(), RepoState::Full);
+        assert!(matches!(repo_state(&src).unwrap(), RepoState::Full { .. }));
 
         let shallow = dir.path().join("shallow");
         run_git(
@@ -989,7 +1113,10 @@ mod tests {
                 shallow.to_str().unwrap(),
             ],
         );
-        assert_eq!(repo_state(&shallow).unwrap(), RepoState::Shallow);
+        assert!(matches!(
+            repo_state(&shallow).unwrap(),
+            RepoState::Shallow { .. }
+        ));
         // And the reason it must not be trusted: the predecessor is simply gone.
         assert_eq!(versions(&shallow), vec![2]);
     }
@@ -1049,9 +1176,15 @@ mod tests {
     #[test]
     fn init_repo_creates_a_work_tree() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(repo_root(dir.path()).is_none(), "not a repo before init");
+        assert!(
+            repo_root(dir.path()).unwrap().is_none(),
+            "not a repo before init"
+        );
         init_repo(dir.path()).unwrap();
-        assert!(repo_root(dir.path()).is_some(), "a work tree after init");
+        assert!(
+            repo_root(dir.path()).unwrap().is_some(),
+            "a work tree after init"
+        );
     }
 
     #[test]

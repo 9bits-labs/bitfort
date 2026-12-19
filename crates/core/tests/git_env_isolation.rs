@@ -159,9 +159,8 @@ fn shallow_file_cannot_turn_off_the_witness() {
     std::env::set_var("GIT_SHALLOW_FILE", &shallow);
     let state = repo_state(repo.path()).unwrap();
     std::env::remove_var("GIT_SHALLOW_FILE");
-    assert_eq!(
-        state,
-        RepoState::Full,
+    assert!(
+        matches!(state, RepoState::Full { .. }),
         "GIT_SHALLOW_FILE turned the witness off"
     );
 }
@@ -218,9 +217,8 @@ fn git_common_dir_cannot_disable_the_witness() {
     let got = highest(repo.path());
     std::env::remove_var("GIT_COMMON_DIR");
 
-    assert_eq!(
-        state,
-        RepoState::Full,
+    assert!(
+        matches!(state, RepoState::Full { .. }),
         "GIT_COMMON_DIR made the repository look absent"
     );
     assert_eq!(got, 42, "GIT_COMMON_DIR disabled the anti-rollback witness");
@@ -284,7 +282,7 @@ fn hooks_path_injection_is_ignored(
         !marker.exists(),
         "{label}: an injected core.hooksPath ran a planted hook"
     );
-    assert_eq!(state, RepoState::Full);
+    assert!(matches!(state, RepoState::Full { .. }));
     assert_eq!(got, 8, "{label}: injected git config reached the lookup");
 }
 
@@ -318,7 +316,10 @@ fn no_git_variable_outside_the_allowlist_reaches_git() {
     std::env::set_var("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
     let state = repo_state(repo.path()).unwrap();
     std::env::remove_var("GIT_TEST_ASSUME_DIFFERENT_OWNER");
-    assert_eq!(state, RepoState::Full, "a stray GIT_ variable reached git");
+    assert!(
+        matches!(state, RepoState::Full { .. }),
+        "a stray GIT_ variable reached git"
+    );
 }
 
 fn log_follow_in_global_config_cannot_hide_a_revision() {

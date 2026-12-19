@@ -391,6 +391,20 @@ fn scan_outside_a_git_repository_is_an_error() {
     );
 }
 
+#[test]
+fn scan_refuses_a_repository_git_will_not_read() {
+    // Regression: `scan --staged` said "not inside a git repository" with no way out.
+    let f = init_project();
+    std::fs::write(f.dir.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+    let out = scan(&f, &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        text(&out).contains("git will not read the repository"),
+        "{}",
+        text(&out)
+    );
+}
+
 // --- the hook, through `git commit` ---
 
 /// `PATH` with the directory of the `bitfort` under test first, as the hook needs it.

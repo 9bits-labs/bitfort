@@ -3,19 +3,20 @@
 //! The roster *chain* lives in `chain.json` (see [`crate::chain`]), so verification never
 //! reads Git history. What Git still provides, and no file in the working tree can, is an
 //! append-only record an attacker cannot rewrite quietly: the highest `roster_version` ever
-//! committed for a roster file. A reverted `keys.json` is rejected against that ceiling
-//! (docs/SPEC.md §4.3).
+//! committed for an environment's roster. A reverted `keys.json` is rejected against that
+//! ceiling (docs/SPEC.md §4.3).
 //!
 //! Fail model, and the reason it is spelled out: a ceiling that silently reads low is not a
 //! weaker check, it is no check. So the three states are distinguished by
 //! [`repo_state`] and never collapsed:
 //!
-//! - [`RepoState::Outside`]: not a work tree, or no commits yet. The ceiling is unavailable
-//!   and the caller reports that (`--strict` refuses).
+//! - [`RepoState::Outside`]: no repository, or no commits yet. The ceiling is unavailable
+//!   and the caller reports that (`--strict` refuses). A `.git` that git will not read is an
+//!   error, never this state (see [`repo_root`]).
 //! - [`RepoState::Shallow`]: a work tree whose history is truncated, the `actions/checkout`
-//!   default. `git log` sees only the tip, so the ceiling would equal whatever version the
-//!   tip happens to carry - including a version an attacker just committed. Treated as
-//!   unavailable, not as zero.
+//!   default. What the history holds is read, with `git rev-list` and `git diff-tree`, and a
+//!   downgrade it shows is refused. A roster newer than the cut can hide, so a roster that
+//!   nothing read refuses is reported as not enforced, never as a ceiling of zero.
 //! - [`RepoState::Full`]: the ceiling is enforced. From here every git or parse failure is
 //!   an error, never a degraded value.
 
@@ -71,15 +72,16 @@ const KEPT_GIT_VARS: &[&str] = &[
 ];
 
 /// Whether Git can serve as the anti-rollback witness here. See the module docs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoState {
     /// Not inside a git work tree, or the repository has no commits yet.
     Outside,
-    /// A work tree with truncated history (`git clone --depth`). The ceiling is not
-    /// trustworthy: `git log` sees only what the shallow boundary kept.
-    Shallow,
-    /// Full history. The ceiling is enforceable.
-    Full,
+    /// A work tree with truncated history (`git clone --depth`), and its root. A downgrade the
+    /// history it holds shows is refused; a roster past the cut can hide a newer one, so a pass
+    /// is reported as not enforced.
+    Shallow { root: PathBuf },
+    /// Full history, and the work-tree root. The ceiling is enforceable.
+    Full { root: PathBuf },
 }
 
 /// Start a `git -C <repo_dir>` command with every `GIT_*` variable but [`KEPT_GIT_VARS`]
@@ -159,35 +161,111 @@ fn checked_with_input(cmd: &mut Command, input: Vec<u8>, what: &str) -> Result<V
     Ok(out.stdout)
 }
 
+/// The work-tree root containing `dir` and whether its history is shallow, from one git call.
+/// `None` when no folder in or above `dir` holds a `.git`, or when git is not installed. See
+/// [`repo_root`] for where git is asked and for the errors.
+fn locate(dir: &Path) -> Result<Option<(PathBuf, bool)>> {
+    // Walked from the resolved path: a relative one has no folders above the current one, so a
+    // `.git` there went unseen, and a `..` in it would walk folders that do not hold `dir`.
+    let dir = match dir.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(_) => std::path::absolute(dir).map_err(|e| Error::file("resolve", dir, e))?,
+    };
+    let Some(repo) = dir.ancestors().find(|d| d.join(".git").exists()) else {
+        return Ok(None);
+    };
+    let Some(out) = git(
+        repo,
+        &[
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-toplevel",
+            "--is-shallow-repository",
+        ],
+    ) else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    // One line for each option, in the order given. The root is the lines between the other two,
+    // as a folder name may hold a newline.
+    let answer = text
+        .trim_end()
+        .split_once('\n')
+        .and_then(|(inside, rest)| Some((inside, rest.rsplit_once('\n')?)));
+    // Git before 2.15 does not know `--is-shallow-repository` and prints it back, so only
+    // `true` or `false` counts; anything else is not an answer, and a shallow clone must not
+    // read as a full one.
+    let shallow = |flag: &str| match flag {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    };
+    match answer {
+        Some(("true", (root, flag))) if out.status.success() && !root.is_empty() => {
+            let shallow = shallow(flag).ok_or_else(|| {
+                Error::Git(format!(
+                    "git at {} did not say whether its history is shallow; git 2.15 or later is \
+                     needed",
+                    repo.join(".git").display()
+                ))
+            })?;
+            Ok(Some((PathBuf::from(root), shallow)))
+        }
+        _ => {
+            let why = String::from_utf8_lossy(&out.stderr);
+            let why = match why.trim() {
+                "" => "it finds no work tree there",
+                why => why,
+            };
+            Err(Error::Git(format!(
+                "git will not read the repository at {}: {why}",
+                repo.join(".git").display()
+            )))
+        }
+    }
+}
+
+/// The absolute path of the work-tree root containing `dir`, or `None` when no folder in or
+/// above `dir` holds a `.git` or `git` is unavailable.
+///
+/// Git is asked from the nearest folder that holds a `.git`, never from `dir`. Git reads that
+/// `.git` before anything else in the folder, so a bare repository committed into a folder
+/// below it (its `HEAD`, `objects/`, `refs/` and `config`) is never taken for the repository,
+/// by any version of git. Asked from the project folder, git found the planted one first: git
+/// 2.38 and later refuse it (`safe.bareRepository=explicit`), which read as "no repository" and
+/// made anti-rollback a warning anyone able to commit could cause. Older git, still the packaged
+/// git of Ubuntu 22.04, read it as the repository, with a `core.worktree` in its `config` that
+/// made it answer as a work tree, and so served the anti-rollback witness from history the
+/// attacker wrote.
+///
+/// # Errors
+///
+/// A `.git` that git will not read - one another user owns, or one that names no repository -
+/// is an error naming the repository and git's reason. It is never `None`, because that turns
+/// anti-rollback into a warning.
+pub fn repo_root(dir: &Path) -> Result<Option<PathBuf>> {
+    Ok(locate(dir)?.map(|(root, _)| root))
+}
+
 /// Classify `dir` for anti-rollback purposes. Never returns an error for "no repository":
 /// that is a legitimate state the caller reports. It does error when git is present but
-/// answering anomalously, because that must not read as "no history".
+/// answering anomalously, because that must not read as "no history", and for a `.git` git
+/// will not read (see [`repo_root`]).
 pub fn repo_state(dir: &Path) -> Result<RepoState> {
-    // git missing, or not a work tree -> outside. This is the one place a non-zero exit is
-    // an expected answer rather than a failure.
-    let Some(inside) = git(dir, &["rev-parse", "--is-inside-work-tree"]) else {
+    let Some((root, shallow)) = locate(dir)? else {
         return Ok(RepoState::Outside);
     };
-    if !inside.status.success() {
-        return Ok(RepoState::Outside);
-    }
     // A repo with no commits yet has no history to witness anything.
-    let Some(head) = git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]) else {
+    let Some(head) = git(&root, &["rev-parse", "--verify", "--quiet", "HEAD"]) else {
         return Ok(RepoState::Outside);
     };
     if !head.status.success() {
         return Ok(RepoState::Outside);
     }
-    // From here we are in a readable repo, so a failure is anomalous and is surfaced.
-    let shallow = git_checked(
-        dir,
-        &["rev-parse", "--is-shallow-repository"],
-        "shallow check",
-    )?;
-    if String::from_utf8_lossy(&shallow).trim() == "true" {
-        return Ok(RepoState::Shallow);
+    if shallow {
+        return Ok(RepoState::Shallow { root });
     }
-    Ok(RepoState::Full)
+    Ok(RepoState::Full { root })
 }
 
 /// Feed `specs` to one `git cat-file --batch` and hand each object's contents to `visit`, in
@@ -208,8 +286,7 @@ fn cat_file_each(
     // The protocol is one spec per line, so a spec carrying a newline would be read as two -
     // and every answer after it would line up against the wrong request. That misreads a
     // present object as another one's content, or as absent, which is a silent wrong answer on
-    // the anti-rollback ceiling and on the merge inputs alike. It needs a path component with a
-    // newline in it, which is legal on unix.
+    // the merge inputs. It needs a path component with a newline in it, which is legal on unix.
     if let Some(bad) = specs.iter().find(|s| s.contains('\n')) {
         return Err(Error::Git(format!(
             "refusing to query git for a path containing a newline ({} bytes)",
@@ -272,7 +349,7 @@ fn cat_file_each(
 /// `<oid> <type> <size>\n<bytes>\n` or `<spec> missing\n`.
 ///
 /// Exactly `expected` answers, or an error. Output with fewer or more answers than specs does
-/// not line up with them, and a revision dropped here lowers the anti-rollback ceiling with no
+/// not line up with them, and an object dropped here lowers the anti-rollback ceiling with no
 /// error (invariant 3).
 fn read_batch(
     output: &mut impl BufRead,
@@ -326,86 +403,90 @@ fn read_batch(
     Ok(())
 }
 
-/// The absolute path of the work-tree root containing `dir`, or `None` if `dir` is not
-/// inside a Git work tree (or `git` is unavailable). Anti-rollback pathspecs are computed
-/// relative to this root so `git log`/`git show` agree on the roster file (both must be
-/// repo-root-relative), regardless of where `.bitfort/` sits under the repo.
-pub fn repo_root(dir: &Path) -> Option<PathBuf> {
-    let out = git(dir, &["rev-parse", "--show-toplevel"])?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if path.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(path))
-    }
+/// The commits the anti-rollback history starts from: HEAD and the default branch. HEAD alone
+/// let a branch forked before a member was removed (a pull request checked out to review, say)
+/// pass with the older roster. All refs would let a newer roster waiting on an unmerged branch
+/// block the default branch for every clone that fetched it.
+pub fn history_tips(repo_dir: &Path) -> Result<Vec<String>> {
+    let mut args = vec!["rev-parse", "HEAD"];
+    args.extend(default_branch(repo_dir));
+    let out = git_checked(repo_dir, &args, "git rev-parse")?;
+    Ok(String::from_utf8_lossy(&out)
+        .lines()
+        .map(str::to_string)
+        .collect())
 }
 
-/// The content of every committed revision of `rel_path` (relative to `repo_dir`) in the
-/// history of HEAD and of the default branch, newest first. The caller has already established
-/// [`RepoState::Full`], so every failure here is anomalous and is surfaced rather than degraded
-/// to an empty history.
+/// Every file that a commit in the history of `tips` wrote at a path `pathspec` matches: its
+/// path, as git spells it, and its blob id, each pair once, newest first. The caller has
+/// already established [`RepoState::Full`], so every failure here is anomalous and is surfaced
+/// rather than degraded to an empty history.
 ///
 /// Two details are load-bearing:
 ///
 /// - `--full-history`. Default history simplification drops the side of a merge whose copy of
 ///   the file was not kept, so an ordinary `git merge -s ours` could hide a committed roster
 ///   version entirely and let a downgrade pass.
-/// - `./<rel_path>`. Git reads a leading `:` in a pathspec as magic. A repository whose path
-///   starts with `:` would otherwise match nothing, exit 0, and report an empty history.
-pub fn committed_blobs(repo_dir: &Path, rel_path: &str) -> Result<Vec<Vec<u8>>> {
-    // Plumbing: `git log` reads the user's `log.*` settings, and `log.follow`, a common one,
-    // ends the history at a rename - pushed commits that renamed a decoy onto the roster hid
-    // every version before it.
-    //
-    // HEAD's history and the default branch's. HEAD alone let a branch forked before a member
-    // was removed - a pull request checked out to review, say - pass with the older roster. All
-    // refs would let a newer roster waiting on an unmerged branch block the default branch for
-    // every clone that fetched it.
-    let pathspec = format!("./{rel_path}");
-    let mut args = vec!["rev-list", "--full-history", "HEAD"];
-    let default = default_branch(repo_dir);
-    args.extend(default);
-    args.extend(["--", &pathspec]);
-    let stdout = git_checked(repo_dir, &args, "git rev-list")?;
-    let revisions: Vec<&str> = std::str::from_utf8(&stdout)
-        .map_err(|_| Error::Git("git rev-list wrote something other than commit ids".into()))?
-        .lines()
-        .collect();
-    let specs: Vec<String> = revisions
-        .iter()
-        .map(|rev| format!("{rev}:{rel_path}"))
-        .collect();
+/// - Plumbing only. `git log` reads the user's `log.*` settings, and `log.follow`, a common one,
+///   ends the history at a rename - pushed commits that renamed a decoy onto the roster hid
+///   every version before it.
+///
+/// The files are read with [`read_blobs`], by id, never by path: a commit chooses its paths,
+/// and one that git cannot be asked about by name (a newline in it) failed every command for
+/// good, since deleting the file does not take it out of history.
+pub fn committed_files(
+    repo_dir: &Path,
+    tips: &[String],
+    pathspec: &str,
+) -> Result<Vec<(Vec<u8>, String)>> {
+    let mut args = vec!["rev-list", "--full-history"];
+    args.extend(tips.iter().map(String::as_str));
+    args.extend(["--", pathspec]);
+    let commits = git_checked(repo_dir, &args, "git rev-list")?;
+    if commits.is_empty() {
+        return Ok(Vec::new());
+    }
+    // `-m` lists what a merge changed against each parent, `--root` what the first commit added.
+    // A deletion has no blob, and `parse_raw_diff` leaves out a submodule entry: neither is a
+    // roster, and either stays in history for good, so neither may stop the read.
+    let mut cmd = git_command(repo_dir);
+    cmd.args([
+        "diff-tree",
+        "-z",
+        "-r",
+        "-m",
+        "--root",
+        "--no-renames",
+        "--no-commit-id",
+        "--diff-filter=AMT",
+        "--stdin",
+        "--",
+        pathspec,
+    ]);
+    let changes = checked_with_input(&mut cmd, commits, "git diff-tree")?;
+    let mut seen = std::collections::HashSet::new();
+    Ok(parse_raw_diff(&changes)?
+        .into_iter()
+        .filter(|file| seen.insert(file.clone()))
+        .collect())
+}
 
-    let mut blobs = Vec::new();
-    let mut missing = Vec::new();
-    let mut answered = revisions.iter();
-    cat_file_each(repo_dir, &specs, |blob| {
-        let rev = answered.next();
-        match blob {
-            Some(blob) => blobs.push(blob),
-            None => missing.extend(rev),
-        }
-        Ok(())
-    })?;
-
-    // A revision where the path has no blob is normal history: the list also holds the commit
-    // that *deleted* the roster (a `git rm`, rename, or directory restructure), and one that put
-    // a submodule there. Skip those rather than failing: they stay in history for good, and
-    // failing would wedge every command. But git also reports a blob missing when the tree names
-    // a blob this clone does not have - a partial clone that could not fetch it - and skipping
-    // that lowered the ceiling with no error. The tree entry tells them apart.
-    for rev in missing {
-        if tree_entry_type(repo_dir, rev, rel_path)?.as_deref() == Some("blob") {
-            return Err(Error::Git(format!(
-                "the roster committed at {rev} is not available in this clone, so the \
+/// The content of each blob in `ids`, in order. Every id comes from a committed tree, so a
+/// missing one is a blob this clone does not have - a partial clone that could not fetch it -
+/// and skipping it would lower the anti-rollback ceiling with no error.
+pub fn read_blobs(repo_dir: &Path, ids: &[String]) -> Result<Vec<Vec<u8>>> {
+    let mut blobs = Vec::with_capacity(ids.len());
+    cat_file_each(repo_dir, ids, |blob| {
+        blobs.push(blob.ok_or_else(|| {
+            Error::Git(
+                "a roster committed in this history is not available in this clone, so the \
                  anti-rollback ceiling cannot be computed; fetch it (a partial clone needs its \
                  remote) or clone the repository in full"
-            )));
-        }
-    }
+                    .into(),
+            )
+        })?);
+        Ok(())
+    })?;
     Ok(blobs)
 }
 
@@ -787,6 +868,107 @@ pub fn replaced_by<I: Eq + std::hash::Hash>(
     }
 }
 
+/// The work trees of the repositories that hold the one at `repo_dir` as a submodule, nearest
+/// first: its superproject, that one's, and so on. A commit can replace a project folder with
+/// a submodule whose repository someone else wrote, nested as deep as they like; the history
+/// that held the project before is in one of these.
+///
+/// They are found on disk, never through git's record of its submodules, which compares names
+/// byte for byte: a submodule checked out under another spelling of its name (by case, on a
+/// disk that ignores case, or in another Unicode form) had no superproject. A work tree whose
+/// `.git` is a file is a submodule as git checks it out when its git directory lies in the
+/// `modules` folder of the repository that holds it, the nearest folder above it that has a
+/// `.git`; the walk goes on there. It ends at a repository whose `.git` is a folder, at a
+/// linked worktree (`git worktree add`), which is another checkout of the same repository on a
+/// branch of its own, and at a `.git` file that is neither: a repository kept elsewhere
+/// (`git init --separate-git-dir`) is a repository of its own, whatever surrounds it. Git is
+/// asked from the folder that holds a submodule's `.git`, so it reads that one first, and one it
+/// will not read is an error, never a repository fewer.
+pub fn superproject_roots(repo_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut roots = Vec::new();
+    let mut inner = repo_dir;
+    while inner.join(".git").is_file() {
+        let (git_dir, common_dir) = git_dirs(inner)?;
+        if git_dir != common_dir {
+            break;
+        }
+        let Some(outer) = inner
+            .ancestors()
+            .skip(1)
+            .find(|dir| dir.join(".git").exists())
+        else {
+            break;
+        };
+        if !keeps_submodule(outer, &git_dir) {
+            break;
+        }
+        // A `.git` there that git refuses is an error from `repo_root`, naming git's reason.
+        roots.push(repo_root(outer)?.ok_or_else(|| {
+            Error::Git(format!(
+                "git did not answer for the repository at {}",
+                outer.join(".git").display()
+            ))
+        })?);
+        inner = outer;
+    }
+    Ok(roots)
+}
+
+/// The git directory of the work tree at `dir`, and the common one that its repository shares
+/// with the main work tree; they differ in a linked worktree. Both are absolute and resolved.
+fn git_dirs(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    let out = git_checked(
+        dir,
+        &["rev-parse", "--git-dir", "--git-common-dir"],
+        "git rev-parse",
+    )?;
+    // Each is relative to `dir` unless git wrote it absolute, which `join` keeps as it is.
+    let resolve = |line: &str| {
+        let path = dir.join(line);
+        path.canonicalize().map_err(|e| {
+            Error::Git(format!(
+                "cannot resolve {}: {e}",
+                crate::dotenv::quoted_path(&path)
+            ))
+        })
+    };
+    let mut lines = std::str::from_utf8(&out)
+        .map_err(|_| Error::Git("git rev-parse wrote a path that is not UTF-8".into()))?
+        .lines();
+    let (Some(git_dir), Some(common), None) = (lines.next(), lines.next(), lines.next()) else {
+        return Err(Error::Git(
+            "git rev-parse wrote an answer this build cannot read".into(),
+        ));
+    };
+    Ok((resolve(git_dir)?, resolve(common)?))
+}
+
+/// Whether `git_dir` lies in the `modules` folder of the repository whose work tree is `outer`:
+/// its git directory, or the common one when `outer` is a linked worktree. Read from the files
+/// git keeps, without asking git, so a `.git` that git will not read holds nothing.
+fn keeps_submodule(outer: &Path, git_dir: &Path) -> bool {
+    let dot_git = outer.join(".git");
+    let own = if dot_git.is_dir() {
+        Some(dot_git)
+    } else {
+        std::fs::read_to_string(&dot_git).ok().and_then(|text| {
+            text.trim()
+                .strip_prefix("gitdir:")
+                .map(|p| outer.join(p.trim()))
+        })
+    };
+    let Some(own) = own.and_then(|dir| dir.canonicalize().ok()) else {
+        return false;
+    };
+    let common = std::fs::read_to_string(own.join("commondir"))
+        .ok()
+        .and_then(|text| own.join(text.trim()).canonicalize().ok());
+    [Some(own), common]
+        .into_iter()
+        .flatten()
+        .any(|dir| git_dir.starts_with(dir.join("modules")))
+}
+
 /// The remote's default branch (`origin/HEAD`, which `git clone` sets), else a local `main`, else
 /// a local `master` (git's own default name), whichever first names a commit.
 fn default_branch(repo_dir: &Path) -> Option<&'static str> {
@@ -810,29 +992,6 @@ fn default_branch(repo_dir: &Path) -> Option<&'static str> {
     })
 }
 
-/// The type of the entry `rev`'s tree holds at `rel_path` (`blob`, `tree`, or `commit` for a
-/// submodule), or `None` when it holds nothing there. Reads trees only, so it works where the
-/// blob is not available.
-fn tree_entry_type(repo_dir: &Path, rev: &str, rel_path: &str) -> Result<Option<String>> {
-    let pathspec = format!("./{rel_path}");
-    let out = git_checked(
-        repo_dir,
-        &["ls-tree", "-z", rev, "--", &pathspec],
-        "git ls-tree",
-    )?;
-    // Each record is `<mode> <type> <id>\t<path>`. The pathspec can match other names, so only
-    // an exact path counts.
-    Ok(out
-        .split(|b| *b == 0)
-        .filter_map(|record| {
-            let tab = record.iter().position(|b| *b == b'\t')?;
-            let (meta, path) = (&record[..tab], &record[tab + 1..]);
-            let kind = std::str::from_utf8(meta).ok()?.split(' ').nth(1)?;
-            (path == rel_path.as_bytes()).then(|| kind.to_string())
-        })
-        .next())
-}
-
 /// The three unmerged index entries for `rel_path` - stage 1 the common ancestor, stage 2
 /// ours, stage 3 theirs - each `None` when the index holds no such stage.
 ///
@@ -854,8 +1013,6 @@ fn tree_entry_type(repo_dir: &Path, rev: &str, rel_path: &str) -> Result<Option<
 /// - **nothing** - git has no conflict here. The path was `git add`ed, the merge was
 ///   committed, or the markers in the file came from somewhere other than a merge.
 pub fn unmerged_stages(repo_dir: &Path, rel_path: &str) -> Result<[Option<Vec<u8>>; 3]> {
-    // `<stage>:<path>` is index syntax, not a pathspec, so the `./` guard `committed_blobs`
-    // needs does not apply - and would be read as part of the path here.
     let specs: Vec<String> = (1..=3).map(|s| format!(":{s}:{rel_path}")).collect();
     let mut stages = Vec::with_capacity(3);
     cat_file_each(repo_dir, &specs, |stage| {
@@ -883,6 +1040,18 @@ impl Staged {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// The staged paths for which `wanted` holds and whose file on disk is not what is staged
+    /// for them (see [`stored_apart_from_disk`]). A path that is not UTF-8 is never wanted.
+    pub fn apart_from_disk(&self, wanted: impl Fn(&str) -> bool) -> Result<Vec<String>> {
+        let files: Vec<(&str, &str)> = self
+            .entries
+            .iter()
+            .filter_map(|(path, id)| Some((std::str::from_utf8(path).ok()?, id.as_str())))
+            .filter(|(path, _)| wanted(path))
+            .collect();
+        stored_apart_from_disk(&self.repo_dir, &files)
     }
 
     /// Hand each file's path and staged content to `visit`, one file at a time, so only one
@@ -973,16 +1142,17 @@ pub fn staged(repo_dir: &Path, index: Option<&Path>) -> Result<Staged> {
     }
     Ok(Staged {
         repo_dir: repo_dir.to_path_buf(),
-        entries: parse_diff_index(&checked(&mut cmd, "git diff-index")?)?,
+        entries: parse_raw_diff(&checked(&mut cmd, "git diff-index")?)?,
     })
 }
 
-/// Parse `git diff-index -z` output into each path and the object id staged for it, leaving out
-/// submodules. A record is `:<old mode> <new mode> <old id> <new id> <status>` and the path,
-/// each ended by a NUL. Anything else is an error: a record skipped here is a file not scanned.
-fn parse_diff_index(raw: &[u8]) -> Result<Vec<(Vec<u8>, String)>> {
+/// Parse `git diff-index -z` or `git diff-tree -z` output into each path and the object id it
+/// names on the new side, leaving out submodules. A record is `:<old mode> <new mode> <old id>
+/// <new id> <status>` and the path, each ended by a NUL. Anything else is an error: a record
+/// skipped here is a file not scanned, or a roster not counted.
+fn parse_raw_diff(raw: &[u8]) -> Result<Vec<(Vec<u8>, String)>> {
     const SUBMODULE: &str = "160000";
-    let malformed = || Error::Git("git diff-index wrote a record this build cannot read".into());
+    let malformed = || Error::Git("git wrote a diff record this build cannot read".into());
     let mut fields = raw.split(|b| *b == 0);
     let mut entries = Vec::new();
     while let Some(meta) = fields.next() {
@@ -1107,10 +1277,11 @@ pub fn converting_attributes(
         .collect())
 }
 
-/// The files the index holds below `dir` that match `pathspecs`, each relative to `dir`, as
-/// the raw bytes of its path. Errs outside a git work tree.
-pub fn tracked(dir: &Path, pathspecs: &[&str]) -> Result<Vec<Vec<u8>>> {
-    let mut args = vec!["ls-files", "-z", "--"];
+/// Run `git ls-files -z` with `flags`, and split the NUL-ended paths it writes.
+fn ls_files(dir: &Path, flags: &[&str], pathspecs: &[&str]) -> Result<Vec<Vec<u8>>> {
+    let mut args = vec!["ls-files", "-z"];
+    args.extend_from_slice(flags);
+    args.push("--");
     args.extend_from_slice(pathspecs);
     let out = git_checked(dir, &args, "git ls-files failed")?;
     Ok(out
@@ -1118,6 +1289,111 @@ pub fn tracked(dir: &Path, pathspecs: &[&str]) -> Result<Vec<Vec<u8>>> {
         .filter(|path| !path.is_empty())
         .map(<[u8]>::to_vec)
         .collect())
+}
+
+/// The files the index holds below `dir` that match `pathspecs`, each relative to `dir`, as
+/// the raw bytes of its path. Errs outside a git work tree.
+pub fn tracked(dir: &Path, pathspecs: &[&str]) -> Result<Vec<Vec<u8>>> {
+    ls_files(dir, &[], pathspecs)
+}
+
+/// The files among `paths` (relative to `dir`, each taken literally) that `git ls-files -m`
+/// reports as changed since the index recorded them. Git compares the file's stat data with
+/// the index first and reads its content only when that differs, so a file written back with
+/// the stat data it had reads as unchanged.
+pub fn modified(dir: &Path, paths: &[String]) -> Result<Vec<Vec<u8>>> {
+    let literal: Vec<String> = paths.iter().map(|p| format!(":(literal){p}")).collect();
+    let literal: Vec<&str> = literal.iter().map(String::as_str).collect();
+    ls_files(dir, &["-m"], &literal)
+}
+
+/// One entry of the index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexEntry {
+    /// The id of the blob the index holds.
+    pub id: String,
+    /// 0 for a file, 1 to 3 for a side of a merge conflict.
+    pub stage: u8,
+    /// Marked with `git update-index --assume-unchanged`: git does not look at the file.
+    pub assume_unchanged: bool,
+    /// Marked with `git update-index --skip-worktree`: git does not look at the file.
+    pub skip_worktree: bool,
+    /// Relative to the directory git ran in, as git wrote it (bytes: it need not be UTF-8).
+    pub path: Vec<u8>,
+}
+
+/// The index entries below `dir` that match `pathspec`, with the blob id each holds. Errs
+/// outside a git work tree.
+pub fn index_entries(dir: &Path, pathspec: &str) -> Result<Vec<IndexEntry>> {
+    let out = git_checked(
+        dir,
+        &["ls-files", "-z", "--stage", "-v", "--", pathspec],
+        "git ls-files",
+    )?;
+    let malformed = || Error::Git("git ls-files wrote a record this build cannot read".into());
+    out.split(|&b| b == 0)
+        .filter(|record| !record.is_empty())
+        .map(|record| {
+            // `<tag> <mode> <id> <stage>\t<path>`; the tag is lowercase for a file marked
+            // assume-unchanged, and `S` for one marked skip-worktree.
+            let tab = record
+                .iter()
+                .position(|&b| b == b'\t')
+                .ok_or_else(malformed)?;
+            let meta = std::str::from_utf8(&record[..tab]).map_err(|_| malformed())?;
+            let [tag, _, id, stage] = meta.split(' ').collect::<Vec<_>>()[..] else {
+                return Err(malformed());
+            };
+            Ok(IndexEntry {
+                id: id.to_string(),
+                stage: stage.parse().map_err(|_| malformed())?,
+                assume_unchanged: tag.chars().all(|c| c.is_ascii_lowercase()),
+                skip_worktree: tag.eq_ignore_ascii_case("s"),
+                path: record[tab + 1..].to_vec(),
+            })
+        })
+        .collect()
+}
+
+/// The paths among `files` - a path relative to `dir` and the id of the blob git holds for it -
+/// whose file on disk is not that blob once line endings are set aside (CRLF read as LF on both
+/// sides). Git stores a file converted by a `.gitattributes` rule with `working-tree-encoding`,
+/// `filter` or `ident`, or one that a later change in the working tree no longer matches; `text`
+/// and `eol` change line endings only, which the parsers of the signed files accept. A path with
+/// no file on disk is left out.
+pub fn stored_apart_from_disk(dir: &Path, files: &[(&str, &str)]) -> Result<Vec<String>> {
+    let present: Vec<(&str, &str, Vec<u8>)> = files
+        .iter()
+        .filter(|(path, _)| {
+            dir.join(path)
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_file())
+        })
+        .map(|&(path, id)| {
+            let bytes = std::fs::read(dir.join(path))
+                .map_err(|e| Error::file("read", &dir.join(path), e))?;
+            Ok((path, id, bytes))
+        })
+        .collect::<Result<_>>()?;
+    let ids: Vec<String> = present.iter().map(|(_, id, _)| id.to_string()).collect();
+    let stored = read_blobs(dir, &ids)?;
+    Ok(present
+        .iter()
+        .zip(stored)
+        .filter(|((_, _, on_disk), stored)| without_crlf(on_disk) != without_crlf(stored))
+        .map(|((path, _, _), _)| (*path).to_string())
+        .collect())
+}
+
+/// `bytes` with each CRLF read as LF.
+fn without_crlf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for (i, &byte) in bytes.iter().enumerate() {
+        if !(byte == b'\r' && bytes.get(i + 1) == Some(&b'\n')) {
+            out.push(byte);
+        }
+    }
+    out
 }
 
 /// A staging file left by a hard crash between a write and its rename. Excluded from every
@@ -1172,6 +1448,16 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "git {args:?} failed");
+    }
+
+    /// Every blob committed at a path `pathspec` matches, in the history the ceiling reads.
+    fn committed_blobs(dir: &Path, pathspec: &str) -> Result<Vec<Vec<u8>>> {
+        let tips = history_tips(dir)?;
+        let files = committed_files(dir, &tips, pathspec)?;
+        read_blobs(
+            dir,
+            &files.into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
+        )
     }
 
     fn init_at(dir: &Path) {
@@ -1747,10 +2033,55 @@ mod tests {
     }
 
     #[test]
+    fn repo_state_reads_the_repository_and_never_a_bare_one_planted_below_it() {
+        // Regression: a bare repository committed into a project folder (its `HEAD`,
+        // `objects/` and `refs/`) answered instead of the repository (see [`repo_root`]).
+        let dir = tempfile::tempdir().unwrap();
+        init_at(dir.path());
+        commit_version(dir.path(), 1);
+        let app = dir.path().join("app");
+        fs::create_dir_all(app.join("objects")).unwrap();
+        fs::create_dir_all(app.join("refs")).unwrap();
+        fs::write(app.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(app.join("config"), "[core]\n\tworktree = .\n").unwrap();
+
+        let root = dir.path().canonicalize().unwrap();
+        assert_eq!(
+            repo_state(&app).unwrap(),
+            RepoState::Full { root: root.clone() }
+        );
+        assert_eq!(
+            repo_root(&app).unwrap().unwrap().canonicalize().unwrap(),
+            root
+        );
+    }
+
+    #[test]
+    fn a_repository_git_will_not_read_is_refused_and_never_outside() {
+        // A `.git` that git will not read (here one that names no repository; one another user
+        // owns is the common case) is not "no repository": that would turn anti-rollback into
+        // a warning.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+        let app = dir.path().join("app");
+        fs::create_dir_all(&app).unwrap();
+
+        let repo = dir.path().join(".git");
+        for err in [repo_state(&app).unwrap_err(), repo_root(&app).unwrap_err()] {
+            assert!(
+                matches!(&err, Error::Git(m) if m.contains("will not read")
+                    && m.contains(&repo.display().to_string())),
+                "expected a refusal that names {}, got {err:?}",
+                repo.display()
+            );
+        }
+    }
+
+    #[test]
     fn repo_state_distinguishes_outside_full_and_shallow() {
-        // Shallow is the `actions/checkout` default. `git log` there sees only the tip, so a
-        // ceiling read from it equals whatever version the tip carries - including one an
-        // attacker just committed. It must never be reported as enforceable.
+        // Shallow is the `actions/checkout` default. Its history ends at the cut, so a ceiling
+        // read from it can equal whatever version the tip carries - including one an attacker
+        // just committed. It is never reported as enforceable.
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(repo_state(dir.path()).unwrap(), RepoState::Outside);
 
@@ -1765,7 +2096,7 @@ mod tests {
 
         commit_version(&src, 1);
         commit_version(&src, 2);
-        assert_eq!(repo_state(&src).unwrap(), RepoState::Full);
+        assert!(matches!(repo_state(&src).unwrap(), RepoState::Full { .. }));
 
         let shallow = dir.path().join("shallow");
         run_git(
@@ -1779,7 +2110,10 @@ mod tests {
                 shallow.to_str().unwrap(),
             ],
         );
-        assert_eq!(repo_state(&shallow).unwrap(), RepoState::Shallow);
+        assert!(matches!(
+            repo_state(&shallow).unwrap(),
+            RepoState::Shallow { .. }
+        ));
         // And the reason it must not be trusted: the predecessor is simply gone.
         assert_eq!(versions(&shallow), vec![2]);
     }
@@ -1839,9 +2173,15 @@ mod tests {
     #[test]
     fn init_repo_creates_a_work_tree() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(repo_root(dir.path()).is_none(), "not a repo before init");
+        assert!(
+            repo_root(dir.path()).unwrap().is_none(),
+            "not a repo before init"
+        );
         init_repo(dir.path()).unwrap();
-        assert!(repo_root(dir.path()).is_some(), "a work tree after init");
+        assert!(
+            repo_root(dir.path()).unwrap().is_some(),
+            "a work tree after init"
+        );
     }
 
     #[test]
@@ -2021,7 +2361,7 @@ mod tests {
 
     #[test]
     fn read_batch_rejects_fewer_answers_than_specs() {
-        // A short answer used to come back as a short list, and `committed_blobs` would then
+        // A short answer used to come back as a short list, and the ceiling would then
         // compute the anti-rollback ceiling from fewer revisions than git has.
         let err = read_all(b"abc123 blob 5\nhello\n", 2).unwrap_err();
         assert!(err.to_string().contains("after 1 of 2 answers"), "{err}");
@@ -2206,30 +2546,85 @@ mod tests {
         assert!(staged(dir.path(), None).is_err());
     }
 
+    /// The blob id the index holds for `path`.
+    fn staged_id(dir: &Path, path: &str) -> String {
+        let out = git_checked(dir, &["rev-parse", &format!(":{path}")], "rev-parse").unwrap();
+        String::from_utf8(out).unwrap().trim().to_string()
+    }
+
     #[test]
-    fn parse_diff_index_reads_records_and_leaves_out_submodules() {
+    fn index_entries_list_the_blob_and_stage_of_each_path_in_any_case() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        fs::create_dir(repo.path().join("Dir")).unwrap();
+        fs::write(repo.path().join("Dir/a b.txt"), "x").unwrap();
+        fs::write(repo.path().join("other.txt"), "y").unwrap();
+        run_git(repo.path(), &["add", "-A"]);
+
+        let entries = index_entries(repo.path(), ":(icase)dir").unwrap();
+        assert_eq!(
+            entries,
+            [IndexEntry {
+                id: staged_id(repo.path(), "Dir/a b.txt"),
+                stage: 0,
+                assume_unchanged: false,
+                skip_worktree: false,
+                path: b"Dir/a b.txt".to_vec()
+            }]
+        );
+    }
+
+    #[test]
+    fn stored_apart_from_disk_names_the_files_that_differ_from_their_blob() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        fs::write(repo.path().join("same.txt"), "x").unwrap();
+        fs::write(repo.path().join("changed.txt"), "y").unwrap();
+        run_git(repo.path(), &["add", "-A"]);
+        let same = staged_id(repo.path(), "same.txt");
+        let changed = staged_id(repo.path(), "changed.txt");
+        fs::write(repo.path().join("changed.txt"), "z").unwrap();
+
+        let files = [
+            ("same.txt", same.as_str()),
+            ("changed.txt", changed.as_str()),
+            ("gone.txt", changed.as_str()),
+        ];
+        assert_eq!(
+            stored_apart_from_disk(repo.path(), &files).unwrap(),
+            ["changed.txt"]
+        );
+        assert!(stored_apart_from_disk(repo.path(), &[]).unwrap().is_empty());
+        assert_eq!(
+            modified(repo.path(), &["changed.txt".to_string()]).unwrap(),
+            [b"changed.txt".to_vec()]
+        );
+    }
+
+    #[test]
+    fn parse_raw_diff_reads_records_and_leaves_out_submodules() {
         let raw = b":000000 100644 0000 aaaa A\0new.txt\0\
                     :160000 160000 bbbb cccc M\0vendor/lib\0\
                     :100644 100755 dddd eeee M\0run.sh\0";
         assert_eq!(
-            parse_diff_index(raw).unwrap(),
+            parse_raw_diff(raw).unwrap(),
             [
                 (b"new.txt".to_vec(), "aaaa".to_string()),
                 (b"run.sh".to_vec(), "eeee".to_string()),
             ]
         );
-        assert!(parse_diff_index(b"").unwrap().is_empty());
+        assert!(parse_raw_diff(b"").unwrap().is_empty());
     }
 
     #[test]
-    fn parse_diff_index_refuses_what_it_cannot_read() {
+    fn parse_raw_diff_refuses_what_it_cannot_read() {
         for raw in [
             &b":100644 100644 aaaa bbbb M\0"[..],
             b":100644 100644 aaaa M\0a.txt\0",
             b"100644 100644 aaaa bbbb M\0a.txt\0",
             b":100644 100644 aaaa bbbb M\0a.txt\0\0trailing",
         ] {
-            assert!(parse_diff_index(raw).is_err(), "{raw:?}");
+            assert!(parse_raw_diff(raw).is_err(), "{raw:?}");
         }
     }
 

@@ -328,8 +328,9 @@ impl Roster {
     /// - `previous`: the immediately-preceding valid roster (`None` when verifying
     ///   version 1). Must be exactly `roster_version - 1`.
     /// - `anchor_fingerprint`: the pinned trust anchor (docs/SPEC.md §5.1).
-    /// - `highest_known_version`: the greatest `roster_version` seen in Git history for
-    ///   this file (0 if unknown); a lower current version is a rejected downgrade.
+    /// - `highest_known_version`: the anti-rollback ceiling, the greatest `roster_version`
+    ///   committed for this environment (0 if unknown); a lower current version is a rejected
+    ///   downgrade.
     /// - `expected_env`: the environment directory this roster was loaded from.
     pub fn verify(
         &self,

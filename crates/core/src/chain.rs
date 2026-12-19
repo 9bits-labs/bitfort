@@ -17,8 +17,6 @@
 //! predecessor's signing bytes, so a link cannot be swapped, reordered, or dropped without
 //! breaking its successor.
 
-use std::collections::HashSet;
-
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -171,22 +169,6 @@ impl Chain {
             highest_known_version,
             expected_env,
         )
-    }
-
-    /// Every signing key that holds, or has ever held, maintainer authority in this
-    /// environment: the maintainers of each chain link plus those of `current`.
-    ///
-    /// This is the filter the anti-rollback ceiling uses. A committed roster only counts
-    /// toward the ceiling if one of these keys signed it. Without the filter, anyone able to
-    /// commit could push `{"roster_version": u64::MAX}` and wedge every write path forever,
-    /// because the ceiling is read before any signature is checked.
-    pub fn known_maintainer_keys(&self, current: &Roster) -> HashSet<String> {
-        self.rosters
-            .iter()
-            .chain(std::iter::once(current))
-            .flat_map(|r| r.maintainers())
-            .map(|m| m.sign_pubkey.clone())
-            .collect()
     }
 }
 
@@ -357,27 +339,6 @@ mod tests {
         chain.append(r1.clone()).unwrap();
         // v1 again: the chain already ends at v1, so the next append must be v2.
         assert!(chain.append(r1).is_err());
-    }
-
-    #[test]
-    fn known_maintainer_keys_spans_the_whole_chain() {
-        // A maintainer removed at v3 must still count, so a legitimate roster they signed
-        // is not ignored by the anti-rollback ceiling filter.
-        let alice = Identity::generate().unwrap();
-        let bob = Identity::generate().unwrap();
-        let (r1, _) = v1(&alice);
-        let mut chain = Chain::new();
-        let r2 = advance(&mut chain, r1, &alice, |m| {
-            m.push(member(&bob, "bob", Role::Maintainer))
-        });
-        let r3 = advance(&mut chain, r2, &alice, |m| m.truncate(1)); // bob removed
-
-        let keys = chain.known_maintainer_keys(&r3);
-        assert!(keys.contains(&alice.sign_pubkey()));
-        assert!(
-            keys.contains(&bob.sign_pubkey()),
-            "history must still count"
-        );
     }
 
     #[test]

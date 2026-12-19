@@ -111,6 +111,100 @@ fn every_write_path_reports_an_absent_rollback_witness() {
 }
 
 #[test]
+fn a_bare_repository_planted_in_the_project_folder_does_not_hide_a_rollback() {
+    // Regression: a bare repository committed into the project folder (`HEAD`, `objects/`,
+    // `refs/`, and a `config` that gives them a work tree) answered instead of the repository
+    // (see `git::repo_root`). Git 2.38 and later refused it, which read as "not a git
+    // repository", so anti-rollback was only a warning; older git read it as the repository.
+    // Either way a removed member put the old roster back, and the next secret a maintainer set
+    // reached that member. The real history catches the rollback, with the git installed and
+    // with one that ignores `safe.bareRepository`.
+    use bitfort_core::Identity;
+    use std::fs;
+
+    let alice = Identity::generate().unwrap();
+    let bob = Identity::generate().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let app = repo.path().join("app");
+    fs::create_dir(&app).unwrap();
+    git(repo.path(), &["init", "-q"]);
+    bf(&app, &alice)
+        .args(["init", "--name", "alice", "--no-agents-md"])
+        .assert()
+        .success();
+    git_commit_all(repo.path(), "init");
+    bf(&app, &alice)
+        .args(["member", "add", &invite_for(&bob, "bob")])
+        .assert()
+        .success();
+    git_commit_all(repo.path(), "add bob");
+    let env_dir = project(&app).env_dir("development");
+    let v2: Vec<(String, Vec<u8>)> = ["keys.json", "chain.json", "vault.enc"]
+        .into_iter()
+        .map(|name| (name.to_string(), fs::read(env_dir.join(name)).unwrap()))
+        .collect();
+    bf(&app, &alice)
+        .args(["member", "rm", "bob", "--yes"])
+        .assert()
+        .success();
+    git_commit_all(repo.path(), "remove bob");
+
+    // bob's commit: the environment as it was at v2, and a bare repository's files beside it.
+    for (name, bytes) in &v2 {
+        fs::write(env_dir.join(name), bytes).unwrap();
+    }
+    fs::create_dir_all(app.join("objects")).unwrap();
+    fs::create_dir_all(app.join("refs")).unwrap();
+    fs::write(app.join("objects/keep"), "").unwrap();
+    fs::write(app.join("refs/keep"), "").unwrap();
+    fs::write(app.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        app.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tworktree = .\n",
+    )
+    .unwrap();
+    git_commit_all(repo.path(), "bob");
+
+    let old_git_dir = tempfile::tempdir().unwrap();
+    old_git(old_git_dir.path());
+
+    for path in [
+        std::env::var_os("PATH").unwrap(),
+        path_with(old_git_dir.path()),
+    ] {
+        for args in [vec!["set", "NEW_SECRET=x"], vec!["list"], vec!["verify"]] {
+            bf(&app, &alice)
+                .env("PATH", &path)
+                .args(&args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("downgrade rejected"));
+        }
+        bf(&app, &bob)
+            .env("PATH", &path)
+            .arg("list")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("downgrade rejected"));
+    }
+}
+
+#[test]
+fn status_refuses_a_repository_git_will_not_read() {
+    // Regression: `status` listed every `.env` as untracked where git will not read the
+    // repository (a `.git` that names no repository stands in for one another user owns).
+    let f = init_project();
+    std::fs::write(f.dir.path().join(".env"), "NEW_KEY=abc\n").unwrap();
+    std::fs::write(f.dir.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+    bf(f.dir.path(), &f.id)
+        .arg("status")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("git will not read the repository"))
+        .stdout(predicate::str::contains("untracked").not());
+}
+
+#[test]
 fn status_names_a_missing_vault_as_the_next_step() {
     // The `next_step` chain skipped `Unreadable`, so a deleted vault printed the failure line
     // and then "all set", while `verify` exited 1 on the same state.

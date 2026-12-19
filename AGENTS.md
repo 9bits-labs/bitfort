@@ -124,11 +124,14 @@ Load-bearing. A change that breaks one is a regression even if tests pass. Detai
    paths (`run`, `get`, `list`, `export`, `status`) refuse too: the verified roster is what
    authenticates the vault payload (invariant 7). There is no warn-and-continue tier.
 3. **Anti-rollback.** `roster_version` is monotonic and must be `>=` the highest version ever
-   committed for that `keys.json` (`git log --full-history`, counting only revisions signed by a
-   known maintainer key); reject downgrades. Revocation depends on this. The roster **chain**
-   lives in `chain.json` in the tree, not in git history, so verification works in a shallow
-   clone and outside a repository; git is the anti-rollback witness only, and where it cannot
-   serve as one that must be reported, never folded into a zero.
+   committed for that environment's `keys.json` at any path (`git rev-list --full-history` and
+   `git diff-tree`, counting only revisions signed by a maintainer of the roster being verified,
+   and counting it superseded when a committed `chain.json` holds a successor of it); reject
+   downgrades.
+   Revocation depends on this. The roster **chain** lives in `chain.json` in the tree, not in
+   git history, so verification works in a shallow clone and outside a repository; git is the
+   anti-rollback witness only, and where it cannot serve as one that must be reported, never
+   folded into a zero.
 4. **Deterministic signing bytes.** Roster and vault signatures are over RFC 8785 JCS with a
    per-payload domain tag, never ad-hoc key sorting - a byte-for-byte mismatch silently breaks
    verification. A signed field is never conditionally serialized: presence must not depend on

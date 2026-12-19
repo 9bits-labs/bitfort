@@ -613,7 +613,9 @@ fn case_insensitive_disk(dir: &std::path::Path) -> bool {
 fn a_vault_tracked_under_another_case_is_refused() {
     // A commit that renames `vault.enc` to `VAULT.ENC` leaves the index with that spelling on a
     // case-insensitive disk, so every later commit records the vault there. History is read at
-    // the spelling bitfort asks for, which holds none of them, so every command refuses.
+    // the spelling bitfort asks for, which holds none of them, so every command refuses. The check
+    // of the names below `.bitfort` reports it; a case difference in a folder above is the
+    // vault's own check (`a_project_folder_renamed_by_case_is_refused`).
     let f = init_git_project();
     let dir = f.dir.path();
     if !case_insensitive_disk(dir) {
@@ -635,7 +637,7 @@ fn a_vault_tracked_under_another_case_is_refused() {
             .assert()
             .failure()
             .stderr(predicate::str::contains("VAULT.ENC"))
-            .stderr(predicate::str::contains("git mv"));
+            .stderr(predicate::str::contains("a file of another name on disk"));
     }
 
     // Renamed back, the spelling is no longer the problem. The rename commit deleted the file
@@ -768,35 +770,6 @@ fn a_vault_stored_converted_replaces_the_version_before_it() {
         .assert()
         .success()
         .stdout(predicate::str::contains("leaked"));
-}
-
-#[test]
-fn a_gitattributes_rule_that_converts_the_signed_files_is_refused() {
-    // A rule committed before a maintainer's next change has git store that change converted,
-    // where history no longer shows it as a roster or a vault, so the older file it replaced
-    // could be put back past both rollback checks. Every command refuses while such a rule
-    // applies to the signed files, so no change is written under it.
-    let f = init_git_project();
-    let dir = f.dir.path();
-    let root = project(dir).root().to_path_buf();
-    bf(dir, &f.id).args(["set", "API_KEY=v"]).assert().success();
-    let invite = invite_for(&Identity::generate().unwrap(), "carol");
-    for rule in ["working-tree-encoding=CP037", "filter=lfs", "ident"] {
-        fs::write(root.join(".gitattributes"), format!(".bitfort/** {rule}\n")).unwrap();
-        for args in [
-            vec!["set", "API_KEY=w", "--yes"],
-            vec!["get", "API_KEY"],
-            vec!["member", "add", &invite],
-        ] {
-            bf(dir, &f.id)
-                .args(&args)
-                .assert()
-                .failure()
-                .stderr(predicate::str::contains("gitattributes rule"));
-        }
-    }
-    fs::remove_file(root.join(".gitattributes")).unwrap();
-    bf(dir, &f.id).args(["get", "API_KEY"]).assert().success();
 }
 
 #[test]
@@ -1111,4 +1084,32 @@ fn a_normal_vault_still_reads_after_a_membership_change() {
             .stdout(predicate::str::contains("real"))
             .stderr(predicate::str::contains("did not finish").not());
     }
+}
+
+#[test]
+fn a_gitattributes_rule_that_converts_the_signed_files_is_refused() {
+    // A rule committed before a maintainer's next change has git store that change converted,
+    // where history no longer shows it as a roster, so the older file it replaced could be put
+    // back past the rollback check. Every command refuses while such a rule applies to the
+    // signed files, so no change is written under it.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    bf(dir, &f.id).args(["set", "API_KEY=v"]).assert().success();
+    let invite = invite_for(&Identity::generate().unwrap(), "carol");
+    for rule in ["working-tree-encoding=CP037", "filter=lfs", "ident"] {
+        fs::write(dir.join(".gitattributes"), format!(".bitfort/** {rule}\n")).unwrap();
+        for args in [
+            vec!["set", "API_KEY=w", "--yes"],
+            vec!["get", "API_KEY"],
+            vec!["member", "add", &invite],
+        ] {
+            bf(dir, &f.id)
+                .args(&args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("gitattributes rule"));
+        }
+    }
+    fs::remove_file(dir.join(".gitattributes")).unwrap();
+    bf(dir, &f.id).args(["get", "API_KEY"]).assert().success();
 }

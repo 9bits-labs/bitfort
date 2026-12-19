@@ -1094,5 +1094,7 @@ fn a_command_run_again_reads_the_kept_history() {
     let calls = fs::read_to_string(&calls).unwrap();
     assert!(!calls.contains("rev-list"), "a walk ran again:\n{calls}");
     assert_eq!(calls.matches("--show-toplevel").count(), 1, "{calls}");
-    assert!(calls.lines().count() <= 6, "{calls}");
+    // Where the repository is, the index, attributes, stored copies, the vault's path, HEAD, and
+    // the default branch by its exact name.
+    assert!(calls.lines().count() <= 7, "{calls}");
 }

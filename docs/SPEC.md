@@ -318,7 +318,10 @@ can provide.
   with no hook, then moved back by a later commit; and for a project that already lives in a
   submodule, a superproject commit that points the submodule at another repository, whose history
   holds only an older roster, is not caught, because no history read then holds the newer one. The
-  default branch is `origin/HEAD`, else a local `main`, else a local `master`. It is read beside
+  default branch is `origin/HEAD`, else a local `main`, else a local `master`, each read by its
+  exact name: git's own lookup also tries a tag of that name, and a pushed tag named
+  `refs/remotes/origin/HEAD` stood in for the default branch of a clone whose remote has another
+  name. It is read beside
   HEAD so that a branch forked before a member was removed - a pull request checked out to review -
   does not pass with the older roster; other branches are not read, so a newer roster waiting on an
   unmerged branch does not block the default branch for every clone that fetched it. A checked-out

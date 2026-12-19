@@ -446,26 +446,55 @@ pub fn history_tips(repo_dir: &Path) -> Result<Vec<String>> {
 /// The [`Tips`] of the repository at `repo_dir`, or `None` while HEAD names no commit (a
 /// repository with no commits yet).
 fn history_refs(repo_dir: &Path) -> Result<Option<Tips>> {
-    let [head, branches @ ..] = &commits_named(
-        repo_dir,
-        &[
-            "HEAD",
-            "refs/remotes/origin/HEAD",
-            "refs/heads/main",
-            "refs/heads/master",
-        ],
-    )?[..] else {
-        return Err(Error::Git("git cat-file answered no ref".into()));
+    let Some(head) = commits_named(repo_dir, &["HEAD"])?.pop().flatten() else {
+        return Ok(None);
     };
-    Ok(head.clone().map(|head| Tips {
+    Ok(Some(Tips {
         head,
-        default_branch: branches.iter().flatten().next().cloned(),
+        default_branch: default_branch(repo_dir)?,
     }))
 }
 
-/// The commit each of `names` (a ref, or `HEAD`) names, in order, `None` for one that names
-/// none, from one `git cat-file --batch-check`: a `git rev-parse --verify` for each was a
-/// process apiece on every command.
+/// The branches [`Tips::default_branch`] is taken from, in order.
+const DEFAULT_BRANCHES: [&str; 3] = [
+    "refs/remotes/origin/HEAD",
+    "refs/heads/main",
+    "refs/heads/master",
+];
+
+/// The commit of the first of [`DEFAULT_BRANCHES`] that names one, each read by its exact name.
+/// Git's own name lookup also tries `refs/tags/<name>` where `<name>` is missing, so where the
+/// remote is not called `origin`, or `origin/HEAD` is not set, a pushed tag named
+/// `refs/remotes/origin/HEAD` stood in for the default branch, whose history was then not read.
+fn default_branch(repo_dir: &Path) -> Result<Option<String>> {
+    let mut args = vec![
+        "for-each-ref",
+        "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
+    ];
+    args.extend(DEFAULT_BRANCHES);
+    let out = git_checked(repo_dir, &args, "git for-each-ref")?;
+    let mut found = std::collections::HashMap::new();
+    for line in String::from_utf8_lossy(&out).lines() {
+        // A pattern also matches the refs below it (`refs/heads/main/x`), so the name is compared
+        // whole. A ref that names a tag counts as the commit the tag names.
+        if let [name, kind, id, peeled_kind, peeled] = line.split('\0').collect::<Vec<_>>()[..] {
+            let commit = match (kind, peeled_kind) {
+                ("commit", _) => id,
+                (_, "commit") => peeled,
+                _ => continue,
+            };
+            found.insert(name.to_string(), commit.to_string());
+        }
+    }
+    Ok(DEFAULT_BRANCHES
+        .iter()
+        .find_map(|branch| found.remove(*branch)))
+}
+
+/// The commit each of `names` (`HEAD`, or a ref the caller found exists by its exact name) names,
+/// in order, `None` for one that names none, from one `git cat-file --batch-check`: a `git
+/// rev-parse --verify` for each was a process apiece. Git's name lookup tries `refs/tags/<name>`
+/// where `<name>` is missing, so a name that may be missing is checked first.
 fn commits_named(repo_dir: &Path, names: &[&str]) -> Result<Vec<Option<String>>> {
     let input: String = names
         .iter()
@@ -844,12 +873,20 @@ pub fn short(commit: &str) -> &str {
 /// from `MERGE_HEAD`, `REBASE_HEAD` and `CHERRY_PICK_HEAD`: the other side of an unmerged
 /// index, which HEAD's history does not hold.
 pub fn in_progress_heads(repo_dir: &Path) -> Result<Vec<String>> {
-    Ok(
-        commits_named(repo_dir, &["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"])?
-            .into_iter()
-            .flatten()
-            .collect(),
-    )
+    // Each is a file in the git directory while git is in the middle of that; a tag of the same
+    // name is not.
+    let git_dir = git_dirs_on_disk(repo_dir).map(|(git_dir, _)| git_dir);
+    let names: Vec<&str> = ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"]
+        .into_iter()
+        .filter(|name| git_dir.as_ref().is_some_and(|dir| dir.join(name).is_file()))
+        .collect();
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(commits_named(repo_dir, &names)?
+        .into_iter()
+        .flatten()
+        .collect())
 }
 
 /// Whether git compares file names without regard to case here (`core.ignorecase`), which it
@@ -2970,6 +3007,26 @@ mod tests {
         );
         let raw = b":000000 100644 0000 1111 A\0a.json\0";
         assert_eq!(parse_raw_diff_records(raw).unwrap()[0].0, None);
+    }
+
+    #[test]
+    fn a_tag_named_like_a_ref_is_not_taken_for_it() {
+        // Found in review: the refs were looked up by git's name rules, which try
+        // `refs/tags/<name>` when `<name>` is missing. Where there is no `origin/HEAD` (a remote
+        // named otherwise, or none), a pushed tag named `refs/remotes/origin/HEAD` stood in for
+        // the default branch, whose history was then not read: a branch forked before a member was
+        // removed passed again. A tag named `MERGE_HEAD` stood in for a merge in progress.
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        commit_version(repo.path(), 1);
+        let first = rev(repo.path(), "HEAD");
+        commit_version(repo.path(), 2);
+        let main = rev(repo.path(), "HEAD");
+        run_git(repo.path(), &["checkout", "-q", "-b", "pr", &first]);
+        run_git(repo.path(), &["tag", "refs/remotes/origin/HEAD", &first]);
+        run_git(repo.path(), &["tag", "MERGE_HEAD", &first]);
+        assert_eq!(history_tips(repo.path()).unwrap(), [first, main]);
+        assert!(in_progress_heads(repo.path()).unwrap().is_empty());
     }
 
     #[test]

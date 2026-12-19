@@ -483,6 +483,11 @@ fn a_vault_put_back_under_the_same_roster_is_refused() {
         .failure()
         .stderr(predicate::str::contains("gitattributes rule"));
     git(project(dir).root(), &["rm", "-q", ".gitattributes"]);
+    // Git trusts the vault file's stat data unless the file is as new as the index. Trusting it,
+    // git reports no change, and the check for a file stored in another form refuses first;
+    // this test is about the history. Writing the same bytes again makes the file newer, so git
+    // reads it, reports the change, and the replay check is what refuses, on every run.
+    fs::write(&vault, &leaked).unwrap();
 
     for args in [
         vec!["run", "--", "printenv", "DB_PASSWORD"],

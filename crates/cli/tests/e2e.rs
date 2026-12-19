@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use bitfort_core::Identity;
 use common::{
-    bf, exit_within, fake_program, git, git_command, init_git_project, init_project, invite_for,
-    open_pty, path_with, raw_bf, read_until,
+    bf, exit_within, fake_program, git, git_command, git_commit_all, init_git_project,
+    init_project, invite_for, open_pty, path_with, project, raw_bf, read_until, real_git,
 };
 use predicates::prelude::*;
 
@@ -522,10 +522,7 @@ fn a_git_that_cannot_say_whether_history_is_shallow_is_refused() {
     // for "not shallow" would call a shallow clone's ceiling enforced.
     let f = init_git_project();
     let bin = tempfile::tempdir().unwrap();
-    let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|dir| dir.join("git"))
-        .find(|git| git.is_file())
-        .unwrap();
+    let real_git = real_git();
     fake_program(
         bin.path(),
         "git",
@@ -1052,4 +1049,52 @@ fn set_refuses_when_roster_fails_verification() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("refusing to set"));
+}
+
+#[test]
+fn a_command_run_again_reads_the_kept_history() {
+    // Every command walked git history twice - every path that can hold a roster, then the
+    // vault's - and asked git three times where the repository is: 15 git processes, and 12 s on
+    // a repository of 83,000 commits. A run after one that kept the walks reads them, and asks
+    // git each question once.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    bf(dir, &f.id)
+        .args(["set", "API_KEY=value"])
+        .assert()
+        .success();
+    git_commit_all(dir, "set API_KEY");
+    let bin = tempfile::tempdir().unwrap();
+    let calls = bin.path().join("calls");
+    fake_program(
+        bin.path(),
+        "git",
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            calls.display(),
+            real_git().display()
+        ),
+    );
+    let get = || {
+        bf(dir, &f.id)
+            .env("PATH", path_with(bin.path()))
+            .args(["get", "API_KEY"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("value"));
+    };
+    // The first run keeps nothing yet. The vault's history is read once, while the roster's is,
+    // and read back when the vault is checked.
+    fs::remove_dir_all(project(dir).root().join(".git/bitfort")).unwrap();
+    get();
+    let first = fs::read_to_string(&calls).unwrap();
+    assert_eq!(first.matches("--simplify-merges").count(), 1, "{first}");
+    fs::remove_file(&calls).unwrap();
+    get();
+    let calls = fs::read_to_string(&calls).unwrap();
+    assert!(!calls.contains("rev-list"), "a walk ran again:\n{calls}");
+    assert_eq!(calls.matches("--show-toplevel").count(), 1, "{calls}");
+    // Where the repository is, the index, attributes, stored copies, the vault's path, HEAD, and
+    // the default branch by its exact name.
+    assert!(calls.lines().count() <= 7, "{calls}");
 }

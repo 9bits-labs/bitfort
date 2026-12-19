@@ -76,12 +76,45 @@ const KEPT_GIT_VARS: &[&str] = &[
 pub enum RepoState {
     /// Not inside a git work tree, or the repository has no commits yet.
     Outside,
-    /// A work tree with truncated history (`git clone --depth`), and its root. A downgrade the
-    /// history it holds shows is refused; a roster past the cut can hide a newer one, so a pass
-    /// is reported as not enforced.
-    Shallow { root: PathBuf },
-    /// Full history, and the work-tree root. The ceiling is enforceable.
-    Full { root: PathBuf },
+    /// A work tree with truncated history (`git clone --depth`), its root, and the commits its
+    /// history is read from. A downgrade the history it holds shows is refused; a roster past the
+    /// cut can hide a newer one, so a pass is reported as not enforced.
+    Shallow { root: PathBuf, tips: Tips },
+    /// Full history, the work-tree root, and the commits its history is read from. The ceiling
+    /// is enforceable.
+    Full { root: PathBuf, tips: Tips },
+}
+
+impl RepoState {
+    /// The commits the history is read from, `None` outside a repository with commits.
+    pub fn tips(&self) -> Option<&Tips> {
+        match self {
+            Self::Full { tips, .. } | Self::Shallow { tips, .. } => Some(tips),
+            Self::Outside => None,
+        }
+    }
+}
+
+/// The commits the anti-rollback history starts from: HEAD and the default branch. HEAD alone
+/// let a branch forked before a member was removed (a pull request checked out to review, say)
+/// pass with the older roster. All refs would let a newer roster waiting on an unmerged branch
+/// block the default branch for every clone that fetched it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tips {
+    /// The commit HEAD names.
+    pub head: String,
+    /// The remote's default branch (`origin/HEAD`, which `git clone` sets), else a local `main`,
+    /// else a local `master` (git's own default name): the first that names a commit.
+    pub default_branch: Option<String>,
+}
+
+impl Tips {
+    /// HEAD, then the default branch.
+    pub fn all(&self) -> Vec<String> {
+        std::iter::once(self.head.clone())
+            .chain(self.default_branch.clone())
+            .collect()
+    }
 }
 
 /// Start a `git -C <repo_dir>` command with every `GIT_*` variable but [`KEPT_GIT_VARS`]
@@ -164,7 +197,7 @@ fn checked_with_input(cmd: &mut Command, input: Vec<u8>, what: &str) -> Result<V
 /// The work-tree root containing `dir` and whether its history is shallow, from one git call.
 /// `None` when no folder in or above `dir` holds a `.git`, or when git is not installed. See
 /// [`repo_root`] for where git is asked and for the errors.
-fn locate(dir: &Path) -> Result<Option<(PathBuf, bool)>> {
+pub fn locate(dir: &Path) -> Result<Option<(PathBuf, bool)>> {
     // Walked from the resolved path: a relative one has no folders above the current one, so a
     // `.git` there went unseen, and a `..` in it would walk folders that do not hold `dir`.
     let dir = match dir.canonicalize() {
@@ -263,20 +296,20 @@ pub fn repo_root(dir: &Path) -> Result<Option<PathBuf>> {
 /// answering anomalously, because that must not read as "no history", and for a `.git` git
 /// will not read (see [`repo_root`]).
 pub fn repo_state(dir: &Path) -> Result<RepoState> {
-    let Some((root, shallow)) = locate(dir)? else {
+    state_at(locate(dir)?)
+}
+
+/// [`repo_state`] from what [`locate`] found: the work-tree root and its shallow flag, if any.
+pub fn state_at(located: Option<(PathBuf, bool)>) -> Result<RepoState> {
+    let Some((root, shallow)) = located else {
         return Ok(RepoState::Outside);
     };
     // A repo with no commits yet has no history to witness anything.
-    let Some(head) = git(&root, &["rev-parse", "--verify", "--quiet", "HEAD"]) else {
-        return Ok(RepoState::Outside);
-    };
-    if !head.status.success() {
-        return Ok(RepoState::Outside);
-    }
-    if shallow {
-        return Ok(RepoState::Shallow { root });
-    }
-    Ok(RepoState::Full { root })
+    Ok(match history_refs(&root)? {
+        None => RepoState::Outside,
+        Some(tips) if shallow => RepoState::Shallow { root, tips },
+        Some(tips) => RepoState::Full { root, tips },
+    })
 }
 
 /// Feed `specs` to one `git cat-file --batch` and hand each object's contents to `visit`, in
@@ -414,18 +447,92 @@ fn read_batch(
     Ok(())
 }
 
-/// The commits the anti-rollback history starts from: HEAD and the default branch. HEAD alone
-/// let a branch forked before a member was removed (a pull request checked out to review, say)
-/// pass with the older roster. All refs would let a newer roster waiting on an unmerged branch
-/// block the default branch for every clone that fetched it.
+/// The commits the anti-rollback history starts from ([`Tips::all`]).
 pub fn history_tips(repo_dir: &Path) -> Result<Vec<String>> {
-    let mut args = vec!["rev-parse", "HEAD"];
-    args.extend(default_branch(repo_dir));
-    let out = git_checked(repo_dir, &args, "git rev-parse")?;
-    Ok(String::from_utf8_lossy(&out)
+    Ok(history_refs(repo_dir)?
+        .ok_or_else(|| Error::Git("HEAD names no commit".into()))?
+        .all())
+}
+
+/// The [`Tips`] of the repository at `repo_dir`, or `None` while HEAD names no commit (a
+/// repository with no commits yet).
+fn history_refs(repo_dir: &Path) -> Result<Option<Tips>> {
+    let Some(head) = commits_named(repo_dir, &["HEAD"])?.pop().flatten() else {
+        return Ok(None);
+    };
+    Ok(Some(Tips {
+        head,
+        default_branch: default_branch(repo_dir)?,
+    }))
+}
+
+/// The branches [`Tips::default_branch`] is taken from, in order.
+const DEFAULT_BRANCHES: [&str; 3] = [
+    "refs/remotes/origin/HEAD",
+    "refs/heads/main",
+    "refs/heads/master",
+];
+
+/// The commit of the first of [`DEFAULT_BRANCHES`] that names one, each read by its exact name.
+/// Git's own name lookup also tries `refs/tags/<name>` where `<name>` is missing, so where the
+/// remote is not called `origin`, or `origin/HEAD` is not set, a pushed tag named
+/// `refs/remotes/origin/HEAD` stood in for the default branch, whose history was then not read.
+fn default_branch(repo_dir: &Path) -> Result<Option<String>> {
+    let mut args = vec![
+        "for-each-ref",
+        "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
+    ];
+    args.extend(DEFAULT_BRANCHES);
+    let out = git_checked(repo_dir, &args, "git for-each-ref")?;
+    let mut found = std::collections::HashMap::new();
+    for line in String::from_utf8_lossy(&out).lines() {
+        // A pattern also matches the refs below it (`refs/heads/main/x`), so the name is compared
+        // whole. A ref that names a tag counts as the commit the tag names.
+        if let [name, kind, id, peeled_kind, peeled] = line.split('\0').collect::<Vec<_>>()[..] {
+            let commit = match (kind, peeled_kind) {
+                ("commit", _) => id,
+                (_, "commit") => peeled,
+                _ => continue,
+            };
+            found.insert(name.to_string(), commit.to_string());
+        }
+    }
+    Ok(DEFAULT_BRANCHES
+        .iter()
+        .find_map(|branch| found.remove(*branch)))
+}
+
+/// The commit each of `names` (`HEAD`, or a ref the caller found exists by its exact name) names,
+/// in order, `None` for one that names none, from one `git cat-file --batch-check`: a `git
+/// rev-parse --verify` for each was a process apiece. Git's name lookup tries `refs/tags/<name>`
+/// where `<name>` is missing, so a name that may be missing is checked first.
+fn commits_named(repo_dir: &Path, names: &[&str]) -> Result<Vec<Option<String>>> {
+    let input: String = names
+        .iter()
+        .map(|name| format!("{name}^{{commit}}\n"))
+        .collect();
+    let mut cmd = git_command(repo_dir);
+    cmd.args(["cat-file", "--batch-check=%(objectname)"]);
+    let out = checked_with_input(&mut cmd, input.into_bytes(), "git cat-file")?;
+    let out = std::str::from_utf8(&out)
+        .map_err(|_| Error::Git("git cat-file wrote an answer this build cannot read".into()))?;
+    let answers: Vec<Option<String>> = out
         .lines()
-        .map(str::to_string)
-        .collect())
+        .map(|line| {
+            // A name git cannot resolve comes back with ` missing` (or ` ambiguous`) after it;
+            // a resolved one is its object id alone.
+            (!line.contains(' ') && line.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| line.to_string())
+        })
+        .collect();
+    if answers.len() != names.len() {
+        return Err(Error::Git(format!(
+            "git cat-file answered {} of {} refs",
+            answers.len(),
+            names.len()
+        )));
+    }
+    Ok(answers)
 }
 
 /// Every file that a commit in the history of `tips` wrote at a path `pathspec` matches: its
@@ -450,16 +557,59 @@ pub fn committed_files(
     tips: &[String],
     pathspec: &str,
 ) -> Result<Vec<(Vec<u8>, String)>> {
-    let mut args = vec!["rev-list", "--full-history"];
-    args.extend(tips.iter().map(String::as_str));
-    args.extend(["--", pathspec]);
-    let commits = git_checked(repo_dir, &args, "git rev-list")?;
+    Ok(distinct_files(written_files(
+        repo_dir,
+        tips,
+        &[],
+        pathspec,
+    )?))
+}
+
+/// A file a commit wrote: the commit, the path as git spells it, and the blob id.
+pub type Written = (String, Vec<u8>, String);
+
+/// The path and blob id of each of `written`, each pair once.
+pub fn distinct_files(written: Vec<Written>) -> Vec<(Vec<u8>, String)> {
+    let mut seen = std::collections::HashSet::new();
+    written
+        .into_iter()
+        .map(|(_, path, id)| (path, id))
+        .filter(|file| seen.insert(file.clone()))
+        .collect()
+}
+
+/// [`committed_files`] for the commits in the history of `tips` and not in that of `exclude`,
+/// each file with the commit that wrote it, each such triple once.
+///
+/// A file is found wherever it is in that history: the first commit that held it differs there
+/// from each of its parents, so git lists that commit however the history is cut into parts,
+/// and `diff-tree` lists the file against each parent. Another listing of the same history can
+/// name another commit that holds a file too, so the set of files is the answer, not which
+/// commit names each.
+pub fn written_files(
+    repo_dir: &Path,
+    tips: &[String],
+    exclude: &[String],
+    pathspec: &str,
+) -> Result<Vec<Written>> {
+    written_files_in(repo_dir, &walk_ranges(repo_dir, tips, exclude)?, pathspec)
+}
+
+/// [`written_files`] for the given ranges of history, each the commits to start from and the
+/// ones whose history to leave out.
+pub(crate) fn written_files_in(
+    repo_dir: &Path,
+    ranges: &[(Vec<String>, Vec<String>)],
+    pathspec: &str,
+) -> Result<Vec<Written>> {
+    let commits = touching_commits(repo_dir, ranges, pathspec)?;
     if commits.is_empty() {
         return Ok(Vec::new());
     }
     // `-m` lists what a merge changed against each parent, `--root` what the first commit added.
-    // A deletion has no blob, and `parse_raw_diff` leaves out a submodule entry: neither is a
-    // roster, and either stays in history for good, so neither may stop the read.
+    // A deletion has no blob, and `parse_raw_diff_records` leaves out a submodule entry: neither
+    // is a roster, and either stays in history for good, so neither may stop the read. The id of
+    // each commit comes before its records.
     let mut cmd = git_command(repo_dir);
     cmd.args([
         "diff-tree",
@@ -468,7 +618,6 @@ pub fn committed_files(
         "-m",
         "--root",
         "--no-renames",
-        "--no-commit-id",
         "--diff-filter=AMT",
         "--stdin",
         "--",
@@ -476,10 +625,216 @@ pub fn committed_files(
     ]);
     let changes = checked_with_input(&mut cmd, commits, "git diff-tree")?;
     let mut seen = std::collections::HashSet::new();
-    Ok(parse_raw_diff(&changes)?
-        .into_iter()
-        .filter(|file| seen.insert(file.clone()))
+    let mut written = Vec::new();
+    for (commit, path, id) in parse_raw_diff_records(&changes)? {
+        let commit = commit
+            .ok_or_else(|| Error::Git("git diff-tree wrote a record before any commit".into()))?;
+        let file = (commit, path, id);
+        if seen.insert(file.clone()) {
+            written.push(file);
+        }
+    }
+    Ok(written)
+}
+
+/// The most git processes one walk of history runs at a time.
+const MAX_WALKS: usize = 8;
+
+/// How many git processes one walk of history runs at a time: one per core, up to [`MAX_WALKS`].
+fn walkers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(MAX_WALKS)
+}
+
+/// How many ranges a split walk cuts for each process that runs them. Recent history holds larger
+/// trees, so its commits cost more to read: on a history of 83,000 commits the newest of eight
+/// equal ranges took 2.8 s and the oldest 0.2 s, and the walk waits for the slowest. Smaller
+/// ranges, each taken by the next free process, even that out.
+const RANGES_PER_WALK: usize = 4;
+
+/// The fewest commits on HEAD's first-parent line for which a first walk is split.
+const MIN_SPLIT: usize = 1000;
+
+/// The least that a repository's packs hold for its first walk to be worth asking about splitting:
+/// a smaller one has too little history to gain from it, and the question is a git process.
+const MIN_PACKED_FOR_SPLIT: u64 = 32 << 20;
+
+/// The commits to walk for `tips` and not `exclude`, as ranges - the commits to start from, and
+/// the ones whose history to leave out - that together hold each of those commits once. A walk
+/// of every path cannot skip a commit, so a first walk (nothing excluded) of a long history is cut
+/// along HEAD's first-parent line, [`RANGES_PER_WALK`] ranges per core, and [`touching_commits`]
+/// runs them several at a time. A walk that excludes an earlier one covers the commits since,
+/// which are few.
+fn walk_ranges(
+    repo_dir: &Path,
+    tips: &[String],
+    exclude: &[String],
+) -> Result<Vec<(Vec<String>, Vec<String>)>> {
+    let parts = walkers();
+    let whole = vec![(tips.to_vec(), exclude.to_vec())];
+    let (Some(head), true, true) = (tips.first(), exclude.is_empty(), parts > 1) else {
+        return Ok(whole);
+    };
+    if packed_size(repo_dir) < MIN_PACKED_FOR_SPLIT {
+        return Ok(whole);
+    }
+    let spine = git_checked(
+        repo_dir,
+        &["rev-list", "--first-parent", head],
+        "git rev-list",
+    )?;
+    let spine: Vec<&str> = std::str::from_utf8(&spine)
+        .map_err(|_| Error::Git("git rev-list wrote something other than commit ids".into()))?
+        .lines()
+        .collect();
+    if spine.len() < MIN_SPLIT {
+        return Ok(whole);
+    }
+    Ok(split_ranges(&spine, parts * RANGES_PER_WALK, tips))
+}
+
+/// How many bytes the pack files of the repository at `repo_dir` hold, read from the disk; zero
+/// when they cannot be read. Only a measure of how long its history may be.
+fn packed_size(repo_dir: &Path) -> u64 {
+    let Some((_, common)) = git_dirs_on_disk(repo_dir) else {
+        return 0;
+    };
+    std::fs::read_dir(common.join("objects").join("pack"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().extension().is_some_and(|e| e == "pack"))
+                .filter_map(|entry| entry.metadata().ok())
+                .map(|meta| meta.len())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// `parts` ranges along `spine`, HEAD's first-parent line from HEAD back, that hold the history of
+/// `tips` once: each from a cut on the line to the next cut, the last to the root, and one more
+/// for the history of the other tips that HEAD's does not hold. Each cut is a first-parent
+/// ancestor of the one before it, so each range leaves out exactly the history the next one
+/// starts from.
+pub(crate) fn split_ranges(
+    spine: &[&str],
+    parts: usize,
+    tips: &[String],
+) -> Vec<(Vec<String>, Vec<String>)> {
+    let cuts: Vec<String> = (0..parts)
+        .map(|part| spine[part * spine.len() / parts].to_string())
+        .collect();
+    let mut ranges: Vec<(Vec<String>, Vec<String>)> = cuts
+        .iter()
+        .enumerate()
+        .map(|(part, cut)| {
+            (
+                vec![cut.clone()],
+                cuts.get(part + 1).cloned().into_iter().collect(),
+            )
+        })
+        .collect();
+    if let [head, others @ ..] = tips {
+        if !others.is_empty() {
+            ranges.push((others.to_vec(), vec![head.clone()]));
+        }
+    }
+    ranges
+}
+
+/// The commits in each of `ranges` that `git rev-list --full-history` lists for `pathspec`, one
+/// git process per range, as many at a time as there are cores, up to [`MAX_WALKS`].
+fn touching_commits(
+    repo_dir: &Path,
+    ranges: &[(Vec<String>, Vec<String>)],
+    pathspec: &str,
+) -> Result<Vec<u8>> {
+    let workers = walkers().min(ranges.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let walk = |(from, not): &(Vec<String>, Vec<String>)| {
+        let mut args = vec!["rev-list", "--full-history"];
+        args.extend(from.iter().map(String::as_str));
+        if !not.is_empty() {
+            args.push("--not");
+            args.extend(not.iter().map(String::as_str));
+        }
+        args.extend(["--", pathspec]);
+        git_checked(repo_dir, &args, "git rev-list")
+    };
+    // Each worker takes the next range not yet taken, until none is left.
+    let lists: Vec<Result<Vec<u8>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut found = Vec::new();
+                    while let Some(range) =
+                        ranges.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        found.extend(walk(range)?);
+                    }
+                    Ok(found)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::Git("git rev-list: a walk failed".into())))
+            })
+            .collect()
+    });
+    let mut commits = Vec::new();
+    for list in lists {
+        commits.extend(list?);
+    }
+    Ok(commits)
+}
+
+/// Whether every one of `commits` is in the history of `tips`.
+pub fn all_in_history(repo_dir: &Path, commits: &[String], tips: &[String]) -> Result<bool> {
+    let mut args = vec!["rev-list", "-n", "1"];
+    args.extend(commits.iter().map(String::as_str));
+    args.push("--not");
+    args.extend(tips.iter().map(String::as_str));
+    Ok(git_checked(repo_dir, &args, "git rev-list")?.is_empty())
+}
+
+/// Every commit in the history of `from` and not in that of `not`.
+pub fn commits_between(
+    repo_dir: &Path,
+    from: &[String],
+    not: &[String],
+) -> Result<std::collections::HashSet<String>> {
+    let mut args = vec!["rev-list"];
+    args.extend(from.iter().map(String::as_str));
+    args.push("--not");
+    args.extend(not.iter().map(String::as_str));
+    let out = git_checked(repo_dir, &args, "git rev-list")?;
+    Ok(String::from_utf8_lossy(&out)
+        .lines()
+        .map(str::to_string)
         .collect())
+}
+
+/// Whether a commit in the history of `new` and not in that of `old` changed `rel_path` against
+/// a parent in that range, as `git rev-list --full-history` lists such commits.
+pub fn changed_since(repo_dir: &Path, new: &str, old: &str, rel_path: &str) -> Result<bool> {
+    let pathspec = format!("./{rel_path}");
+    let args = [
+        "rev-list",
+        "-n",
+        "1",
+        "--full-history",
+        new,
+        "--not",
+        old,
+        "--",
+        &pathspec,
+    ];
+    Ok(!git_checked(repo_dir, &args, "git rev-list")?.is_empty())
 }
 
 /// The content of each blob in `ids`, in order. Every id comes from a committed tree, so a
@@ -529,23 +884,20 @@ pub fn short(commit: &str) -> &str {
 /// from `MERGE_HEAD`, `REBASE_HEAD` and `CHERRY_PICK_HEAD`: the other side of an unmerged
 /// index, which HEAD's history does not hold.
 pub fn in_progress_heads(repo_dir: &Path) -> Result<Vec<String>> {
-    let mut heads = Vec::new();
-    for name in ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"] {
-        let out = git(
-            repo_dir,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{name}^{{commit}}"),
-            ],
-        )
-        .ok_or_else(|| Error::Git("git rev-parse: git did not run".into()))?;
-        if out.status.success() {
-            heads.push(String::from_utf8_lossy(&out.stdout).trim().to_string());
-        }
+    // Each is a file in the git directory while git is in the middle of that; a tag of the same
+    // name is not.
+    let git_dir = git_dirs_on_disk(repo_dir).map(|(git_dir, _)| git_dir);
+    let names: Vec<&str> = ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"]
+        .into_iter()
+        .filter(|name| git_dir.as_ref().is_some_and(|dir| dir.join(name).is_file()))
+        .collect();
+    if names.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(heads)
+    Ok(commits_named(repo_dir, &names)?
+        .into_iter()
+        .flatten()
+        .collect())
 }
 
 /// Whether git compares file names without regard to case here (`core.ignorecase`), which it
@@ -565,8 +917,8 @@ pub fn ignores_case(repo_dir: &Path) -> Result<bool> {
     Ok(out.trim_ascii() == b"true")
 }
 
-/// The history of `rel_path` in HEAD and in each of `tips` (the other side of a merge in
-/// progress), children before their parents, each commit's parents rewritten to the nearest
+/// The history of `rel_path` in that of each of `from` (HEAD's commit, and the other side of a
+/// merge in progress), children before their parents, each commit's parents rewritten to the nearest
 /// ones listed. `rel_path` is the path as git spells it. `identify` names the version a file
 /// holds, as [`replaced_by`] reads it; only that name is kept for each commit, never the file.
 /// The caller has already established [`RepoState::Full`], so a failure is surfaced, and a blob
@@ -578,7 +930,7 @@ pub fn ignores_case(repo_dir: &Path) -> Result<bool> {
 pub fn path_history<I>(
     repo_dir: &Path,
     rel_path: &str,
-    tips: &[String],
+    from: &[String],
     identify: impl Fn(&[u8]) -> Option<I>,
 ) -> Result<Vec<Revision<I>>> {
     let pathspec = format!("./{rel_path}");
@@ -589,9 +941,8 @@ pub fn path_history<I>(
         "--topo-order",
         "--parents",
         "--format=%T",
-        "HEAD",
     ];
-    args.extend(tips.iter().map(String::as_str));
+    args.extend(from.iter().map(String::as_str));
     args.extend(["--", &pathspec]);
     let listing = git_checked(repo_dir, &args, "git rev-list")?;
     let listing = std::str::from_utf8(&listing)
@@ -958,49 +1309,31 @@ fn git_dirs(dir: &Path) -> Result<(PathBuf, PathBuf)> {
 /// its git directory, or the common one when `outer` is a linked worktree. Read from the files
 /// git keeps, without asking git, so a `.git` that git will not read holds nothing.
 fn keeps_submodule(outer: &Path, git_dir: &Path) -> bool {
-    let dot_git = outer.join(".git");
-    let own = if dot_git.is_dir() {
-        Some(dot_git)
-    } else {
-        std::fs::read_to_string(&dot_git).ok().and_then(|text| {
-            text.trim()
-                .strip_prefix("gitdir:")
-                .map(|p| outer.join(p.trim()))
-        })
-    };
-    let Some(own) = own.and_then(|dir| dir.canonicalize().ok()) else {
-        return false;
-    };
-    let common = std::fs::read_to_string(own.join("commondir"))
-        .ok()
-        .and_then(|text| own.join(text.trim()).canonicalize().ok());
-    [Some(own), common]
-        .into_iter()
-        .flatten()
-        .any(|dir| git_dir.starts_with(dir.join("modules")))
+    git_dirs_on_disk(outer).is_some_and(|(own, common)| {
+        [own, common]
+            .iter()
+            .any(|dir| git_dir.starts_with(dir.join("modules")))
+    })
 }
 
-/// The remote's default branch (`origin/HEAD`, which `git clone` sets), else a local `main`, else
-/// a local `master` (git's own default name), whichever first names a commit.
-fn default_branch(repo_dir: &Path) -> Option<&'static str> {
-    [
-        "refs/remotes/origin/HEAD",
-        "refs/heads/main",
-        "refs/heads/master",
-    ]
-    .into_iter()
-    .find(|branch| {
-        git(
-            repo_dir,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{branch}^{{commit}}"),
-            ],
-        )
-        .is_some_and(|out| out.status.success())
-    })
+/// The git directory of the work tree at `dir` and the common one that its repository shares
+/// with the main work tree, read from the files git keeps: `.git` itself or the folder a `.git`
+/// file names, and that folder's `commondir`, else the git directory again. Both resolved. Read
+/// without asking git, so a `.git` that git will not read holds nothing.
+pub fn git_dirs_on_disk(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dot_git = dir.join(".git");
+    let own = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        dir.join(text.trim().strip_prefix("gitdir:")?.trim())
+    };
+    let own = own.canonicalize().ok()?;
+    let common = std::fs::read_to_string(own.join("commondir"))
+        .ok()
+        .and_then(|text| own.join(text.trim()).canonicalize().ok())
+        .unwrap_or_else(|| own.clone());
+    Some((own, common))
 }
 
 /// The three unmerged index entries for `rel_path` - stage 1 the common ancestor, stage 2
@@ -1162,14 +1495,34 @@ pub fn staged(repo_dir: &Path, index: Option<&Path>) -> Result<Staged> {
 /// <new id> <status>` and the path, each ended by a NUL. Anything else is an error: a record
 /// skipped here is a file not scanned, or a roster not counted.
 fn parse_raw_diff(raw: &[u8]) -> Result<Vec<(Vec<u8>, String)>> {
+    Ok(parse_raw_diff_records(raw)?
+        .into_iter()
+        .map(|(_, path, id)| (path, id))
+        .collect())
+}
+
+/// A record of `git diff --raw` output: the commit named before it, if any, the path, and the
+/// new blob id.
+type RawRecord = (Option<String>, Vec<u8>, String);
+
+/// [`parse_raw_diff`] for output that names the commit before its records, as `git diff-tree
+/// --stdin` does without `--no-commit-id`: each record with the last commit named before it,
+/// `None` before any.
+fn parse_raw_diff_records(raw: &[u8]) -> Result<Vec<RawRecord>> {
     const SUBMODULE: &str = "160000";
     let malformed = || Error::Git("git wrote a diff record this build cannot read".into());
     let mut fields = raw.split(|b| *b == 0);
     let mut entries = Vec::new();
+    let mut commit = None;
     while let Some(meta) = fields.next() {
         if meta.is_empty() {
             // The NUL that ends the last record leaves one empty field.
             break;
+        }
+        // A commit id where a record would start names the commit of the records after it.
+        if meta.iter().all(u8::is_ascii_hexdigit) {
+            commit = Some(String::from_utf8_lossy(meta).into_owned());
+            continue;
         }
         let path = fields
             .next()
@@ -1185,7 +1538,7 @@ fn parse_raw_diff(raw: &[u8]) -> Result<Vec<(Vec<u8>, String)>> {
             return Err(malformed());
         };
         if new_mode != SUBMODULE {
-            entries.push((path.to_vec(), new_id.to_string()));
+            entries.push((commit.clone(), path.to_vec(), new_id.to_string()));
         }
     }
     if fields.next().is_some() {
@@ -1715,7 +2068,8 @@ mod tests {
 
     /// [`replaced_by`] for the file as the work tree holds it, each file its own version.
     fn replaced(dir: &Path) -> Option<Replacement> {
-        let history = path_history(dir, VAULT, &[], |b| Some(b.to_vec())).unwrap();
+        let history =
+            path_history(dir, VAULT, &["HEAD".to_string()], |b| Some(b.to_vec())).unwrap();
         replaced_by(&history, &fs::read(dir.join(VAULT)).unwrap())
     }
 
@@ -1738,11 +2092,13 @@ mod tests {
         run_git(dir.path(), &["commit", "-q", "-m", "delete"]);
         let deletion = rev(dir.path(), "HEAD");
 
-        let listed: Vec<String> = path_history(dir.path(), VAULT, &[], |b| Some(b.to_vec()))
-            .unwrap()
-            .into_iter()
-            .map(|revision| revision.commit)
-            .collect();
+        let listed: Vec<String> = path_history(dir.path(), VAULT, &["HEAD".to_string()], |b| {
+            Some(b.to_vec())
+        })
+        .unwrap()
+        .into_iter()
+        .map(|revision| revision.commit)
+        .collect();
         assert_eq!(listed, vec![deletion, first]);
     }
 
@@ -1760,7 +2116,10 @@ mod tests {
         let tips = in_progress_heads(dir.path()).unwrap();
         assert_eq!(tips, vec![side.clone()]);
         let listed = |tips: &[String]| -> Vec<String> {
-            path_history(dir.path(), VAULT, tips, |b| Some(b.to_vec()))
+            let from: Vec<String> = std::iter::once("HEAD".to_string())
+                .chain(tips.iter().cloned())
+                .collect();
+            path_history(dir.path(), VAULT, &from, |b| Some(b.to_vec()))
                 .unwrap()
                 .into_iter()
                 .map(|revision| revision.commit)
@@ -1790,7 +2149,10 @@ mod tests {
             ],
         );
         run_git(dir.path(), &["commit", "-q", "-m", "gitlink"]);
-        let history = path_history(dir.path(), VAULT, &[], |b| Some(b.to_vec())).unwrap();
+        let history = path_history(dir.path(), VAULT, &["HEAD".to_string()], |b| {
+            Some(b.to_vec())
+        })
+        .unwrap();
         assert_eq!(history.len(), 3);
         assert!(matches!(history[0].held, Held::Absent) && matches!(history[1].held, Held::Absent));
 
@@ -1801,9 +2163,11 @@ mod tests {
             .join(&blob[..2])
             .join(&blob[2..]);
         fs::remove_file(object).unwrap();
-        let err = path_history(dir.path(), VAULT, &[], |b| Some(b.to_vec()))
-            .err()
-            .unwrap();
+        let err = path_history(dir.path(), VAULT, &["HEAD".to_string()], |b| {
+            Some(b.to_vec())
+        })
+        .err()
+        .unwrap();
         assert!(err.to_string().contains("not available"), "{err}");
     }
 
@@ -2044,7 +2408,7 @@ mod tests {
         commit_file(dir.path(), VAULT, "x");
         commit_file(dir.path(), VAULT, "y");
         let garbage = commit_file(dir.path(), VAULT, "garbage");
-        let history = path_history(dir.path(), VAULT, &[], |b| {
+        let history = path_history(dir.path(), VAULT, &["HEAD".to_string()], |b| {
             (b != b"garbage").then(|| b.to_vec())
         })
         .unwrap();
@@ -2071,10 +2435,10 @@ mod tests {
         fs::write(app.join("config"), "[core]\n\tworktree = .\n").unwrap();
 
         let root = dir.path().canonicalize().unwrap();
-        assert_eq!(
+        assert!(matches!(
             repo_state(&app).unwrap(),
-            RepoState::Full { root: root.clone() }
-        );
+            RepoState::Full { root: found, .. } if found == root
+        ));
         assert_eq!(
             repo_root(&app).unwrap().unwrap().canonicalize().unwrap(),
             root
@@ -2624,6 +2988,84 @@ mod tests {
             modified(repo.path(), &["changed.txt".to_string()]).unwrap(),
             [b"changed.txt".to_vec()]
         );
+    }
+
+    #[test]
+    fn parse_raw_diff_records_names_the_commit_of_each_record() {
+        // `diff-tree --stdin` names each commit before its records, once per parent of a merge.
+        let raw = b"aaaa\0:000000 100644 0000 1111 A\0a.json\0\
+                    bbbb\0:100644 100644 1111 2222 M\0b.json\0\
+                    bbbb\0:000000 100644 0000 3333 A\0c.json\0";
+        assert_eq!(
+            parse_raw_diff_records(raw).unwrap(),
+            [
+                (
+                    Some("aaaa".to_string()),
+                    b"a.json".to_vec(),
+                    "1111".to_string()
+                ),
+                (
+                    Some("bbbb".to_string()),
+                    b"b.json".to_vec(),
+                    "2222".to_string()
+                ),
+                (
+                    Some("bbbb".to_string()),
+                    b"c.json".to_vec(),
+                    "3333".to_string()
+                ),
+            ]
+        );
+        let raw = b":000000 100644 0000 1111 A\0a.json\0";
+        assert_eq!(parse_raw_diff_records(raw).unwrap()[0].0, None);
+    }
+
+    #[test]
+    fn a_tag_named_like_a_ref_is_not_taken_for_it() {
+        // Found in review: the refs were looked up by git's name rules, which try
+        // `refs/tags/<name>` when `<name>` is missing. Where there is no `origin/HEAD` (a remote
+        // named otherwise, or none), a pushed tag named `refs/remotes/origin/HEAD` stood in for
+        // the default branch, whose history was then not read: a branch forked before a member was
+        // removed passed again. A tag named `MERGE_HEAD` stood in for a merge in progress.
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        commit_version(repo.path(), 1);
+        let first = rev(repo.path(), "HEAD");
+        commit_version(repo.path(), 2);
+        let main = rev(repo.path(), "HEAD");
+        run_git(repo.path(), &["checkout", "-q", "-b", "pr", &first]);
+        run_git(repo.path(), &["tag", "refs/remotes/origin/HEAD", &first]);
+        run_git(repo.path(), &["tag", "MERGE_HEAD", &first]);
+        assert_eq!(history_tips(repo.path()).unwrap(), [first, main]);
+        assert!(in_progress_heads(repo.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_tips_come_from_one_lookup_of_every_ref() {
+        // HEAD, then the first default branch that names a commit; each ref a missing one leaves
+        // `None` in its place, in order.
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        assert_eq!(history_refs(repo.path()).unwrap(), None, "no commits yet");
+        commit_version(repo.path(), 1);
+        let first = rev(repo.path(), "HEAD");
+        commit_version(repo.path(), 2);
+        let second = rev(repo.path(), "HEAD");
+        run_git(repo.path(), &["checkout", "-q", "--detach", &first]);
+        assert_eq!(
+            commits_named(
+                repo.path(),
+                &[
+                    "HEAD",
+                    "refs/remotes/origin/HEAD",
+                    "refs/heads/main",
+                    "refs/heads/master"
+                ]
+            )
+            .unwrap(),
+            [Some(first.clone()), None, Some(second.clone()), None]
+        );
+        assert_eq!(history_tips(repo.path()).unwrap(), [first, second]);
     }
 
     #[test]

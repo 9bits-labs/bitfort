@@ -936,7 +936,7 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
     let opened = open(start, env)?;
     let (project, env, config) = (&opened.project, opened.env.as_str(), &opened.config);
 
-    let verified = project.verify_roster(env);
+    let verified = project.verify_roster_for_vault(env);
     // The one check that can still be unavailable: anti-rollback needs git history.
     let guard = verified.as_ref().ok().map(|v| v.guard);
     let enforced = guard.is_some_and(|g| g.is_enforced());
@@ -2244,7 +2244,7 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     // Gather every posture fact once, up front, so the human readout and the `--json`
     // payload render from the same source (and `verify_roster` for this environment, the
     // load-bearing and expensive call, runs a single time).
-    let roster = project.verify_roster(env);
+    let roster = project.verify_roster_for_vault(env);
     // Listed before any key is looked up: with no `.env*` file in the root, the plaintext
     // check needs no key and decrypts nothing.
     let dotenv_files = project.dotenv_files()?;
@@ -2401,7 +2401,7 @@ impl Plaintext {
         for name in project.environments_on_disk()? {
             let other = (name != env).then(|| {
                 key.and_then(|key| {
-                    let verified = project.verify_roster(&name).ok()?;
+                    let verified = project.verify_roster_for_vault(&name).ok()?;
                     Some(VaultState::open(project, &name, &verified, key))
                 })
             });
@@ -2978,7 +2978,7 @@ fn open(start: Option<&Path>, env: Option<&str>) -> Result<Opened> {
 /// and they used to do it with no word that anti-rollback was off.
 fn verify_or_refuse(project: &bitfort_core::Project, env: &str, action: &str) -> Result<Verified> {
     let verified = project
-        .verify_roster(env)
+        .verify_roster_for_vault(env)
         .with_context(|| format!("roster verification failed for '{env}'; refusing to {action}"))?;
     if let Some(why) = verified.guard.warning() {
         eprintln!("warning: {why}");

@@ -205,6 +205,36 @@ fn status_refuses_a_repository_git_will_not_read() {
 }
 
 #[test]
+fn the_safe_directory_advice_says_to_trust_only_a_repository_you_created() {
+    // Git's fix for a repository another user owns is a `safe.directory` exception, and bitfort
+    // passed it on as it was. A `.git` that someone else put in a folder above the project
+    // (`/tmp/.git`) gets the same advice, and git runs commands that its config names. Git's
+    // own test switch makes it treat the repository as another user's; the global and system
+    // config are left out, since a `safe.directory` exception there (CI runners set one) turns
+    // the switch off.
+    let f = init_git_project();
+    let bin = tempfile::tempdir().unwrap();
+    fake_program(
+        bin.path(),
+        "git",
+        &format!(
+            "#!/bin/sh\nGIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CONFIG_NOSYSTEM=1 \
+             GIT_CONFIG_GLOBAL=/dev/null exec '{}' \"$@\"\n",
+            real_git().display()
+        ),
+    );
+    bf(f.dir.path(), &f.id)
+        .env("PATH", path_with(bin.path()))
+        .args(["get", "API_KEY"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("safe.directory"))
+        .stderr(predicate::str::contains(
+            "only for a repository that you or your CI created",
+        ));
+}
+
+#[test]
 fn status_names_a_missing_vault_as_the_next_step() {
     // The `next_step` chain skipped `Unreadable`, so a deleted vault printed the failure line
     // and then "all set", while `verify` exited 1 on the same state.

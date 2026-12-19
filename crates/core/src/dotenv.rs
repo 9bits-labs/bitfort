@@ -88,14 +88,10 @@ fn render_value(value: &str) -> String {
 //
 //     \\  \"  \n  \r  \t      \xNN (ASCII controls)      \uNNNN (C1 and above)
 
-/// Double-quote `text`, escaping `\`, `"`, and every control character.
-///
-/// Two uses with one requirement between them: it is how [`to_dotenv`] serializes a value a
-/// dotenv reader must recover, and how untrusted text - a secret's own name, or, through
-/// [`quoted_path`], a file path from the environment (`BITFORT_IDENTITY_FILE`) - is put into
-/// an error message without letting it drive the terminal that prints it. The message path
-/// always quotes rather than going through [`render_value`], so one rejected name does not
-/// read differently from the next because of its own bytes.
+/// Double-quote `text`, escaping `\`, `"`, and every control character: how [`to_dotenv`]
+/// serializes a value a dotenv reader must recover. A value keeps a character that only changes
+/// how the text around it is shown, since its reader must get it back; a name in a message goes
+/// through [`quoted_name`], which escapes those too.
 pub(crate) fn quoted(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
@@ -104,7 +100,14 @@ pub(crate) fn quoted(text: &str) -> String {
     out
 }
 
-/// [`quoted`] for a path, which need not be UTF-8. A byte that is not part of a UTF-8
+/// Untrusted text that names something - a secret's own name, read from a file a repository
+/// can choose - double-quoted for an error message, as [`escaped`] writes it, so the name cannot
+/// drive or rearrange the terminal that prints the message.
+pub(crate) fn quoted_name(name: &str) -> String {
+    format!("\"{}\"", escaped(name.as_bytes()))
+}
+
+/// [`quoted_name`] for a path, which need not be UTF-8. A byte that is not part of a UTF-8
 /// character is written as `\xNN`. `to_string_lossy` would write U+FFFD in its place, and the
 /// message would name a file that does not exist.
 pub(crate) fn quoted_path(path: &Path) -> String {
@@ -112,12 +115,20 @@ pub(crate) fn quoted_path(path: &Path) -> String {
 }
 
 /// The body of [`quoted_path`], for bytes that name something, such as a path git reports, and
-/// that a terminal shows without quotes: every control character, `\` and `"` escaped, and
-/// each byte that is not part of a UTF-8 character written as `\xNN`.
+/// that a terminal shows without quotes: every control character, `\` and `"` escaped, every
+/// character that changes how the text around it is shown ([`changes_layout`]) written as
+/// `\uNNNN`, so a folder name cannot make a message read as another one, and each byte that is
+/// not part of a UTF-8 character written as `\xNN`.
 pub fn escaped(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
-        escape_into(&mut out, chunk.valid());
+        for c in chunk.valid().chars() {
+            if changes_layout(c) {
+                escape_control(&mut out, c);
+            } else {
+                escape_into(&mut out, c.encode_utf8(&mut [0; 4]));
+            }
+        }
         for byte in chunk.invalid() {
             let _ = write!(out, "\\x{byte:02x}");
         }
@@ -138,6 +149,23 @@ fn escape_into(out: &mut String, text: &str) {
             _ => out.push(c),
         }
     }
+}
+
+/// Whether `c` changes how the text around it is shown and shows nothing itself: a direction
+/// mark, embedding, override or isolate, or a zero-width or invisible character. A terminal
+/// shows a path with such a character as another path, or reorders the line it is in.
+fn changes_layout(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    )
 }
 
 /// Write one control character as a dotenv escape, never as the raw byte: `\xNN` for the ASCII
@@ -266,8 +294,9 @@ pub fn shell_quote(out: &mut String, value: &str) {
 /// cannot drift apart, and because a name that fails here is the same defect wherever it
 /// surfaces.
 ///
-/// The rejected name goes through [`quoted`] before it reaches the message, so a name carrying
-/// terminal escapes cannot drive the terminal that reports it.
+/// The rejected name goes through [`quoted_name`] before it reaches the message, so a name
+/// carrying terminal escapes or direction overrides cannot drive or rearrange the terminal that
+/// reports it.
 ///
 /// [`Vault::set`]: crate::vault::Vault::set
 /// [`Vault::replace`]: crate::vault::Vault::replace
@@ -278,7 +307,7 @@ pub fn check_key(key: &str) -> Result<()> {
     }
     Err(Error::VaultContent(format!(
         "{} is not a valid environment variable name ([A-Za-z_][A-Za-z0-9_]*)",
-        quoted(key)
+        quoted_name(key)
     )))
 }
 
@@ -295,7 +324,7 @@ pub fn check_value(key: &str, value: &str) -> Result<()> {
     if value.contains('\0') {
         return Err(Error::VaultContent(format!(
             "the value for {} contains a NUL byte, which a process environment cannot carry",
-            quoted(key)
+            quoted_name(key)
         )));
     }
     Ok(())
@@ -635,6 +664,23 @@ WITH_HASH=abc#notacomment
             escaped(b"a\x1b[31m\tb\"c\\\xff.txt"),
             r#"a\x1b[31m\tb\"c\\\xff.txt"#
         );
+    }
+
+    #[test]
+    fn a_name_in_a_message_cannot_reorder_it() {
+        // Found in review: paths and secret names reached messages with their direction
+        // overrides and zero-width characters raw, so a folder name a repository chose could
+        // make a message read as another one. Only the dotenvx key-file question escaped them.
+        assert_eq!(
+            escaped("a\u{202e}b\u{200b}c\u{2066}d".as_bytes()),
+            r"a\u202eb\u200bc\u2066d"
+        );
+        let err = check_key("A\u{202e}B").unwrap_err().to_string();
+        assert!(err.contains(r#""A\u202eB""#), "{err}");
+        assert!(!err.contains('\u{202e}'), "{err}");
+        // A value keeps them: whoever reads the exported file must get them back.
+        let out = to_dotenv([("K", "a\u{202e}b")]).unwrap();
+        assert!(out.contains('\u{202e}'), "{out}");
     }
 
     #[test]

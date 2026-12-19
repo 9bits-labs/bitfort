@@ -3128,6 +3128,7 @@ mod tests {
     }
 
     /// The bytes of `development`'s three signed files, by name.
+    #[cfg(target_os = "macos")]
     fn env_files(project: &Project) -> Vec<(&'static str, Vec<u8>)> {
         [ROSTER_FILE, CHAIN_FILE, VAULT_FILE]
             .into_iter()

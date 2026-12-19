@@ -1291,6 +1291,20 @@ fn ls_files(dir: &Path, flags: &[&str], pathspecs: &[&str]) -> Result<Vec<Vec<u8
         .collect())
 }
 
+/// A path git wrote, as raw bytes, as a path to open: every byte kept where the platform's paths
+/// are bytes, so a name that is not UTF-8 still opens what git tracks.
+#[cfg(unix)]
+pub fn path_from_bytes(name: &[u8]) -> &Path {
+    use std::os::unix::ffi::OsStrExt as _;
+    Path::new(std::ffi::OsStr::from_bytes(name))
+}
+
+/// A path git wrote, as raw bytes, as a path to open.
+#[cfg(not(unix))]
+pub fn path_from_bytes(name: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(name).into_owned())
+}
+
 /// The files the index holds below `dir` that match `pathspecs`, each relative to `dir`, as
 /// the raw bytes of its path. Errs outside a git work tree.
 pub fn tracked(dir: &Path, pathspecs: &[&str]) -> Result<Vec<Vec<u8>>> {

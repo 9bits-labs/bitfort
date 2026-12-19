@@ -502,6 +502,42 @@ fn signed_name(path: &[u8]) -> Option<(String, &'static str)> {
     Some((env, file))
 }
 
+/// The most bytes of a `config.toml` that bitfort reads. `init` writes a few hundred.
+const CONFIG_LIMIT: u64 = 64 * 1024;
+
+/// The text of the `config.toml` at `path`, through a link. Anything but a regular file, and a
+/// file larger than [`CONFIG_LIMIT`], is an error before more is read: a FIFO would wait for a
+/// writer, a device such as `/dev/zero` or a file such as `/proc/self/pagemap` would not end,
+/// and a large file would slow every command.
+fn read_config_text(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("it is not a regular file"));
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(CONFIG_LIMIT + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > CONFIG_LIMIT {
+        return Err(std::io::Error::other(format!(
+            "it is larger than {CONFIG_LIMIT} bytes"
+        )));
+    }
+    Ok(text)
+}
+
+/// Whether a tracked path names a `config.toml` directly in a `.bitfort` folder, each name
+/// compared as a disk that ignores case compares it ([`fold_name`]; `.bitfort` folds by ASCII
+/// case only). What is above `.bitfort` does not matter.
+fn config_name(path: &[u8]) -> bool {
+    let mut parts = path.rsplit(|&b| b == b'/');
+    let (Some(file), Some(bitfort)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    bitfort.eq_ignore_ascii_case(DIR_NAME.as_bytes())
+        && std::str::from_utf8(file).is_ok_and(|file| fold_name(file) == CONFIG_FILE)
+}
+
 /// The names `dir` lists, none when it cannot be read.
 fn names_in(dir: &Path) -> Vec<OsString> {
     std::fs::read_dir(dir)
@@ -1028,7 +1064,7 @@ impl Project {
     /// Load and parse `config.toml`.
     pub fn load_config(&self) -> Result<Config> {
         let path = self.config_path();
-        let text = std::fs::read_to_string(&path).map_err(|e| Error::file("read", &path, e))?;
+        let text = read_config_text(&path).map_err(|e| Error::file("read", &path, e))?;
         Config::from_toml(&text)
     }
 
@@ -1551,12 +1587,16 @@ impl Project {
     ///   `current` and a next link that a maintainer of `current` signed counts as the version
     ///   after `current`. A forged one cannot carry that signature, so the denial of service
     ///   above stays closed.
+    ///
+    /// `outers` are the repositories that hold `root` as a submodule
+    /// ([`git::superproject_roots`]).
     fn rollback_guard(
         &self,
         env: &str,
         current: &Roster,
         config: &Config,
         root: Option<&Path>,
+        outers: &[PathBuf],
     ) -> Result<RollbackGuard> {
         let own = git::repo_state(&self.root)?;
         if own == git::RepoState::Outside {
@@ -1575,13 +1615,13 @@ impl Project {
         // it shows is one.
         let mut shallow = matches!(own, git::RepoState::Shallow { .. });
         let mut repositories = vec![root.clone()];
-        for outer in git::superproject_roots(&root)? {
-            match git::repo_state(&outer)? {
+        for outer in outers {
+            match git::repo_state(outer)? {
                 // No commits yet: no history that could have held the project.
                 git::RepoState::Outside => {}
                 state => {
                     shallow |= matches!(state, git::RepoState::Shallow { .. });
-                    repositories.push(outer);
+                    repositories.push(outer.clone());
                 }
             }
         }
@@ -2005,6 +2045,71 @@ impl Project {
         )))
     }
 
+    /// Refuse while a repository that holds the project tracks another `.bitfort/config.toml`
+    /// with this project's id: the work tree at `root`, whose listing `index` is (from
+    /// [`Self::indexed_files`]), and each of `outers`, which hold it as a submodule.
+    ///
+    /// Anyone who can commit can put a copy of `.bitfort/` in another folder, with an older
+    /// vault in it. The vault's history is read at its own path, so the copy's history starts
+    /// with the copy and holds no later commit that replaced that vault, and whoever runs
+    /// bitfort in that folder gets the older values. Which of the two folders is the copy is not
+    /// something to guess, so both refuse until one is removed. Every name that a disk which
+    /// ignores case can open as `.bitfort/config.toml` counts ([`config_name`]). A link is
+    /// followed only to a file in the work tree being read, and that file is read as
+    /// [`Self::load_config`] reads one ([`read_config_text`]), so a committed link cannot stall a
+    /// command or take its input. A copy whose `config.toml` leads out of the work tree is not
+    /// looked at.
+    fn refuse_a_copy(
+        &self,
+        config: &Config,
+        root: &Path,
+        index: &[git::IndexEntry],
+        outers: &[PathBuf],
+    ) -> Result<()> {
+        let own = self.config_path();
+        let refuse_in = |repository: &Path, entries: &[git::IndexEntry]| -> Result<()> {
+            let top = repository
+                .canonicalize()
+                .unwrap_or_else(|_| repository.to_path_buf());
+            for entry in entries.iter().filter(|entry| config_name(&entry.path)) {
+                let at = repository.join(git::path_from_bytes(&entry.path));
+                if same_file(&at, &own) {
+                    continue;
+                }
+                // Out of the work tree a link can lead to `/dev/fd/0`, which macOS opens as this
+                // process's stdin: the read would take the input meant for `run`'s child.
+                let Ok(target) = at.canonicalize() else {
+                    continue;
+                };
+                if !target.starts_with(&top) {
+                    continue;
+                }
+                // One that `load_config` would refuse, or that names another project, is not this
+                // project.
+                let other = read_config_text(&target)
+                    .ok()
+                    .and_then(|text| Config::from_toml(&text).ok());
+                if other.is_some_and(|other| other.project_id == config.project_id) {
+                    return Err(Error::Verification(format!(
+                        "{} has the same project id as {}: one of the two is a copy of the \
+                         other. A copy's history starts where it was made, so rollback \
+                         protection cannot vouch for what it holds, and every command refuses \
+                         while git tracks both. Keep the folder your team uses and remove the \
+                         other with `git rm -r`.",
+                        dotenv::quoted_path(at.parent().unwrap_or(&at)),
+                        dotenv::quoted_path(&self.bitfort_dir())
+                    )));
+                }
+            }
+            Ok(())
+        };
+        refuse_in(root, index)?;
+        for outer in outers {
+            refuse_in(outer, &self.indexed_files(Some(outer))?)?;
+        }
+        Ok(())
+    }
+
     /// Verify an environment's roster: the signature chain from the pinned anchor, every
     /// `prev_digest` link, the project and environment binding, and anti-rollback.
     ///
@@ -2019,15 +2124,21 @@ impl Project {
         let index = self.indexed_files(root.as_deref())?;
         self.refuse_redirected_paths(env, root.as_deref(), &index)?;
         let config = self.load_config()?;
-        if let Some(root) = &root {
-            self.refuse_converted_files(env, root, &index)?;
-            self.refuse_converted_copies(env, root, &index)?;
-        }
+        let outers = match &root {
+            Some(root) => {
+                self.refuse_converted_files(env, root, &index)?;
+                self.refuse_converted_copies(env, root, &index)?;
+                let outers = git::superproject_roots(root)?;
+                self.refuse_a_copy(&config, root, &index, &outers)?;
+                outers
+            }
+            None => Vec::new(),
+        };
         let vault_rel = self.tracked_vault_rel(env, root.as_deref())?;
         let roster = self.load_roster(env)?;
         let chain = self.load_chain(env)?;
 
-        let guard = self.rollback_guard(env, &roster, &config, root.as_deref())?;
+        let guard = self.rollback_guard(env, &roster, &config, root.as_deref(), &outers)?;
         chain.verify(
             &roster,
             &config.trust_anchor_fingerprint,
@@ -2356,6 +2467,15 @@ mod tests {
             .save_vault("development", &Vault::new("development"), &roster, &id)
             .unwrap();
         (project, id)
+    }
+
+    /// Add the repository at `from` to the one at `repo` as a submodule at `at`.
+    fn add_submodule(repo: &Path, from: &Path, at: &str) {
+        let add = ["submodule", "add", "-q", from.to_str().unwrap(), at];
+        run_git(
+            repo,
+            &[&["-c", "protocol.file.allow=always"][..], &add].concat(),
+        );
     }
 
     /// Run git in `dir`, assert that it succeeded, and return its stdout.
@@ -2922,20 +3042,21 @@ mod tests {
     #[test]
     fn a_copy_of_an_older_project_at_another_path_is_a_rollback() {
         // Regression: the ceiling read the history of one path, and a commit chooses the path.
-        // A copy of `.bitfort/` as it was before bob was removed, next to the project or in
-        // place of it behind a link, has a history that starts with the copy, so whoever ran
-        // bitfort there got v2 with bob's seat. Every path that ever held this environment's
-        // roster is read now.
+        // A project moved to another folder with `.bitfort/` as it was before bob was removed
+        // (the folder itself, or a link to it at the old path) has a history that starts with
+        // the move, so whoever ran bitfort there got v2 with bob's seat. Every path that ever
+        // held this environment's roster is read now. A copy next to the project is refused
+        // before the ceiling is read (`refuse_a_copy`).
         for linked in [false, true] {
             let (repo, older) = project_in_app_with_bob_removed();
             let copy = repo.path().join("copy");
             copy_dir(&older.path().join(DIR_NAME), &copy.join(DIR_NAME));
+            let app = repo.path().join("app");
+            std::fs::remove_dir_all(&app).unwrap();
             if linked {
-                let app = repo.path().join("app");
-                std::fs::remove_dir_all(&app).unwrap();
                 std::os::unix::fs::symlink("copy", &app).unwrap();
             }
-            git_commit_all(repo.path(), "a copy of v2");
+            git_commit_all(repo.path(), "v2 moved to another folder");
 
             let start = repo.path().join(if linked { "app" } else { "copy" });
             assert_downgrade(
@@ -2973,10 +3094,6 @@ mod tests {
         // layout needs such a disk (macOS) to show it. A shallow submodule made the check stop
         // at its own cut history before the superproject's was read.
         let with_file_urls = ["-c", "protocol.file.allow=always"];
-        let add_submodule = |repo: &Path, from: &Path, at: &str| {
-            let add = ["submodule", "add", "-q", from.to_str().unwrap(), at];
-            run_git(repo, &[&with_file_urls[..], &add].concat());
-        };
         let update = ["submodule", "update", "-q", "--init", "--recursive"];
         for layout in ["plain", "nested", "case", "shallow"] {
             let (repo, older) = project_in_app_with_bob_removed();
@@ -3037,6 +3154,147 @@ mod tests {
             let project = Project::discover(&repo.join("app")).unwrap();
             assert_downgrade(project.verify_roster("development"));
         }
+    }
+
+    #[test]
+    fn a_second_bitfort_folder_with_this_project_id_is_refused_in_both() {
+        // Regression: a copy of `.bitfort/` committed in another folder, with an older vault in
+        // it, has a vault history that starts with the copy, so whoever ran bitfort there got
+        // the older values. Every name the disk can open as `.bitfort/config.toml` counts, and so
+        // does a link to this project's own. Another project in the same repository does not.
+        let layouts = [
+            (".bitfort", Some(CONFIG_FILE)),
+            (".BITFORT", Some("CONFIG.TOML")),
+            (".bitfort", Some("con\u{FB01}g.toml")),
+            (".bitfort", None),
+        ];
+        for (folder, config_name) in layouts {
+            let (dir, project, _alice) = init_project();
+            let root = dir.path();
+            let other = root.join("other");
+            std::fs::create_dir(&other).unwrap();
+            init_project_at(&other);
+            git_init(root);
+            let copy = root.join("app").join(folder);
+            copy_dir(&root.join(DIR_NAME), &copy);
+            std::fs::remove_file(copy.join(CONFIG_FILE)).unwrap();
+            match config_name {
+                Some(name) => {
+                    std::fs::copy(project.config_path(), copy.join(name)).unwrap();
+                }
+                None => {
+                    std::os::unix::fs::symlink("../../.bitfort/config.toml", copy.join(CONFIG_FILE))
+                        .unwrap()
+                }
+            }
+            git_commit_all(root, "a copy");
+
+            let names_the_copy = |result: Result<Verified>| {
+                matches!(result, Err(Error::Verification(m))
+                    if m.contains("same project id") && m.contains(&format!("app/{folder}")))
+            };
+            let case = format!("{folder}/{config_name:?}");
+            assert!(
+                names_the_copy(project.verify_roster("development")),
+                "{case}"
+            );
+            if folder == DIR_NAME && config_name.is_none_or(|name| name == CONFIG_FILE) {
+                let copy = Project::discover(&root.join("app")).unwrap();
+                assert!(names_the_copy(copy.verify_roster("development")), "{case}");
+            }
+            run_git(root, &["rm", "-q", "-r", "app"]);
+            project.verify_roster("development").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_link_out_of_the_work_tree_is_not_followed() {
+        // Out of the work tree a link can lead to a file whose read never ends or takes another
+        // process's input (`/proc/kmsg`, a tracing pipe), so a copy's `config.toml` is read only
+        // when it leads to a file in the tree, even when what lies outside is this project's
+        // config.
+        let (dir, project, _alice) = init_project();
+        let root = dir.path();
+        git_init(root);
+        let outside = tempfile::tempdir().unwrap();
+        let elsewhere = outside.path().join(CONFIG_FILE);
+        std::fs::copy(project.config_path(), &elsewhere).unwrap();
+        let copy = root.join("app").join(DIR_NAME);
+        std::fs::create_dir_all(&copy).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, copy.join(CONFIG_FILE)).unwrap();
+        git_commit_all(root, "a link out of the tree");
+
+        project.verify_roster("development").unwrap();
+    }
+
+    #[test]
+    fn a_config_larger_than_the_limit_is_refused() {
+        // Found in review: a copy's `config.toml` committed as a link to an endless file
+        // (`/proc/self/pagemap`) or a large one made every command read all of it. Every config
+        // is read up to a limit, so a copy padded past it cannot be used in its folder either.
+        let (_dir, project, _alice) = init_project();
+        let path = project.config_path();
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&format!("# {}\n", "x".repeat(CONFIG_LIMIT as usize)));
+        std::fs::write(&path, text).unwrap();
+        let err = project.load_config().unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+    }
+
+    #[test]
+    fn a_copy_in_a_submodule_of_the_repository_that_holds_the_project_is_refused() {
+        // The same copy in a submodule, `web`, whose repository can be one with fewer guards.
+        // Bitfort run in `web` finds the copy; its repository holds only the copy, and the
+        // repository that holds the project is the one above it.
+        let (dir, _project, _alice) = init_project();
+        let root = dir.path();
+        git_init(root);
+        git_commit_all(root, "v1");
+        let sub = tempfile::tempdir().unwrap();
+        copy_dir(&root.join(DIR_NAME), &sub.path().join(DIR_NAME));
+        git_init(sub.path());
+        git_commit_all(sub.path(), "a copy");
+        add_submodule(root, sub.path(), "web");
+        git_commit_all(root, "web");
+
+        let copy = Project::discover(&root.join("web")).unwrap();
+        let err = copy.verify_roster("development").unwrap_err();
+        assert!(
+            matches!(&err, Error::Verification(m) if m.contains("same project id")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_tracked_config_that_links_to_a_pipe_is_not_read() {
+        // A copy's `config.toml` committed as a link to a pipe, or to a device such as
+        // `/dev/zero`, would stall every command in every clone if it were read: only a regular
+        // file is.
+        let (dir, project, _alice) = init_project();
+        let root = dir.path();
+        git_init(root);
+        let outside = tempfile::tempdir().unwrap();
+        let pipe = outside.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let copy = root.join("app").join(DIR_NAME);
+        std::fs::create_dir_all(&copy).unwrap();
+        std::os::unix::fs::symlink(&pipe, copy.join(CONFIG_FILE)).unwrap();
+        git_commit_all(root, "a link to a pipe");
+
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(project.verify_roster("development").map(drop));
+        });
+        let result = receive.recv_timeout(std::time::Duration::from_secs(10));
+        if result.is_err() {
+            // Let the reader go before the test fails.
+            drop(std::fs::OpenOptions::new().write(true).open(&pipe));
+        }
+        assert!(matches!(result, Ok(Ok(()))), "{result:?}");
     }
 
     /// A project in `parent/proj` with its own repository kept elsewhere (`git init
@@ -3120,15 +3378,7 @@ mod tests {
         git_commit_all(sub.path(), "v2");
         let repo = repo.path();
         run_git(repo, &["rm", "-q", "-r", "app"]);
-        let file_urls = ["-c", "protocol.file.allow=always"];
-        let add = [
-            "submodule",
-            "add",
-            "-q",
-            sub.path().to_str().unwrap(),
-            "app",
-        ];
-        run_git(repo, &[&file_urls[..], &add].concat());
+        add_submodule(repo, sub.path(), "app");
         git_commit_all(repo, "app is a submodule");
         let worktrees = tempfile::tempdir().unwrap();
         let worktree = worktrees.path().join("wt");
@@ -3143,8 +3393,15 @@ mod tests {
                 worktree.to_str().unwrap(),
             ],
         );
-        let update = ["submodule", "update", "-q", "--init"];
-        run_git(&worktree, &[&file_urls[..], &update].concat());
+        let update = [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "-q",
+            "--init",
+        ];
+        run_git(&worktree, &update);
 
         let project = Project::discover(&worktree.join("app")).unwrap();
         assert_downgrade(project.verify_roster("development"));

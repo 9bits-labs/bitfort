@@ -699,10 +699,16 @@ impl Project {
                     }
                     escaped.push(c);
                 }
-                // Without case: git keeps the folder's spelling from when it was added, and a disk
-                // that ignores case opens `App/` by `app/`.
-                let exact = format!(":(glob,icase){escaped}.env");
-                let named = format!(":(glob,icase){escaped}.env.*");
+                // Without case where git ignores it too: git keeps the folder's spelling from when
+                // it was added, and a disk that ignores case opens `App/` by `app/`. Where case
+                // counts, `App/` is another folder.
+                let magic = if git::ignores_case(&root)? {
+                    "glob,icase"
+                } else {
+                    "glob"
+                };
+                let exact = format!(":({magic}){escaped}.env");
+                let named = format!(":({magic}){escaped}.env.*");
                 (
                     git::tracked(&root, &[&exact, &named])?,
                     prefix.matches('/').count(),
@@ -2181,6 +2187,29 @@ mod tests {
         assert!(
             files.iter().any(|f| f.tracked && f.path.ends_with(".env")),
             "the tracked .env read as untracked"
+        );
+    }
+
+    #[test]
+    fn a_dotenv_tracked_under_another_case_counts_only_where_git_ignores_case() {
+        // Regression: the tracked check matched the project folder without case everywhere, so
+        // on a disk that keeps case, a `.env` tracked in `App/` made the untracked `.env` in
+        // `app/` read as tracked, and `status` said to change credentials that never leaked.
+        let (repo, project) = project_in_repo("app");
+        run_git(repo.path(), &["config", "core.ignorecase", "false"]);
+        std::fs::write(project.root().join(".env"), "K=v\n").unwrap();
+        let blob = run_git(repo.path(), &["hash-object", "-w", "app/.env"]);
+        let entry = format!("100644,{},App/.env", blob.trim());
+        run_git(
+            repo.path(),
+            &["update-index", "--add", "--cacheinfo", &entry],
+        );
+
+        let files = project.dotenv_files().unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(
+            !files[0].tracked,
+            "an untracked .env read as tracked: {files:?}"
         );
     }
 

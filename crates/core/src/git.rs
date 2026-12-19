@@ -673,6 +673,23 @@ fn parse_diff_index(raw: &[u8]) -> Result<Vec<(Vec<u8>, String)>> {
     Ok(entries)
 }
 
+/// Whether git compares file names without regard to case here (`core.ignorecase`), which it
+/// sets when the disk does: on such a disk one name can reach a file tracked under another.
+pub fn ignores_case(repo_dir: &Path) -> Result<bool> {
+    let out = git_checked(
+        repo_dir,
+        &[
+            "config",
+            "--type=bool",
+            "--default=false",
+            "--get",
+            "core.ignorecase",
+        ],
+        "git config",
+    )?;
+    Ok(out.trim_ascii() == b"true")
+}
+
 /// The value of `core.hooksPath`, when it is set. A hook manager such as husky sets it, and
 /// git then runs no hook from `.git/hooks`.
 pub fn hooks_path_setting(repo_dir: &Path) -> Result<Option<String>> {

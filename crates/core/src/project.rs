@@ -3,10 +3,12 @@
 //! "verify the signed roster before re-encrypting" invariant lives, so no front end
 //! can re-derive it differently.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use crate::chain::Chain;
 use crate::config::Config;
@@ -23,20 +25,22 @@ use crate::vault::Vault;
 /// than silently folded into a zero (docs/SPEC.md §4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RollbackGuard {
-    /// Enforced against `highest`, the greatest `roster_version` ever committed here.
+    /// Enforced against `highest`, the greatest `roster_version` that history shows for this
+    /// environment (docs/SPEC.md §4.3).
     Enforced { highest: u64 },
     /// Not inside a git work tree, or the repository has no commits yet.
     NoRepository,
-    /// Inside a full repository, but no committed revision of this `keys.json` counts toward
-    /// a ceiling - it has never been committed, or every revision of it in history failed the
-    /// parse, project/env, or maintainer-signature filters.
+    /// Inside a full repository, but no committed roster of this environment counts toward a
+    /// ceiling - none was ever committed, or every one in history failed the parse,
+    /// project/env, or maintainer-signature filters.
     ///
     /// Distinct from `Enforced { highest: 0 }`, which this used to report. Zero is not a
     /// ceiling: every roster starts at v1, so `>= 0` accepts anything and the check is off.
     /// Invariant 3 requires a witness that cannot run to be reported, never folded into a zero.
     Uncommitted,
-    /// A shallow clone (`actions/checkout` defaults to `fetch-depth: 1`). History is
-    /// truncated, so a ceiling read from it would equal whatever the tip carries.
+    /// A repository read for the ceiling is shallow (`actions/checkout` defaults to
+    /// `fetch-depth: 1`), and nothing in the history it holds refuses this roster. History is
+    /// truncated, so a roster newer than this one can be past the cut.
     ShallowRepository,
 }
 
@@ -403,23 +407,15 @@ fn merge_base(
 }
 
 /// Relativize `target` against the git work-tree `root` (already canonicalized by the
-/// caller), returning the `/`-joined repo-root-relative pathspec that `git rev-list`/
-/// `cat-file`/`commit` all expect. Callers are confirmed inside a repo, so a `target` outside
-/// `root` is anomalous and fails closed with an error rather than silently disabling the
-/// git-backed check.
+/// caller), returning the `/`-joined repo-root-relative path that git expects in an index
+/// spec (`:2:<path>`) or a pathspec. Callers are confirmed inside a repo, so a `target` outside
+/// `root` is anomalous and fails closed with an error.
 ///
 /// **Lexical, never through a symlink.** Every `target` is built from the project root, which
 /// `discover` and `init` canonicalized, so it already shares `root`'s form. Git tracks a symlink
-/// as its own path, and the history that matters is the history of the path bitfort reads:
-/// resolving the link sent the anti-rollback lookup to wherever it led. A pushed commit that
-/// put the v1 roster at `old.json` and made `keys.json` a link to it - or made the environment
-/// directory a link, or renamed `keys.json` by case on a case-insensitive disk - read a history
-/// holding only v1, and a removed member's roster passed as enforced.
-///
-/// A component that is not UTF-8 fails the same way. Dropping it would build a pathspec for a
-/// different file, and `git log` over a path nothing was ever committed at returns no
-/// revisions: for the anti-rollback ceiling that reads as version zero, which is the silent
-/// zero invariant 3 forbids.
+/// as its own path, and the path that matters is the one bitfort reads: resolving a link would
+/// name whatever file the link leads to. A component that is not UTF-8 fails for the same
+/// reason: dropping it would name a different file.
 fn relativize_under_root(root: &Path, target: &Path) -> Result<String> {
     let rel = target.strip_prefix(root).map_err(|_| {
         Error::Git(format!(
@@ -441,6 +437,79 @@ fn relativize_under_root(root: &Path, target: &Path) -> Result<String> {
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(parts.join("/"))
+}
+
+/// `name` as a disk that ignores case compares it: ASCII lowercase, and the folds that reach
+/// ASCII on macOS (`ſ` and the Kelvin sign are `s` and `k`; `ß`, `ẞ` and the ligatures `ﬀ` to
+/// `ﬆ` are the letters they stand for). Any other character is kept, and cannot equal an ASCII
+/// name.
+fn fold_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '\u{17F}' => out.push('s'),
+            '\u{212A}' => out.push('k'),
+            '\u{DF}' | '\u{1E9E}' => out.push_str("ss"),
+            '\u{FB00}' => out.push_str("ff"),
+            '\u{FB01}' => out.push_str("fi"),
+            '\u{FB02}' => out.push_str("fl"),
+            '\u{FB03}' => out.push_str("ffi"),
+            '\u{FB04}' => out.push_str("ffl"),
+            '\u{FB05}' | '\u{FB06}' => out.push_str("st"),
+            c => out.push(c.to_ascii_lowercase()),
+        }
+    }
+    out
+}
+
+/// The environment (folded) and the roster or chain file that a committed path names, when its
+/// last four names are a `.bitfort` (in ASCII case), `environments`, an environment and `keys.json`
+/// or `chain.json`, each compared as the disk compares it. What is above `.bitfort` does not matter.
+fn signed_name(path: &[u8]) -> Option<(String, &'static str)> {
+    let mut parts = path.rsplit(|&b| b == b'/').map(std::str::from_utf8);
+    let file = fold_name(parts.next()?.ok()?);
+    let env = fold_name(parts.next()?.ok()?);
+    let environments = fold_name(parts.next()?.ok()?);
+    let bitfort = parts.next()?.ok()?;
+    if !bitfort.eq_ignore_ascii_case(DIR_NAME) || environments != ENVIRONMENTS {
+        return None;
+    }
+    let file = [ROSTER_FILE, CHAIN_FILE]
+        .into_iter()
+        .find(|name| *name == file)?;
+    Some((env, file))
+}
+
+/// The names `dir` lists, none when it cannot be read.
+fn names_in(dir: &Path) -> Vec<OsString> {
+    std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
+        .unwrap_or_default()
+}
+
+/// Whether `path` exists and is not one of the names its folder lists (`listing`): the disk
+/// opens it by a name that is not the one it is listed under, as one that ignores case does.
+fn named_otherwise(listing: &[OsString], path: &Path) -> bool {
+    path.exists()
+        && !listing
+            .iter()
+            .any(|name| Some(name.as_os_str()) == path.file_name())
+}
+
+/// Whether `a` and `b` are one file or folder on disk, whatever each is called.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        matches!(
+            (a.symlink_metadata(), b.symlink_metadata()),
+            (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino())
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    }
 }
 
 /// What [`Project::install_pre_commit_hook`] did.
@@ -517,6 +586,18 @@ pub enum MergeBase {
 #[derive(Debug, Clone)]
 pub struct Project {
     root: PathBuf,
+    /// The signed files of every environment in the anti-rollback history, from the one walk
+    /// that read them (see [`Project::committed_signed_files`]).
+    history: OnceLock<CommittedFiles>,
+}
+
+/// What one walk of the anti-rollback history found: every committed `keys.json` and
+/// `chain.json` of every environment, and the commits each repository's walk started from.
+#[derive(Debug, Clone)]
+struct CommittedFiles {
+    tips: Vec<(PathBuf, Vec<String>)>,
+    /// The repository, the path as git spells it, and the blob id.
+    files: Vec<(PathBuf, Vec<u8>, String)>,
 }
 
 impl Project {
@@ -529,6 +610,7 @@ impl Project {
             if dir.join(DIR_NAME).is_dir() {
                 return Ok(Self {
                     root: dir.to_path_buf(),
+                    history: OnceLock::new(),
                 });
             }
         }
@@ -553,7 +635,10 @@ impl Project {
         // against git's canonical toplevel identically (keeps anti-rollback consistent if
         // a caller reuses the init-time handle instead of re-discovering).
         let root = root.canonicalize().unwrap_or(root);
-        let project = Self { root };
+        let project = Self {
+            root,
+            history: OnceLock::new(),
+        };
         // First, because it is the step that can fail on a file the user already had: it
         // refuses a `.gitignore` it cannot read as UTF-8, which one Latin-1 comment is enough
         // to cause. It is also idempotent, so a later failure leaves nothing to undo.
@@ -753,8 +838,13 @@ impl Project {
         write_atomic(&self.chain_path(env), pretty_json(chain)?.as_bytes())
     }
 
-    /// Create an environment's directory, and its parents, if they do not exist.
+    /// Create an environment's directory, and its parents, if they do not exist. Every write
+    /// of an environment's files comes through here, so a folder git would record elsewhere is
+    /// refused before the write, as [`Self::verify_roster`] refuses it before a read.
     fn create_env_dir(&self, env: &str) -> Result<()> {
+        let root = self.git_root();
+        let index = self.indexed_files(root.as_deref())?;
+        self.refuse_redirected_paths(env, root.as_deref(), &index)?;
         let dir = self.env_dir(env);
         std::fs::create_dir_all(&dir).map_err(|e| Error::file("create", &dir, e))
     }
@@ -1155,10 +1245,28 @@ impl Project {
             .map(std::path::absolute)
             .transpose()
             .map_err(|e| Error::Git(format!("cannot resolve GIT_INDEX_FILE: {e}")))?;
-        git::staged(
-            &self.require_git_root("scanning staged files")?,
-            index.as_deref(),
-        )
+        let root = self.require_git_root("scanning staged files")?;
+        let staged = git::staged(&root, index.as_deref())?;
+        // A signed file that git staged in another form than the one on disk - a rule converted
+        // it, or it changed after it was staged - is what the commit would record, and the
+        // ceiling reads that form.
+        let environments = names_in(&self.bitfort_dir().join(ENVIRONMENTS));
+        let envs: Vec<&str> = environments
+            .iter()
+            .filter_map(|name| name.to_str())
+            .collect();
+        let apart =
+            staged.apart_from_disk(|path| self.reached_file(&root, path, &envs).is_some())?;
+        match apart.first() {
+            Some(path) => Err(Error::Verification(format!(
+                "the staged copy of {} is not the file on disk, so the commit would record \
+                 another file than the one bitfort reads. Either a .gitattributes rule \
+                 converts it (remove the rule, then run `git add --renormalize .bitfort`), or \
+                 the file changed after it was staged (run `git add` on it again).",
+                dotenv::escaped(path.as_bytes())
+            ))),
+            None => Ok(staged),
+        }
     }
 
     /// This project's directory relative to the git work-tree root, `/`-separated, and empty
@@ -1214,44 +1322,175 @@ impl Project {
         Ok(HookInstall::Installed(hook))
     }
 
+    /// Every committed `keys.json` and `chain.json` of every environment in `repositories`,
+    /// from one history walk in each, kept for the rest of the process while HEAD and the
+    /// default branch stay where they were. A pattern that can match any path lets git skip no
+    /// commit, so each walk reads all of history, and `status` and `env list` verify every
+    /// environment: one walk serves them all.
+    fn committed_signed_files(
+        &self,
+        repositories: &[PathBuf],
+    ) -> Result<Vec<(PathBuf, Vec<u8>, String)>> {
+        let tips = repositories
+            .iter()
+            .map(|repository| Ok((repository.clone(), git::history_tips(repository)?)))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(found) = self.history.get() {
+            if found.tips == tips {
+                return Ok(found.files.clone());
+            }
+        }
+        // Any name three folders below a `.bitfort`: which of them are this environment's files
+        // is decided by what the disk folds them to (see [`signed_name`]), not by a pattern.
+        let pattern = format!(":(top,glob,icase)**/{DIR_NAME}/*/*/*");
+        let mut files = Vec::new();
+        for (repository, from) in &tips {
+            for (path, id) in git::committed_files(repository, from, &pattern)? {
+                if signed_name(&path).is_some() {
+                    files.push((repository.clone(), path, id));
+                }
+            }
+        }
+        // Only the first walk is kept: the tips move only when this process commits, and the
+        // walk after that is not worth keeping for the little that runs after it.
+        let _ = self.history.set(CommittedFiles {
+            tips,
+            files: files.clone(),
+        });
+        Ok(files)
+    }
+
     /// The anti-rollback ceiling for this environment, and whether Git could supply one.
     ///
     /// A committed revision counts toward the ceiling only if it parses as a roster for this
-    /// project and environment *and* carries a signature from a key that holds, or has held,
-    /// maintainer authority here. Both filters are load-bearing:
+    /// project and environment *and* a maintainer of `current` (the roster being verified)
+    /// signed it; and `current` counts as superseded when a committed `chain.json` holds a
+    /// successor of it. The filters are load-bearing:
     ///
     /// - Parsing leniently (skip, don't fail) means one committed `{}` cannot wedge every
     ///   write path forever. History is append-only, so a garbage revision never hides a real
     ///   one - it only adds noise.
     /// - The signature filter is what stops a denial of service. The ceiling is consulted
     ///   before any signature check, so without it anyone able to commit could push
-    ///   `{"roster_version": 18446744073709551615}` and permanently refuse every write.
-    fn rollback_guard(&self, env: &str, chain: &Chain, current: &Roster) -> Result<RollbackGuard> {
-        match git::repo_state(&self.root)? {
-            git::RepoState::Outside => return Ok(RollbackGuard::NoRepository),
-            git::RepoState::Shallow => return Ok(RollbackGuard::ShallowRepository),
-            git::RepoState::Full => {}
+    ///   `{"roster_version": 18446744073709551615}` and permanently refuse every command. It
+    ///   takes the maintainers of `current` only, not every key that has ever been one: a
+    ///   removed maintainer who can still commit signed such a roster with their old key.
+    /// - The chain is what keeps every rollback caught. Roster N+1 is signed by a maintainer
+    ///   of roster N, but N+1 need not be committed as `keys.json`: a squash merge of several
+    ///   membership changes commits only the last, whose signer need not be a maintainer of
+    ///   N. Its predecessors are in the committed `chain.json`, so a committed chain that holds
+    ///   `current` and a next link that a maintainer of `current` signed counts as the version
+    ///   after `current`. A forged one cannot carry that signature, so the denial of service
+    ///   above stays closed.
+    fn rollback_guard(
+        &self,
+        env: &str,
+        current: &Roster,
+        config: &Config,
+        root: Option<&Path>,
+    ) -> Result<RollbackGuard> {
+        let own = git::repo_state(&self.root)?;
+        if own == git::RepoState::Outside {
+            return Ok(RollbackGuard::NoRepository);
         }
-        // Confirmed inside a repo, so failing to relativize is anomalous: error rather than
-        // return None, which would silently open a rollback hole.
-        let root = self
-            .git_root()
-            .ok_or_else(|| Error::Git("git reported a work tree but no root".into()))?;
-        let rel = relativize_under_root(&root, &self.roster_path(env))?;
+        // Confirmed inside a repo, so a missing root is anomalous: an error, never a pass, which
+        // would silently open a rollback hole.
+        let root = root
+            .ok_or_else(|| Error::Git("git reported a work tree but no root".into()))?
+            .to_path_buf();
+        // Every committed `keys.json` of this environment, at any path, in this repository and in
+        // every one that holds it as a submodule: a commit chooses the path, and a copy of
+        // `.bitfort/` elsewhere, or the project folder replaced by a link or a submodule, starts
+        // a history of its own. The project and environment filters below keep other projects
+        // out. A shallow repository is read too: what its history holds is real, so a downgrade
+        // it shows is one.
+        let mut shallow = own == git::RepoState::Shallow;
+        let mut repositories = vec![root.clone()];
+        for outer in git::superproject_roots(&root)? {
+            match git::repo_state(&outer)? {
+                // No commits yet: no history that could have held the project.
+                git::RepoState::Outside => {}
+                state => {
+                    shallow |= state == git::RepoState::Shallow;
+                    repositories.push(outer);
+                }
+            }
+        }
+        let files = self.committed_signed_files(&repositories)?;
+        // This environment's committed `file`s, read by id from the repository that holds each.
+        let committed = |file: &str| -> Result<Vec<Vec<u8>>> {
+            let mut blobs = Vec::new();
+            for repository in &repositories {
+                let mut seen = HashSet::new();
+                let ids: Vec<String> = files
+                    .iter()
+                    .filter(|(held_in, path, _)| {
+                        held_in == repository && signed_name(path) == Some((fold_name(env), file))
+                    })
+                    .map(|(_, _, id)| id.clone())
+                    .filter(|id| seen.insert(id.clone()))
+                    .collect();
+                blobs.extend(git::read_blobs(repository, &ids)?);
+            }
+            Ok(blobs)
+        };
 
-        let authorized = chain.known_maintainer_keys(current);
+        let authorized: HashSet<String> = current
+            .maintainers()
+            .map(|m| m.sign_pubkey.clone())
+            .collect();
         let mut highest = 0u64;
-        for blob in git::committed_blobs(&root, &rel)? {
+        // A committed roster newer than `current` that no maintainer of `current` signed.
+        let mut newer_unsigned = false;
+        for blob in committed(ROSTER_FILE)? {
             let Ok(roster) = Roster::from_json(&blob) else {
                 continue;
             };
-            if roster.project_id != current.project_id || roster.env != current.env {
+            // One at or below `highest` cannot change the result, so its signature is not
+            // checked.
+            if roster.project_id != current.project_id
+                || roster.env != current.env
+                || roster.roster_version <= highest
+            {
                 continue;
             }
-            if !roster.is_signed_by_any(&authorized)? {
-                continue;
+            if roster.is_signed_by_any(&authorized)? {
+                highest = highest.max(roster.roster_version);
+            } else if roster.roster_version > current.roster_version {
+                newer_unsigned = true;
             }
-            highest = highest.max(roster.roster_version);
+        }
+        // Such a roster decides nothing alone (see the doc comment above). Every committed
+        // chain is read, not only the one beside the newer roster, since a squash can commit
+        // the two files apart, and a successor counts as `current` + 1, whatever number a
+        // longer chain carries.
+        if newer_unsigned && highest <= current.roster_version {
+            let digest = current.digest()?;
+            let superseded = committed(CHAIN_FILE)?.iter().any(|blob| {
+                let Ok(chain) = Chain::from_json(blob) else {
+                    return false;
+                };
+                let (Some(at), Some(next)) = (
+                    chain.roster_at(current.roster_version),
+                    chain.roster_at(current.roster_version + 1),
+                ) else {
+                    return false;
+                };
+                at.digest().is_ok_and(|d| d == digest)
+                    && next
+                        .verify(Some(at), &config.trust_anchor_fingerprint, 0, env)
+                        .is_ok()
+            });
+            if superseded {
+                highest = current.roster_version + 1;
+            }
+        }
+        // Past a shallow history's cut a newer roster can hide, so a ceiling that does not refuse
+        // is not enforced. This is decided after every repository is read, so a shallow submodule
+        // in place of the project folder (`shallow = true` in `.gitmodules`) cannot hide the
+        // history above it that refuses the downgrade.
+        if shallow && highest <= current.roster_version {
+            return Ok(RollbackGuard::ShallowRepository);
         }
         // Every roster starts at v1, so nothing counted iff `highest` is still 0 - and a
         // ceiling of 0 accepts every version, which is the check being off rather than the
@@ -1260,6 +1499,312 @@ impl Project {
             return Ok(RollbackGuard::Uncommitted);
         }
         Ok(RollbackGuard::Enforced { highest })
+    }
+
+    /// Every index entry below a `.bitfort` folder, in any ASCII case and under any folder of
+    /// the work tree; none outside a git work tree (`root` is its root, when there is one). One
+    /// listing from the root serves every check of an environment: git compares the folders above
+    /// `.bitfort` byte for byte even when it matches without case, so a listing from the project
+    /// folder would miss the entries of a project folder that git holds under another spelling.
+    fn indexed_files(&self, root: Option<&Path>) -> Result<Vec<git::IndexEntry>> {
+        match root {
+            Some(root) => git::index_entries(root, &format!(":(top,glob,icase)**/{DIR_NAME}/**")),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// The signed file among `envs`' that the path `path` (relative to the work-tree `root`) opens
+    /// on disk, as the environment and the file's exact name: the entry's name need not be the
+    /// exact one, nor the folders above `.bitfort`. Only a path with a `.bitfort` folder three
+    /// levels above its last name is looked at.
+    fn reached_file<'a>(
+        &self,
+        root: &Path,
+        path: &str,
+        envs: &[&'a str],
+    ) -> Option<(&'a str, &'static str)> {
+        let parts: Vec<&str> = path.split('/').collect();
+        let [bitfort, ..] = parts[parts.len().checked_sub(4)?..] else {
+            return None;
+        };
+        if !bitfort.eq_ignore_ascii_case(DIR_NAME) {
+            return None;
+        }
+        let at = root.join(path);
+        envs.iter().find_map(|&env| {
+            [ROSTER_FILE, CHAIN_FILE, VAULT_FILE]
+                .into_iter()
+                .find(|name| same_file(&at, &self.env_dir(env).join(name)))
+                .map(|name| (env, name))
+        })
+    }
+
+    /// The index entries that open one of `env`'s signed files, with the file each opens.
+    fn signed_entries<'a>(
+        &self,
+        env: &str,
+        root: &Path,
+        index: &'a [git::IndexEntry],
+    ) -> Vec<(&'a git::IndexEntry, &'static str)> {
+        index
+            .iter()
+            .filter_map(|entry| {
+                let path = std::str::from_utf8(&entry.path).ok()?;
+                let (_, name) = self.reached_file(root, path, &[env])?;
+                Some((entry, name))
+            })
+            .collect()
+    }
+
+    /// Refuse while `.bitfort`, `environments` or the environment's folder is a symbolic link,
+    /// the top of another git work tree (a submodule), or a folder of another name that the
+    /// disk opens by this one, and while `keys.json`, `chain.json` or `vault.enc` is a file of
+    /// another name that the disk opens by this one. Git records a write there elsewhere -
+    /// through a link, where the link leads; in a submodule, in that repository; under another
+    /// name, under that name, which a write keeps, since it replaces the file in place - and the
+    /// anti-rollback check may not read all of the history there: a commit that put any of them
+    /// in place hid every later roster and vault from the check. A disk that ignores case opens
+    /// `Environments` by `environments`, and macOS also opens `environmentſ` or `keyſ.json` by
+    /// it, folds git's own case matching does not make.
+    ///
+    /// The same for the index (`index`, from [`Self::indexed_files`]): git holds those files
+    /// under the other spelling after a fresh clone of a commit that did, with the disk showing
+    /// the exact names, and `git commit -a` records every later change under that spelling. An
+    /// entry counts only when it opens one of this environment's signed files and its names from
+    /// `.bitfort` down are not the exact ones; the folders above are not compared, since git
+    /// stores a project folder composed (`é`) where the disk may keep it decomposed.
+    fn refuse_redirected_paths(
+        &self,
+        env: &str,
+        root: Option<&Path>,
+        index: &[git::IndexEntry],
+    ) -> Result<()> {
+        let refuse = |path: &Path, what: &str, fix: &str| {
+            Err(Error::Verification(format!(
+                "{} {what}, and anti-rollback may not read all of the history there. bitfort \
+                 reads and writes its files only at their own path in the project's repository. \
+                 {fix}",
+                dotenv::quoted_path(path)
+            )))
+        };
+        // The git commands that move an index entry to the path bitfort uses, both relative to
+        // the work-tree root.
+        let repair = |tracked: &str, exact: &str| {
+            format!(
+                "Run `git rm --cached -r -- \":(top,literal){}\"` and then `git add -- \
+                 \":(top,literal){}\"`.",
+                dotenv::escaped(tracked.as_bytes()),
+                dotenv::escaped(exact.as_bytes())
+            )
+        };
+        // The project folder's path from the work-tree root, and a path below it from there.
+        let from_root = |path: &Path| {
+            root.and_then(|root| relativize_under_root(root, path).ok())
+                .unwrap_or_default()
+        };
+        let rename_hint = |listing: &[OsString], path: &Path, what: &str| {
+            let other = listing.iter().find(|name| {
+                path.parent()
+                    .is_some_and(|dir| same_file(&dir.join(name), path))
+            });
+            let git = match (other, root) {
+                (Some(other), Some(_)) => format!(
+                    " If git tracks it as {}, {}",
+                    dotenv::quoted_path(&path.with_file_name(other)),
+                    repair(&from_root(&path.with_file_name(other)), &from_root(path))
+                ),
+                _ => String::new(),
+            };
+            format!("Rename the {what} to this name.{git}")
+        };
+        let bitfort = self.bitfort_dir();
+        let environments = bitfort.join(ENVIRONMENTS);
+        let env_dir = self.env_dir(env);
+        // Each folder is listed once, for the checks of what it holds.
+        let listings = [&self.root, &bitfort, &environments, &env_dir].map(|dir| names_in(dir));
+        for (dir, listing) in [&bitfort, &environments, &env_dir]
+            .into_iter()
+            .zip(&listings)
+        {
+            if dir.is_symlink() {
+                return refuse(
+                    dir,
+                    "is a symbolic link, so git records a write through it where the link leads",
+                    "Put the folder itself in place of the link",
+                );
+            }
+            if dir.join(".git").exists() {
+                return refuse(
+                    dir,
+                    "holds a .git, so git records a write into it in that other repository",
+                    "Put the files themselves in place of the submodule",
+                );
+            }
+            if named_otherwise(listing, dir) {
+                return refuse(
+                    dir,
+                    "is a folder of another name on disk, so git records a write into it under \
+                     that name",
+                    &rename_hint(listing, dir, "folder"),
+                );
+            }
+        }
+        for name in [ROSTER_FILE, CHAIN_FILE, VAULT_FILE] {
+            let file = env_dir.join(name);
+            if named_otherwise(&listings[3], &file) {
+                return refuse(
+                    &file,
+                    "is a file of another name on disk, so git records a write to it under that \
+                     name",
+                    &rename_hint(&listings[3], &file, "file"),
+                );
+            }
+        }
+        let Some(root) = root else {
+            return Ok(());
+        };
+        let project = from_root(&self.root);
+        for (entry, name) in self.signed_entries(env, root, index) {
+            let parts: Vec<&str> = std::str::from_utf8(&entry.path)
+                .unwrap_or_default()
+                .split('/')
+                .collect();
+            let exact = [DIR_NAME, ENVIRONMENTS, env, name];
+            let from = parts.len() - exact.len();
+            let Some(differs) = parts[from..].iter().zip(exact).position(|(a, b)| *a != b) else {
+                continue;
+            };
+            // Through the first name that differs.
+            let tracked = parts[..=from + differs].join("/");
+            let mut exact_path: Vec<&str> = project.split('/').filter(|p| !p.is_empty()).collect();
+            exact_path.extend(&exact[..=differs]);
+            return refuse(
+                &root.join(&tracked),
+                "is the spelling git tracks for a path that the disk opens by the name bitfort \
+                 uses, so git records a write there under the tracked spelling",
+                &repair(&tracked, &exact_path.join("/")),
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuse while a `.gitattributes` rule makes git store one of the environment's signed
+    /// files in another form than the one checked out (see [`git::converting_attributes`]).
+    /// Git matches the rules against the path it tracks, so the paths asked about are the exact
+    /// ones and the spelling of each index entry that opens the file.
+    ///
+    /// The anti-rollback ceiling and the vault check read the files as history stores them. A
+    /// rule committed before a maintainer's next change - a roster amendment, a new value - has
+    /// git store that change converted, where it no longer parses as a roster or a vault, so it
+    /// cannot count, and the older file it replaced can be put back. Refusing while the rule
+    /// applies keeps any change from being written under it. Removing the rule alone leaves the
+    /// converted copy git already stored, which [`Self::refuse_converted_copies`] refuses.
+    fn refuse_converted_files(
+        &self,
+        env: &str,
+        root: &Path,
+        index: &[git::IndexEntry],
+    ) -> Result<()> {
+        let mut paths = [
+            self.roster_path(env),
+            self.chain_path(env),
+            self.vault_path(env),
+        ]
+        .iter()
+        .map(|path| relativize_under_root(root, path))
+        .collect::<Result<Vec<_>>>()?;
+        for (entry, _) in self.signed_entries(env, root, index) {
+            if let Ok(path) = std::str::from_utf8(&entry.path) {
+                if !paths.iter().any(|p| p == path) {
+                    paths.push(path.to_string());
+                }
+            }
+        }
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        if let Some((path, attribute, value)) =
+            git::converting_attributes(root, &paths)?.into_iter().next()
+        {
+            return Err(Error::Verification(format!(
+                "a .gitattributes rule gives {} `{}: {}`, so git would store \
+                 it in another form than the one checked out, and rollback protection, which \
+                 reads the stored form, would not see what it holds. Remove the rule, then run \
+                 `git add --renormalize .bitfort` and commit: removing the rule alone leaves \
+                 the converted copy git already stored.",
+                crate::dotenv::escaped(path.as_bytes()),
+                crate::dotenv::escaped(attribute.as_bytes()),
+                crate::dotenv::escaped(value.as_bytes())
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuse while git holds a signed file of the environment in another form than the file on
+    /// disk (the stored copy differs from it, line endings set aside) and reports the file
+    /// unchanged. That is what a rule leaves behind after it is removed: git stored the file
+    /// converted, and its record of the file's stat data says nothing changed. History then
+    /// holds the converted form, which does not read as a roster, so it cannot count toward the
+    /// ceiling. A file that git reports as changed is left to the commit that stores it, where
+    /// the pre-commit hook looks at it (see [`Self::staged_files`]). Every index entry that
+    /// opens one of the files is compared, whatever it is spelled.
+    fn refuse_converted_copies(
+        &self,
+        env: &str,
+        root: &Path,
+        index: &[git::IndexEntry],
+    ) -> Result<()> {
+        let stored: Vec<(&str, &git::IndexEntry, &str)> = self
+            .signed_entries(env, root, index)
+            .into_iter()
+            .filter(|(entry, _)| entry.stage == 0)
+            .filter_map(|(entry, name)| Some((std::str::from_utf8(&entry.path).ok()?, entry, name)))
+            .collect();
+        let files: Vec<(&str, &str)> = stored
+            .iter()
+            .map(|(path, entry, _)| (*path, entry.id.as_str()))
+            .collect();
+        let apart = git::stored_apart_from_disk(root, &files)?;
+        if apart.is_empty() {
+            return Ok(());
+        }
+        let changed = git::modified(root, &apart)?;
+        let Some((path, entry, name)) = stored.iter().find(|(path, ..)| {
+            apart.iter().any(|a| a == path) && !changed.iter().any(|c| c == path.as_bytes())
+        }) else {
+            return Ok(());
+        };
+        // Which side still reads as the file it is, when that can be told cheaply.
+        let reads = |bytes: &[u8]| match *name {
+            ROSTER_FILE => Some(Roster::from_json(bytes).is_ok()),
+            CHAIN_FILE => Some(Chain::from_json(bytes).is_ok()),
+            _ => None,
+        };
+        let on_disk =
+            std::fs::read(root.join(path)).map_err(|e| Error::file("read", &root.join(path), e))?;
+        let blob = git::read_blobs(root, std::slice::from_ref(&entry.id))?
+            .pop()
+            .unwrap_or_default();
+        let keep_disk = "`git add --renormalize .bitfort` and a commit keep the file on disk";
+        let keep_stored = format!(
+            "`git checkout -- {}` restores the stored copy",
+            dotenv::quoted_path(Path::new(path))
+        );
+        let repair = match (reads(&on_disk), reads(&blob)) {
+            (Some(true), Some(false)) => {
+                format!("The file on disk reads and the stored copy does not: {keep_disk}.")
+            }
+            (Some(false), Some(true)) => {
+                format!("The stored copy reads and the file on disk does not: {keep_stored}.")
+            }
+            _ => format!(
+                "Either {keep_disk}, or {keep_stored}; keep the one that reads as the file."
+            ),
+        };
+        Err(Error::Verification(format!(
+            "git stores {} in another form than the file on disk, and reports no change in it: a \
+             .gitattributes rule or a conversion on checkout changed one of the two, and \
+             rollback protection reads the stored form. {repair}",
+            dotenv::quoted_path(Path::new(path))
+        )))
     }
 
     /// Verify an environment's roster: the signature chain from the pinned anchor, every
@@ -1272,11 +1817,18 @@ impl Project {
     /// could supply one. Callers refuse on `Err`; `--strict` additionally refuses a guard
     /// that is not enforced (docs/SPEC.md §4.3, §5.5).
     pub fn verify_roster(&self, env: &str) -> Result<Verified> {
+        let root = self.git_root();
+        let index = self.indexed_files(root.as_deref())?;
+        self.refuse_redirected_paths(env, root.as_deref(), &index)?;
         let config = self.load_config()?;
+        if let Some(root) = &root {
+            self.refuse_converted_files(env, root, &index)?;
+            self.refuse_converted_copies(env, root, &index)?;
+        }
         let roster = self.load_roster(env)?;
         let chain = self.load_chain(env)?;
 
-        let guard = self.rollback_guard(env, &chain, &roster)?;
+        let guard = self.rollback_guard(env, &roster, &config, root.as_deref())?;
         chain.verify(
             &roster,
             &config.trust_anchor_fingerprint,
@@ -1302,6 +1854,7 @@ mod tests {
     fn at(dir: &Path) -> Project {
         Project {
             root: dir.to_path_buf(),
+            history: OnceLock::new(),
         }
     }
 
@@ -1581,10 +2134,16 @@ mod tests {
 
     /// A fully initialized project on disk with a signed v1 dev roster + empty vault.
     fn init_project() -> (tempfile::TempDir, Project, Identity) {
-        let id = Identity::generate().unwrap();
         let dir = tempfile::tempdir().unwrap();
+        let (project, id) = init_project_at(dir.path());
+        (dir, project, id)
+    }
+
+    /// [`init_project`] in `dir`, which the caller owns.
+    fn init_project_at(dir: &Path) -> (Project, Identity) {
+        let id = Identity::generate().unwrap();
         let config = dev_config(&id.anchor());
-        let project = Project::init(dir.path(), &config).unwrap();
+        let project = Project::init(dir, &config).unwrap();
 
         let mut roster = Roster::new_v1(
             config.project_id.clone(),
@@ -1596,7 +2155,7 @@ mod tests {
         project
             .save_vault("development", &Vault::new("development"), &roster, &id)
             .unwrap();
-        (dir, project, id)
+        (project, id)
     }
 
     /// Run git in `dir`, assert that it succeeded, and return its stdout.
@@ -1932,7 +2491,8 @@ mod tests {
     fn an_unsigned_huge_version_in_history_is_ignored() {
         // Regression: committing `{"roster_version": u64::MAX}` set the ceiling to u64::MAX
         // and refused every write path forever, because the ceiling is read before any
-        // signature check. Only rosters signed by a known maintainer may raise it.
+        // signature check. Only rosters signed by a maintainer of the verified roster may raise
+        // it.
         let (dir, project, _alice) = init_project();
         let root = dir.path();
         git_init(root);
@@ -1952,6 +2512,963 @@ mod tests {
 
         let verified = project.verify_roster("development").unwrap();
         assert_eq!(verified.roster.roster_version, 1);
+        assert_eq!(verified.guard, RollbackGuard::Enforced { highest: 1 });
+    }
+
+    /// v1 (alice), then v2 adding bob as a maintainer, then v3 removing bob, each committed in
+    /// the new repository at `repo`. Returns bob and the v2 roster and chain, for a test that
+    /// puts them back.
+    fn bob_added_then_removed(
+        project: &Project,
+        alice: &Identity,
+        repo: &Path,
+    ) -> (Identity, Roster, Chain) {
+        git_init(repo);
+        git_commit_all(repo, "v1");
+        let bob = Identity::generate().unwrap();
+        let v2 = amend_roster(project, alice, "alice", |m| {
+            m.push(member(&bob, "bob", Role::Maintainer))
+        });
+        let v2_chain = project.load_chain("development").unwrap();
+        git_commit_all(repo, "v2 adds bob");
+        amend_roster(project, alice, "alice", |m| m.retain(|m| m.name != "bob"));
+        git_commit_all(repo, "v3 removes bob");
+        (bob, v2, v2_chain)
+    }
+
+    /// Put back `roster` and `chain` as they were, the way someone who can commit rolls the
+    /// environment back, and return what `verify_roster` says.
+    fn put_back(project: &Project, roster: &Roster, chain: &Chain) -> Result<Verified> {
+        project.save_roster("development", roster).unwrap();
+        project.save_chain("development", chain).unwrap();
+        git_commit_all(project.root(), "put back an older roster");
+        project.verify_roster("development")
+    }
+
+    /// The error `result` holds, without printing a whole roster when it holds none.
+    fn refusal(result: Result<Verified>) -> Error {
+        match result {
+            Ok(_) => panic!("the check accepted it"),
+            Err(err) => err,
+        }
+    }
+
+    fn assert_downgrade(result: Result<Verified>) {
+        let Err(err) = result else {
+            panic!("the rollback verified");
+        };
+        assert!(
+            matches!(&err, Error::Verification(m) if m.contains("downgrade")),
+            "expected a downgrade rejection, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn the_history_read_once_still_sees_a_later_commit() {
+        // One walk of history serves every environment a process verifies, and is kept while
+        // HEAD and the default branch stay where they were. A commit moves them, so the next
+        // verification reads again and counts what was committed.
+        let (dir, project, alice) = init_project();
+        git_init(dir.path());
+        git_commit_all(dir.path(), "v1");
+        let first = project.verify_roster("development").unwrap();
+        assert_eq!(first.guard, RollbackGuard::Enforced { highest: 1 });
+
+        let bob = Identity::generate().unwrap();
+        amend_roster(&project, &alice, "alice", |m| {
+            m.push(member(&bob, "bob", Role::Member))
+        });
+        git_commit_all(dir.path(), "v2");
+        let second = project.verify_roster("development").unwrap();
+        assert_eq!(second.guard, RollbackGuard::Enforced { highest: 2 });
+    }
+
+    #[test]
+    fn a_huge_version_signed_by_a_removed_maintainer_is_ignored() {
+        // Regression: the ceiling counted a roster signed by any key that had ever been a
+        // maintainer. A removed maintainer who could still commit pushed one at u64::MAX,
+        // signed with their old key, and every command, reads included, refused for good. Only
+        // a maintainer of the roster being verified may raise the ceiling.
+        let (dir, project, alice) = init_project();
+        let root = dir.path();
+        let (bob, _, _) = bob_added_then_removed(&project, &alice, root);
+
+        let real = project.load_roster("development").unwrap();
+        let mut forged = real.clone();
+        forged.roster_version = u64::MAX;
+        forged.signatures.clear();
+        forged.sign(&bob, "bob").unwrap();
+        project.save_roster("development", &forged).unwrap();
+        git_commit_all(root, "bob: a roster at u64::MAX");
+        project.save_roster("development", &real).unwrap();
+        git_commit_all(root, "bob: keys.json back");
+
+        let verified = project.verify_roster("development").unwrap();
+        assert_eq!(verified.roster.roster_version, 3);
+        assert_eq!(verified.guard, RollbackGuard::Enforced { highest: 3 });
+    }
+
+    #[test]
+    fn a_rollback_to_a_roster_that_lists_a_removed_maintainer_is_rejected() {
+        // The other side of the rule above: v3 was signed by alice, a maintainer of v2, so it
+        // counts when v2 is put back, and the rollback that would return bob's seat is caught.
+        let (dir, project, alice) = init_project();
+        let (_, v2, v2_chain) = bob_added_then_removed(&project, &alice, dir.path());
+        assert_downgrade(put_back(&project, &v2, &v2_chain));
+    }
+
+    #[test]
+    fn a_rollback_across_a_squash_that_re_adds_a_maintainer_is_rejected() {
+        // Regression: roster N+1 is signed by a maintainer of roster N, but a squash merge
+        // commits only the last of several versions: here v5 (bob adds alice back, same key), v6
+        // (alice removes mallory) and v7 (alice removes bob) land at once, and v7's signer is not
+        // a maintainer of v4. Counting maintainer signatures alone let mallory put v4 back and
+        // keep their seat; the committed chain holds v5, signed by bob, so v4 has a committed
+        // successor. The same squash committed as two commits, `keys.json` first, puts that
+        // chain in another commit than v7.
+        for split in [false, true] {
+            let (_dir, project, alice) = init_project();
+            let root = project.root().to_path_buf();
+            git_init(&root);
+            git_commit_all(&root, "v1");
+            let bob = Identity::generate().unwrap();
+            let mallory = Identity::generate().unwrap();
+            amend_roster(&project, &alice, "alice", |m| {
+                m.push(member(&bob, "bob", Role::Maintainer))
+            });
+            amend_roster(&project, &alice, "alice", |m| {
+                m.push(member(&mallory, "mallory", Role::Member))
+            });
+            git_commit_all(&root, "v2, v3");
+            let v4 = amend_roster(&project, &bob, "bob", |m| m.retain(|m| m.name != "alice"));
+            let v4_chain = project.load_chain("development").unwrap();
+            git_commit_all(&root, "v4 bob removes alice");
+            amend_roster(&project, &bob, "bob", |m| {
+                m.push(member(&alice, "alice", Role::Maintainer))
+            });
+            amend_roster(&project, &alice, "alice", |m| {
+                m.retain(|m| m.name != "mallory")
+            });
+            amend_roster(&project, &alice, "alice", |m| m.retain(|m| m.name != "bob"));
+            if split {
+                let keys = relativize_under_root(&root, &project.roster_path("development"));
+                run_git(&root, &["add", &keys.unwrap()]);
+                run_git(&root, &["commit", "-q", "-m", "squash, keys.json"]);
+            }
+            git_commit_all(&root, "squash: v5 alice back, v6 mallory out, v7 bob out");
+
+            assert_downgrade(put_back(&project, &v4, &v4_chain));
+        }
+    }
+
+    #[test]
+    fn a_rollback_across_a_squash_that_adds_a_maintainer_is_rejected() {
+        // The same shape with a maintainer added inside the squash: v3 (alice adds carol) and v4
+        // (carol removes mallory) land as one commit, signed last by carol, who is no maintainer
+        // of v2. Neither filter that counts signatures sees v4; its chain does.
+        let (_dir, project, alice) = init_project();
+        let root = project.root().to_path_buf();
+        git_init(&root);
+        git_commit_all(&root, "v1");
+        let mallory = Identity::generate().unwrap();
+        let carol = Identity::generate().unwrap();
+        let v2 = amend_roster(&project, &alice, "alice", |m| {
+            m.push(member(&mallory, "mallory", Role::Member))
+        });
+        let v2_chain = project.load_chain("development").unwrap();
+        git_commit_all(&root, "v2");
+        amend_roster(&project, &alice, "alice", |m| {
+            m.push(member(&carol, "carol", Role::Maintainer))
+        });
+        amend_roster(&project, &carol, "carol", |m| {
+            m.retain(|m| m.name != "mallory")
+        });
+        git_commit_all(&root, "squash: v3 carol in, v4 mallory out");
+
+        assert_downgrade(put_back(&project, &v2, &v2_chain));
+    }
+
+    /// Copy the directory `from` to `to`, files only.
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// A repository with the project in `app/`, where bob was added, then removed. Returns the
+    /// repository and a folder whose `.bitfort/` holds the roster from before the removal.
+    fn project_in_app_with_bob_removed() -> (tempfile::TempDir, tempfile::TempDir) {
+        let repo = tempfile::tempdir().unwrap();
+        let app = repo.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        let (project, alice) = init_project_at(&app);
+        let (_, v2, v2_chain) = bob_added_then_removed(&project, &alice, repo.path());
+        let older = tempfile::tempdir().unwrap();
+        copy_dir(&app.join(DIR_NAME), &older.path().join(DIR_NAME));
+        at(older.path()).save_roster("development", &v2).unwrap();
+        at(older.path())
+            .save_chain("development", &v2_chain)
+            .unwrap();
+        (repo, older)
+    }
+
+    #[test]
+    fn a_copy_of_an_older_project_at_another_path_is_a_rollback() {
+        // Regression: the ceiling read the history of one path, and a commit chooses the path.
+        // A copy of `.bitfort/` as it was before bob was removed, next to the project or in
+        // place of it behind a link, has a history that starts with the copy, so whoever ran
+        // bitfort there got v2 with bob's seat. Every path that ever held this environment's
+        // roster is read now.
+        for linked in [false, true] {
+            let (repo, older) = project_in_app_with_bob_removed();
+            let copy = repo.path().join("copy");
+            copy_dir(&older.path().join(DIR_NAME), &copy.join(DIR_NAME));
+            if linked {
+                let app = repo.path().join("app");
+                std::fs::remove_dir_all(&app).unwrap();
+                std::os::unix::fs::symlink("copy", &app).unwrap();
+            }
+            git_commit_all(repo.path(), "a copy of v2");
+
+            let start = repo.path().join(if linked { "app" } else { "copy" });
+            assert_downgrade(
+                Project::discover(&start)
+                    .unwrap()
+                    .verify_roster("development"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_committed_roster_in_another_case_still_raises_the_ceiling() {
+        // The ceiling reads every spelling of the roster's path that git folds: ASCII case.
+        let (dir, project, alice) = init_project();
+        let root = dir.path();
+        git_init(root);
+        git_commit_all(root, "v1");
+        let (_, v2) = amended(&project, &alice, "alice", |_| {});
+        let elsewhere = root.join("copy/.BITFORT/ENVIRONMENTS/development");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("KEYS.json"), pretty_json(&v2).unwrap()).unwrap();
+        git_commit_all(root, "v2 under another case");
+
+        assert_downgrade(project.verify_roster("development"));
+    }
+
+    #[test]
+    fn a_submodule_in_place_of_the_project_is_a_rollback() {
+        // Regression: the same, with the project folder replaced by a submodule whose
+        // repository holds the copy. Its own history starts with the copy; the history that held
+        // the project is the superproject's, which is read too, at every level: two submodules
+        // down, with `app` a link to the copy, also passed. Git's own lookup of the superproject
+        // compares names exactly, so a submodule recorded as `vendor/sub` but checked out in
+        // `Vendor/` (a folder that sorts first, on a disk that ignores case) had none; that
+        // layout needs such a disk (macOS) to show it. A shallow submodule made the check stop
+        // at its own cut history before the superproject's was read.
+        let with_file_urls = ["-c", "protocol.file.allow=always"];
+        let add_submodule = |repo: &Path, from: &Path, at: &str| {
+            let add = ["submodule", "add", "-q", from.to_str().unwrap(), at];
+            run_git(repo, &[&with_file_urls[..], &add].concat());
+        };
+        let update = ["submodule", "update", "-q", "--init", "--recursive"];
+        for layout in ["plain", "nested", "case", "shallow"] {
+            let (repo, older) = project_in_app_with_bob_removed();
+            let repo = repo.path();
+            let sub = tempfile::tempdir().unwrap();
+            copy_dir(&older.path().join(DIR_NAME), &sub.path().join(DIR_NAME));
+            git_init(sub.path());
+            git_commit_all(sub.path(), "v2");
+            run_git(repo, &["rm", "-q", "-r", "app"]);
+            let outer = tempfile::tempdir().unwrap();
+            match layout {
+                "plain" => {
+                    add_submodule(repo, sub.path(), "app");
+                    git_commit_all(repo, "app is a submodule");
+                }
+                "nested" => {
+                    git_init(outer.path());
+                    add_submodule(outer.path(), sub.path(), "sub");
+                    git_commit_all(outer.path(), "sub");
+                    add_submodule(repo, outer.path(), "vendor");
+                    run_git(repo, &[&with_file_urls[..], &update].concat());
+                    std::os::unix::fs::symlink("vendor/sub", repo.join("app")).unwrap();
+                    git_commit_all(repo, "app is a submodule");
+                }
+                "case" => {
+                    std::fs::create_dir(repo.join("Vendor")).unwrap();
+                    std::fs::write(repo.join("Vendor/readme"), "x").unwrap();
+                    let head = run_git(sub.path(), &["rev-parse", "HEAD"]);
+                    let gitlink = format!("160000,{},vendor/sub", head.trim());
+                    run_git(repo, &["update-index", "--add", "--cacheinfo", &gitlink]);
+                    let modules = format!(
+                        "[submodule \"sub\"]\n\tpath = vendor/sub\n\turl = {}\n",
+                        sub.path().display()
+                    );
+                    std::fs::write(repo.join(".gitmodules"), modules).unwrap();
+                    std::os::unix::fs::symlink("vendor/sub", repo.join("app")).unwrap();
+                    // Named files only: `add -A` drops a gitlink with no folder checked out.
+                    run_git(repo, &["add", "Vendor/readme", ".gitmodules", "app"]);
+                    run_git(repo, &["commit", "-q", "-m", "app is a submodule"]);
+                    run_git(repo, &[&with_file_urls[..], &update].concat());
+                }
+                "shallow" => {
+                    std::fs::write(sub.path().join("readme"), "x").unwrap();
+                    git_commit_all(sub.path(), "a second commit");
+                    let url = format!("file://{}", sub.path().display());
+                    let add = ["submodule", "add", "-q", "--depth", "1", &url, "app"];
+                    run_git(repo, &[&with_file_urls[..], &add].concat());
+                    let app = repo.join("app");
+                    assert_eq!(git::repo_state(&app).unwrap(), git::RepoState::Shallow);
+                    git_commit_all(repo, "app is a shallow submodule");
+                }
+                _ => unreachable!(),
+            }
+
+            let project = Project::discover(&repo.join("app")).unwrap();
+            assert_downgrade(project.verify_roster("development"));
+        }
+    }
+
+    #[test]
+    fn a_folder_in_the_project_that_git_records_elsewhere_is_refused() {
+        // Regression: a commit moved the environment folder out of `.bitfort/` and left a link
+        // in its place. Every later honest write went through the link, so git recorded it at a
+        // path the anti-rollback check may not read, and the roster from before a member's
+        // removal could be put back. A linked `.bitfort` or `environments` leads writes away the
+        // same way, and so does a submodule in place of any of the three, whose writes go to its
+        // own repository, and a folder renamed to one the disk opens by the same name, whose
+        // writes git records under the new name.
+        for what in ["a link", "a submodule", "another name"] {
+            for folder in [
+                |p: &Project| p.bitfort_dir(),
+                |p: &Project| p.bitfort_dir().join(ENVIRONMENTS),
+                |p: &Project| p.env_dir("development"),
+            ] {
+                let (dir, project, _alice) = init_project();
+                let roster = project.load_roster("development").unwrap();
+                let folder = folder(&project);
+                let reason = match what {
+                    "a link" => {
+                        let moved = dir.path().join("moved");
+                        std::fs::rename(&folder, &moved).unwrap();
+                        std::os::unix::fs::symlink(&moved, &folder).unwrap();
+                        "symbolic link"
+                    }
+                    "a submodule" => {
+                        git_init(&folder);
+                        "holds a .git"
+                    }
+                    _ => {
+                        let name = folder.file_name().unwrap().to_str().unwrap();
+                        std::fs::rename(&folder, folder.with_file_name(name.to_uppercase()))
+                            .unwrap();
+                        // Only a disk that ignores case (macOS) still opens it by its name.
+                        if !folder.exists() {
+                            continue;
+                        }
+                        "another name"
+                    }
+                };
+
+                let err = project.verify_roster("development").unwrap_err();
+                assert!(
+                    matches!(&err, Error::Verification(m) if m.contains(reason)),
+                    "{} as {what}: {err:?}",
+                    folder.display()
+                );
+                // A write is refused too: `env add` writes a new environment without reading
+                // one first.
+                let err = project.save_roster("development", &roster).unwrap_err();
+                assert!(
+                    matches!(&err, Error::Verification(m) if m.contains(reason)),
+                    "a write into {} as {what}: {err:?}",
+                    folder.display()
+                );
+            }
+        }
+        // The same for a signed file renamed to a name the disk opens by its own: a write
+        // replaces the file in place and keeps the other name.
+        for name in [ROSTER_FILE, CHAIN_FILE, VAULT_FILE] {
+            let (_dir, project, alice) = init_project();
+            amend_roster(&project, &alice, "alice", |_| {});
+            let file = project.env_dir("development").join(name);
+            std::fs::rename(&file, file.with_file_name(name.to_uppercase())).unwrap();
+            // Only a disk that ignores case (macOS) still opens it by its name.
+            if !file.exists() {
+                continue;
+            }
+            let err = project.verify_roster("development").unwrap_err();
+            assert!(
+                matches!(&err, Error::Verification(m) if m.contains("another name")),
+                "{name} under another name: {err:?}"
+            );
+        }
+    }
+
+    /// Spell the index entries of `development`'s signed files as `respelled` gives them,
+    /// leaving the files on disk where they are: what a commit made on a disk that folds more
+    /// than git does leaves in a fresh clone.
+    #[cfg(target_os = "macos")]
+    fn respell_in_index(root: &Path, respelled: impl Fn(&str) -> String) {
+        for name in [ROSTER_FILE, CHAIN_FILE, VAULT_FILE] {
+            let exact = format!("{DIR_NAME}/{ENVIRONMENTS}/development/{name}");
+            let id = run_git(root, &["rev-parse", &format!(":{exact}")]);
+            run_git(root, &["rm", "-q", "--cached", "--", &exact]);
+            let entry = format!("100644,{},{}", id.trim(), respelled(&exact));
+            run_git(root, &["update-index", "--add", "--cacheinfo", &entry]);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_index_spelling_the_disk_folds_to_a_signed_path_is_refused() {
+        // Regression: git folds ASCII case only, and APFS also folds `ſ` to `s`. A fresh clone of
+        // a commit that moved the files to `environmentſ` (with `environments/.keep` tracked, so
+        // git made the exact folder first) holds them under the exact names on disk and the
+        // other spelling in the index. `git commit -a` then recorded every honest change under
+        // that spelling, which the ceiling's pathspec never read, and a removed member could be
+        // put back. The same for a file: `keyſ.json`.
+        for (tracked, exact, respell) in [
+            (
+                ".bitfort/environmentſ",
+                ".bitfort/environments",
+                (|path: &str| path.replace("environments", "environmentſ")) as fn(&str) -> String,
+            ),
+            (
+                ".bitfort/environments/development/keyſ.json",
+                ".bitfort/environments/development/keys.json",
+                |path: &str| path.replace("keys.json", "keyſ.json"),
+            ),
+        ] {
+            let (dir, project, alice) = init_project();
+            let root = dir.path();
+            amend_roster(&project, &alice, "alice", |_| {});
+            git_init(root);
+            git_commit_all(root, "v2");
+            let only_keys = |path: &str| {
+                if path.ends_with("keys.json") || tracked.contains("environmentſ") {
+                    respell(path)
+                } else {
+                    path.to_string()
+                }
+            };
+            respell_in_index(root, only_keys);
+
+            let err = refusal(project.verify_roster("development"));
+            assert!(
+                matches!(&err, Error::Verification(m)
+                    if m.contains(tracked) && m.contains("git rm --cached")),
+                "{tracked}: {err:?}"
+            );
+            let roster = project.load_roster("development").unwrap();
+            let err = project.save_roster("development", &roster).unwrap_err();
+            assert!(
+                matches!(&err, Error::Verification(m) if m.contains(tracked)),
+                "a write, {tracked}: {err:?}"
+            );
+
+            // The repair the message names.
+            run_git(root, &["rm", "-q", "--cached", "-r", "--", tracked]);
+            run_git(root, &["add", "--", exact]);
+            project.verify_roster("development").unwrap();
+        }
+    }
+
+    /// Commit `.bitfort` while a rule has git store it converted, then drop the rule with every
+    /// file's stat unchanged, so `git status` is clean while the index holds the converted copy.
+    fn commit_converted_then_drop_the_rule(root: &Path) {
+        let epoch = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let rule = root.join(".gitattributes");
+        std::fs::write(&rule, ".bitfort/** working-tree-encoding=CP037\n").unwrap();
+        // Files older than the index, so git trusts its stat cache once the rule is gone.
+        let mut stack = vec![root.join(DIR_NAME)];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                    file.set_modified(epoch).unwrap();
+                }
+            }
+        }
+        git_commit_all(root, "stored converted");
+        std::fs::remove_file(&rule).unwrap();
+        git_commit_all(root, "rule removed");
+        assert_eq!(
+            run_git(root, &["status", "--porcelain"]),
+            "",
+            "git must see no change"
+        );
+    }
+
+    #[test]
+    fn a_signed_file_git_stored_converted_is_refused_after_the_rule_is_gone() {
+        // Regression: a maintainer runs `member rm` before the rule exists, pulls the rule, and
+        // commits: git stores the new roster converted, where it does not read as a roster, so
+        // the ceiling skipped it. Removing the rule left HEAD and the index holding that copy
+        // with a clean `git status`, and the older roster that still had the member passed.
+        let (dir, project, alice) = init_project();
+        let root = dir.path();
+        git_init(root);
+        git_commit_all(root, "v1");
+        let bob = Identity::generate().unwrap();
+        let v2 = amend_roster(&project, &alice, "alice", |m| {
+            m.push(member(&bob, "bob", Role::Maintainer))
+        });
+        let v2_chain = project.load_chain("development").unwrap();
+        git_commit_all(root, "v2 adds bob");
+        amend_roster(&project, &alice, "alice", |m| m.retain(|m| m.name != "bob"));
+        commit_converted_then_drop_the_rule(root);
+
+        let err = refusal(project.verify_roster("development"));
+        assert!(
+            matches!(&err, Error::Verification(m) if m.contains("git add --renormalize")),
+            "{err:?}"
+        );
+        // The repair the message names.
+        run_git(root, &["add", "--renormalize", DIR_NAME]);
+        run_git(root, &["commit", "-q", "-m", "renormalized"]);
+        let verified = project.verify_roster("development").unwrap();
+        assert_eq!(verified.guard, RollbackGuard::Enforced { highest: 3 });
+        assert_downgrade(put_back(&project, &v2, &v2_chain));
+    }
+
+    /// Rewrite every file of `development` with CRLF line endings, as a checkout under
+    /// `text eol=crlf` does.
+    fn write_crlf(project: &Project) {
+        for path in [
+            project.roster_path("development"),
+            project.chain_path("development"),
+            project.vault_path("development"),
+        ] {
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text.replace('\n', "\r\n")).unwrap();
+            assert!(std::fs::read(&path)
+                .unwrap()
+                .windows(2)
+                .any(|w| w == b"\r\n"));
+        }
+    }
+
+    #[test]
+    fn signed_files_checked_out_with_crlf_are_not_refused_as_converted() {
+        // Regression: a committed `text eol=crlf` rule makes every checkout write the signed files
+        // with CRLF while git stores LF. The converted-copy check compared exact hashes, so it
+        // refused every command, and the repair it named could not clear it. Line endings are
+        // the one conversion the parsers accept.
+        let (dir, project, alice) = init_project();
+        let root = dir.path();
+        amend_roster(&project, &alice, "alice", |_| {});
+        git_init(root);
+        std::fs::write(root.join(".gitattributes"), ".bitfort/** text eol=crlf\n").unwrap();
+        git_commit_all(root, "v2 with a line-ending rule");
+        // A fresh checkout writes CRLF, and git then reports no change.
+        std::fs::remove_dir_all(project.bitfort_dir()).unwrap();
+        run_git(root, &["checkout", "--", DIR_NAME]);
+        let roster = std::fs::read(project.roster_path("development")).unwrap();
+        assert!(roster.windows(2).any(|w| w == b"\r\n"));
+        assert_eq!(run_git(root, &["status", "--porcelain"]), "");
+
+        let verified = project.verify_roster("development").unwrap();
+        assert_eq!(verified.guard, RollbackGuard::Enforced { highest: 2 });
+    }
+
+    #[test]
+    fn a_crlf_checkout_can_stage_its_signed_files() {
+        // The hook path: the staged copy holds LF and the file on disk CRLF.
+        let (dir, project, alice) = init_project();
+        let root = dir.path();
+        git_init(root);
+        std::fs::write(root.join(".gitattributes"), ".bitfort/** text eol=crlf\n").unwrap();
+        git_commit_all(root, "v1 with a line-ending rule");
+        amend_roster(&project, &alice, "alice", |_| {});
+        write_crlf(&project);
+        run_git(root, &["add", "-A"]);
+
+        assert_eq!(project.staged_files().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_staged_signed_file_that_is_not_the_file_on_disk_is_refused() {
+        // The pre-commit hook reads the staged files. A rule that converts on `git add` stages
+        // the roster in a form that does not read as one; the commit that follows must not
+        // pass the hook.
+        let (dir, project, alice) = init_project();
+        let root = dir.path();
+        git_init(root);
+        git_commit_all(root, "v1");
+        amend_roster(&project, &alice, "alice", |_| {});
+        run_git(root, &["add", "-A"]);
+        assert_eq!(project.staged_files().unwrap().len(), 3);
+
+        let rule = root.join(".gitattributes");
+        std::fs::write(&rule, ".bitfort/** working-tree-encoding=CP037\n").unwrap();
+        run_git(root, &["add", "--renormalize", DIR_NAME]);
+        let Err(err) = project.staged_files() else {
+            panic!("a converted copy passed the hook");
+        };
+        assert!(
+            matches!(&err, Error::Verification(m)
+                if m.contains(".bitfort/environments/development/") && m.contains("staged copy")),
+            "{err:?}"
+        );
+
+        std::fs::remove_file(&rule).unwrap();
+        run_git(root, &["add", "--renormalize", DIR_NAME]);
+        project.staged_files().unwrap();
+    }
+
+    /// The bytes of `development`'s three signed files, by name.
+    fn env_files(project: &Project) -> Vec<(&'static str, Vec<u8>)> {
+        [ROSTER_FILE, CHAIN_FILE, VAULT_FILE]
+            .into_iter()
+            .map(|name| {
+                let path = project.env_dir("development").join(name);
+                (name, std::fs::read(path).unwrap())
+            })
+            .collect()
+    }
+
+    /// Put `files` on disk at their exact paths and commit them in the index under
+    /// `ſub/.bitfort/environmentſ/development/`, the spelling a disk that folds `ſ` to `s` opens
+    /// by `sub/.bitfort/environments/development/`. The exact entries are dropped.
+    #[cfg(target_os = "macos")]
+    fn commit_under_alias(repo: &Path, project: &Project, files: &[(&str, Vec<u8>)], msg: &str) {
+        let folders = [
+            ":(top,literal)sub/.bitfort/environments",
+            ":(top,literal)ſub/.bitfort/environmentſ",
+        ];
+        run_git(
+            repo,
+            &[
+                &["rm", "-q", "--cached", "-r", "--ignore-unmatch", "--"][..],
+                &folders,
+            ]
+            .concat(),
+        );
+        for (name, bytes) in files {
+            let path = project.env_dir("development").join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let id = run_git(repo, &["hash-object", "-w", path.to_str().unwrap()]);
+            let entry = format!(
+                "100644,{},ſub/.bitfort/environmentſ/development/{name}",
+                id.trim()
+            );
+            run_git(repo, &["update-index", "--add", "--cacheinfo", &entry]);
+        }
+        run_git(repo, &["commit", "-q", "-m", msg]);
+    }
+
+    /// A project in `sub/` of the repository at `repo`. Its history holds v1 and v2 (with bob)
+    /// at the exact paths, then v3 (bob removed) and v2 put back, both only under the alias
+    /// spelling in the index: what a commit made on macOS records after a clone of a commit that
+    /// moved the files there, with `sub/README` and `sub/.bitfort/config.toml` at exact paths so
+    /// checkout made the exact folders.
+    #[cfg(target_os = "macos")]
+    fn project_with_v3_under_an_alias(repo: &Path) -> Project {
+        let app = repo.join("sub");
+        std::fs::create_dir(&app).unwrap();
+        let (project, alice) = init_project_at(&app);
+        std::fs::write(app.join("README"), "x").unwrap();
+        git_init(repo);
+        git_commit_all(repo, "v1");
+        let bob = Identity::generate().unwrap();
+        amend_roster(&project, &alice, "alice", |m| {
+            m.push(member(&bob, "bob", Role::Maintainer))
+        });
+        let v2 = env_files(&project);
+        git_commit_all(repo, "v2 adds bob");
+        amend_roster(&project, &alice, "alice", |m| m.retain(|m| m.name != "bob"));
+        commit_under_alias(repo, &project, &env_files(&project), "v3 under the alias");
+        commit_under_alias(repo, &project, &v2, "v2 put back under the alias");
+        project
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_alias_in_the_prefix_above_bitfort_does_not_hide_the_index_spelling() {
+        // Regression: the index was listed from the project folder, and git compares the folder's
+        // own prefix byte for byte even when matching without case. For a project in `sub/` whose
+        // entries are under `ſub/`, the listing was empty, and so was the alias check.
+        let repo = tempfile::tempdir().unwrap();
+        let project = project_with_v3_under_an_alias(repo.path());
+
+        let err = refusal(project.verify_roster("development"));
+        assert!(
+            matches!(&err, Error::Verification(m)
+                if m.contains("ſub/.bitfort/environmentſ") && m.contains("git rm --cached")),
+            "{err:?}"
+        );
+        // The repair the message names, and then the history it could not read before shows
+        // the downgrade.
+        run_git(
+            repo.path(),
+            &[
+                "rm",
+                "-q",
+                "--cached",
+                "-r",
+                "--",
+                ":(top,literal)ſub/.bitfort/environmentſ",
+            ],
+        );
+        run_git(repo.path(), &["add", "--", "sub/.bitfort/environments"]);
+        assert_downgrade(project.verify_roster("development"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_roster_committed_under_a_folded_spelling_still_raises_the_ceiling() {
+        // Regression: the ceiling read the paths git folds (ASCII case), so v3, committed under
+        // `environmentſ`, was never counted, and a later commit that moved the files back with
+        // v2 left nothing to see. Names are compared as the disk compares them.
+        let repo = tempfile::tempdir().unwrap();
+        let project = project_with_v3_under_an_alias(repo.path());
+        run_git(
+            repo.path(),
+            &[
+                "rm",
+                "-q",
+                "--cached",
+                "-r",
+                "--",
+                ":(top,literal)ſub/.bitfort/environmentſ",
+            ],
+        );
+        run_git(repo.path(), &["add", "--", "sub/.bitfort/environments"]);
+        run_git(repo.path(), &["commit", "-q", "-m", "moved back"]);
+
+        assert_downgrade(project.verify_roster("development"));
+    }
+
+    #[test]
+    fn names_fold_as_a_disk_that_ignores_case_folds_them() {
+        for (name, folded) in [
+            ("Keys.JSON", "keys.json"),
+            ("\u{17F}", "s"),
+            ("\u{212A}", "k"),
+            ("\u{DF}", "ss"),
+            ("\u{1E9E}", "ss"),
+            ("\u{FB00}", "ff"),
+            ("\u{FB01}", "fi"),
+            ("\u{FB02}", "fl"),
+            ("\u{FB03}", "ffi"),
+            ("\u{FB04}", "ffl"),
+            ("\u{FB05}", "st"),
+            ("\u{FB06}", "st"),
+            ("environment\u{17F}", "environments"),
+            ("\u{212A}ey\u{17F}.json", "keys.json"),
+            // Any other non-ASCII character stays, and so cannot equal an ASCII name.
+            ("\u{E9}\u{130}", "\u{E9}\u{130}"),
+        ] {
+            assert_eq!(fold_name(name), folded, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_committed_path_names_a_signed_file_when_its_last_names_fold_to_one() {
+        let named = |path: &str| signed_name(path.as_bytes());
+        let dev = "development".to_string();
+        assert_eq!(
+            named(".bitfort/environments/development/keys.json"),
+            Some((dev.clone(), ROSTER_FILE))
+        );
+        assert_eq!(
+            named("a b/.BITFORT/Environment\u{17F}/Development/\u{212A}ey\u{17F}.json"),
+            Some((dev.clone(), ROSTER_FILE))
+        );
+        assert_eq!(
+            named("\u{17F}ub/.bitfort/environments/development/chain.json"),
+            Some((dev, CHAIN_FILE))
+        );
+        for other in [
+            ".bitfort/environments/development/vault.enc",
+            ".bitfort/environments/keys.json",
+            ".bitfort/other/development/keys.json",
+            "x/environments/development/keys.json",
+            ".bitfort/environments/development/keys.json.bak",
+        ] {
+            assert_eq!(named(other), None, "{other}");
+        }
+        // The folders above `.bitfort` need not be UTF-8.
+        assert!(signed_name(b"\xff/.bitfort/environments/development/keys.json").is_some());
+    }
+
+    #[test]
+    fn a_decoy_under_another_case_of_bitfort_is_not_refused() {
+        // Regression: a committed `.BITFORT/README` opened the same folder as `.bitfort` on a
+        // case-insensitive disk and made every command refuse. Only an entry that reaches one of
+        // the environment's signed files counts.
+        let (dir, project, _alice) = init_project();
+        let root = dir.path();
+        git_init(root);
+        git_commit_all(root, "v1");
+        std::fs::write(root.join("decoy"), "x").unwrap();
+        let id = run_git(root, &["hash-object", "-w", "decoy"]);
+        let entry = format!("100644,{},.BITFORT/README", id.trim());
+        run_git(root, &["update-index", "--add", "--cacheinfo", &entry]);
+        assert!(run_git(root, &["ls-files"]).contains(".BITFORT/README"));
+
+        project.verify_roster("development").unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_project_folder_stored_composed_in_git_and_decomposed_on_disk_is_not_an_alias() {
+        // macOS git composes the names it records (`é`) while the disk keeps the folder as it was
+        // made (`e` + U+0301). Both open one folder, and neither is a different spelling of
+        // `.bitfort`: only the names from `.bitfort` down are compared.
+        let repo = tempfile::tempdir().unwrap();
+        let app = repo.path().join("cafe\u{301}");
+        std::fs::create_dir(&app).unwrap();
+        let (project, _alice) = init_project_at(&app);
+        git_init(repo.path());
+        git_commit_all(repo.path(), "v1");
+        assert!(run_git(repo.path(), &["ls-files"]).contains("caf\\303\\251/"));
+
+        project.verify_roster("development").unwrap();
+    }
+
+    /// A project in `sub/` whose roster git stored converted under the alias spelling of the
+    /// project folder (`ſub/.bitfort/environments/...`, exact below `.bitfort`), with `.gitattributes`
+    /// removed since and git's stat data vouching for the files.
+    #[cfg(target_os = "macos")]
+    fn project_stored_converted_under_an_alias_prefix(repo: &Path, drop_the_rule: bool) -> Project {
+        let app = repo.join("sub");
+        std::fs::create_dir(&app).unwrap();
+        let (project, alice) = init_project_at(&app);
+        amend_roster(&project, &alice, "alice", |_| {});
+        git_init(repo);
+        git_commit_all(repo, "v2");
+        let rule = repo.join(".gitattributes");
+        std::fs::write(&rule, "**/.bitfort/** working-tree-encoding=CP037\n").unwrap();
+        let epoch = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        for name in [ROSTER_FILE, CHAIN_FILE, VAULT_FILE] {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(project.env_dir("development").join(name))
+                .unwrap();
+            file.set_modified(epoch).unwrap();
+        }
+        run_git(
+            repo,
+            &[
+                "rm",
+                "-q",
+                "--cached",
+                "-r",
+                "--",
+                "sub/.bitfort/environments",
+            ],
+        );
+        run_git(repo, &["add", "--", "ſub/.bitfort/environments"]);
+        if drop_the_rule {
+            run_git(repo, &["commit", "-q", "-m", "stored converted"]);
+            std::fs::remove_file(&rule).unwrap();
+        }
+        project
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_converted_copy_under_an_alias_prefix_is_found() {
+        // The same lookup as for the signed files themselves: git holds them under `ſub/`, which
+        // the disk opens as `sub/`, and a copy stored converted there is the one history reads.
+        let repo = tempfile::tempdir().unwrap();
+        let project = project_stored_converted_under_an_alias_prefix(repo.path(), true);
+
+        let err = refusal(project.verify_roster("development"));
+        assert!(
+            matches!(&err, Error::Verification(m) if m.contains("git add --renormalize")),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_staged_converted_copy_under_an_alias_prefix_is_found_by_the_hook() {
+        let repo = tempfile::tempdir().unwrap();
+        let project = project_stored_converted_under_an_alias_prefix(repo.path(), false);
+
+        let Err(err) = project.staged_files() else {
+            panic!("a converted copy passed the hook");
+        };
+        assert!(
+            matches!(&err, Error::Verification(m) if m.contains("staged copy")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_nested_linked_worktree_does_not_read_the_worktree_that_holds_it() {
+        // Regression: a `.git` file was read as a submodule's, so a worktree made by `git
+        // worktree add` inside the main work tree (`.claude/worktrees/x`, say) took the main
+        // one, on another branch, for its superproject and failed on the version that branch
+        // holds. Other branches are not read.
+        let (dir, project, alice) = init_project();
+        let root = dir.path();
+        git_init(root);
+        git_commit_all(root, "v1");
+        run_git(root, &["switch", "-q", "-c", "feature"]);
+        amend_roster(&project, &alice, "alice", |_| {});
+        git_commit_all(root, "v2, not merged");
+
+        let nested = root.join(".claude/worktrees/x");
+        run_git(
+            root,
+            &["worktree", "add", "-q", nested.to_str().unwrap(), "main"],
+        );
+        let verified = Project::discover(&nested)
+            .unwrap()
+            .verify_roster("development")
+            .unwrap();
+        assert_eq!(verified.guard, RollbackGuard::Enforced { highest: 1 });
+    }
+
+    #[test]
+    fn a_project_in_a_decomposed_folder_name_is_enforced() {
+        // Regression: the ceiling asked git for the roster at the folder's name as the disk
+        // spells it. On macOS git composes Unicode in the names it is given on the command line
+        // but not in those it reads from a pipe, so for a folder name stored decomposed
+        // ("e" + U+0301) no committed roster was found and anti-rollback read as off.
+        let repo = tempfile::tempdir().unwrap();
+        let app = repo.path().join("cafe\u{301}");
+        std::fs::create_dir(&app).unwrap();
+        let (project, _alice) = init_project_at(&app);
+        git_init(repo.path());
+        git_commit_all(repo.path(), "v1");
+
+        let verified = project.verify_roster("development").unwrap();
+        assert_eq!(verified.guard, RollbackGuard::Enforced { highest: 1 });
+    }
+
+    #[test]
+    fn a_committed_path_git_cannot_be_asked_about_does_not_stop_the_check() {
+        // Regression: the ceiling asked git for each committed roster by its path, and
+        // git's batch reader takes no path with a newline. Anyone able to commit a file at
+        // `x\ny/.bitfort/environments/development/keys.json` made every command fail for good:
+        // deleting the file does not take it out of history. Rosters are read by object id.
+        let (dir, project, _alice) = init_project();
+        let root = dir.path();
+        git_init(root);
+        git_commit_all(root, "v1");
+        let odd = root.join("x\ny").join(DIR_NAME).join(ENVIRONMENTS);
+        std::fs::create_dir_all(odd.join("development")).unwrap();
+        std::fs::write(odd.join("development").join(ROSTER_FILE), "{}").unwrap();
+        git_commit_all(root, "a path with a newline");
+        run_git(root, &["rm", "-q", "-r", "x\ny"]);
+        run_git(root, &["commit", "-q", "-m", "and removed again"]);
+
+        let verified = project.verify_roster("development").unwrap();
         assert_eq!(verified.guard, RollbackGuard::Enforced { highest: 1 });
     }
 
@@ -2159,12 +3676,15 @@ mod tests {
 
     #[test]
     fn a_shallow_clone_verifies_but_reports_no_enforcement() {
-        // The `actions/checkout` default. The chain still verifies from the tree; the
-        // ceiling cannot be trusted, and that must be reported rather than read as zero.
+        // The `actions/checkout` default. The chain still verifies from the tree. A roster the
+        // history it holds shows as newer refuses a downgrade; with nothing to refuse, the
+        // ceiling is reported as not enforced rather than read as zero.
         let (dir, project, alice) = init_project();
         let root = dir.path();
         git_init(root);
         git_commit_all(root, "v1");
+        let v1 = project.load_roster("development").unwrap();
+        let v1_chain = project.load_chain("development").unwrap();
         amend_roster(&project, &alice, "alice", |_| {});
         git_commit_all(root, "v2");
 
@@ -2187,6 +3707,10 @@ mod tests {
         assert_eq!(verified.roster.roster_version, 2, "chain must still verify");
         assert_eq!(verified.guard, RollbackGuard::ShallowRepository);
         assert!(verified.guard.warning().unwrap().contains("fetch-depth"));
+
+        run_git(&shallow, &["config", "user.email", "t@e.com"]);
+        run_git(&shallow, &["config", "user.name", "t"]);
+        assert_downgrade(put_back(&cloned, &v1, &v1_chain));
     }
 
     #[test]

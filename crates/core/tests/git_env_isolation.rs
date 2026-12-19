@@ -14,7 +14,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use bitfort_core::git::{committed_blobs, repo_state, stage_and_commit, RepoState};
+use bitfort_core::git::{
+    committed_files, history_tips, read_blobs, repo_state, stage_and_commit, RepoState,
+};
 
 fn run_git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
@@ -50,7 +52,10 @@ fn commit_version(dir: &Path, version: u64) {
 
 /// The highest `roster_version` visible in `dir`'s history for `keys.json`.
 fn highest(dir: &Path) -> u64 {
-    committed_blobs(dir, "keys.json")
+    let tips = history_tips(dir).unwrap();
+    let files = committed_files(dir, &tips, "keys.json").unwrap();
+    let ids: Vec<String> = files.into_iter().map(|(_, id)| id).collect();
+    read_blobs(dir, &ids)
         .unwrap()
         .iter()
         .filter_map(|b| serde_json::from_slice::<serde_json::Value>(b).ok())

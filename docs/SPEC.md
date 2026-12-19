@@ -256,33 +256,90 @@ can provide.
 - **Anti-rollback (monotonic version).** A validly-signed *old* roster is still a valid roster, so
   signature-checking alone does not stop a revert that silently re-adds a removed member. `verify`
   and every write path therefore also require `roster_version` to be **>= the highest version ever
-  committed for this `keys.json`** (`git rev-list --full-history` over HEAD and the default
-  branch, counting only revisions signed by a key that holds or has held maintainer authority
-  here, so unsigned garbage in history cannot wedge the project). The default branch is
-  `origin/HEAD`, else a local `main`, else a local `master`. It is read beside HEAD so that a
-  branch forked before a member was removed - a pull request checked out to review - does not
-  pass with the older roster; other branches are not read, so a newer roster waiting on an
-  unmerged branch does not block the default branch for every clone that fetched it. A checked-out roster with a lower version is rejected as a downgrade with an
-  explicit error naming the higher version it saw. This is the one check that can be unavailable:
-  outside a repository, or in a shallow clone, BitFort reports that it is not enforced, and
-  `verify --strict` fails. The history read is the commits as they were made. Every git call
-  turns replace refs off and passes git no `GIT_*` variable but an allowlist (commit author and
-  committer, and lazy-fetch authentication), since one variable after another
+  committed for this environment's `keys.json`** (`git rev-list --full-history` over HEAD and the
+  default branch, counting only revisions signed by a maintainer of the roster being verified, so
+  neither unsigned garbage in history nor a roster that a removed maintainer signs with their old
+  key can wedge the project; and the verified roster counts as superseded when any committed
+  `chain.json` holds it with a next link that one of its maintainers signed, because a squash merge
+  can commit several membership changes as one, the last signed by a maintainer the verified roster
+  does not list, and can commit `keys.json` and `chain.json` apart). The history read is that of
+  every path that ever held this environment's `keys.json` (each name compared as the disk compares it: without case, and on macOS with the folds that reach
+  ASCII, `ſ` for `s`, the Kelvin sign for `k`, `ß` for `ss` and the ligatures `ﬀ` to `ﬆ`), in the
+  repository and, for a project inside a submodule, in each repository that holds it, however deep:
+  a commit chooses paths, and a copy of `.bitfort/` elsewhere, or the project folder replaced by a
+  link or a submodule, would otherwise start a history of its own. The repositories that hold a
+  submodule are found on disk (the nearest folder above a `.git` file that has a `.git`; the walk ends at a linked worktree
+  made by `git worktree add`, whose `.git` is a file too, because the work tree that holds it is
+  on a branch of its own), not
+  through git's record of its submodules, which compares names exactly and missed a submodule
+  checked out under another spelling of its name. A shallow repository, the project's own or one
+  that holds it, is read too, since a downgrade its history shows is one; when nothing read refuses,
+  the check reports a shallow repository. That is decided after every repository is read, so a
+  project folder replaced by a shallow submodule (`shallow = true` in `.gitmodules`) cannot hide
+  the full history above it. Every command that reads or writes an environment refuses while `.bitfort`,
+  `environments` or the environment's folder is a symbolic link, holds a `.git`, or is a folder of
+  another name that the disk opens by this one (by case, or by a Unicode fold such as `ſ` for `s` on
+  macOS), and while `keys.json`, `chain.json` or `vault.enc` is a file of such another name: git
+  records a write through a link where the link leads, a write into a submodule in that repository,
+  and a write to a folder or file named otherwise under that name, which a write keeps, so a commit
+  that put any of them in place left every later roster where the check may not read all of the
+  history. The index gets the same look: git folds ASCII case only, and macOS also opens
+  `environmentſ` or `keyſ.json` by the name with `s`, so a fresh clone of a commit that moved the
+  files under such a spelling holds them under the exact names on disk and the other spelling in
+  the index, and `git commit -a` then records each honest change under it. The ceiling reads
+  those spellings (the three names below `.bitfort` are compared as above), and so the index is
+  looked at too: one listing from the work-tree root of every entry below a `.bitfort`, and every
+  command refuses while an entry that opens this environment's `keys.json`, `chain.json` or
+  `vault.enc` on disk spells `.bitfort`, `environments`, the environment's folder or the file
+  otherwise. Only the names from `.bitfort` down are compared: git stores a project folder
+  composed (`é`) where the disk may keep it decomposed, and an entry that opens none of the
+  signed files, such as a `.BITFORT/README`, is not looked at. The message names the repair,
+  `git rm --cached -r` of the tracked spelling and then `git add` of the exact path. History holds each file as
+  git stores it, and a `.gitattributes` rule with `working-tree-encoding`, `filter` or `ident` makes
+  git store a file in another form than the one checked out: committed before a maintainer's next
+  change, it would have that change stored where it no longer reads as a roster, so it could not
+  count. Every command refuses while such a rule applies to the environment's `keys.json`,
+  `chain.json` or `vault.enc`, so no change is written under one (`text` and `eol` change line
+  endings only, which the parsers accept). Removing a rule that was committed leaves the files git
+  stored converted, and `git status` can show no change: git trusts its record of the file's stat
+  data. So every command also refuses while git's stored copy of one of those files differs from
+  the file on disk, line endings set aside (`text` and `eol` rules are harmless), and git reports
+  the file unchanged; every index entry that opens one of the files is compared, and the rules are
+  looked up under the path each entry has. The message says which side reads as the file, and
+  names both repairs: `git add --renormalize .bitfort` and a commit keeps the file on disk, and
+  `git checkout -- <file>` restores the stored copy. The pre-commit hook (`scan --staged`)
+  refuses a commit that stages one of these files, under any spelling that opens it, in another
+  form than the file on disk, which is how a rule that converts on `git add` shows before the
+  commit is made. Known limits: a validly signed roster that never reached
+  HEAD or the default branch (a pull request that was abandoned, say, in which a maintainer stepped
+  down) is not caught when it is put back and none of its maintainers signed a roster committed
+  after it; a commit that stores a signed file converted, made with no hook and rolled back before
+  the maintainer's next bitfort command, leaves no trace to refuse; likewise an alias spelling of
+  the files pulled between bitfort's write and a `git commit -a` made with no hook, then moved
+  back by a later commit; and for a project that already lives in a submodule, a superproject commit that points
+  the submodule at another repository, whose history holds only an older roster, is not caught,
+  because no history read then holds the newer one. The default branch is `origin/HEAD`, else a
+  local `main`, else a local `master`. It is read beside HEAD so that a branch forked before a
+  member was removed - a pull request checked out to review - does not pass with the older roster;
+  other branches are not read, so a newer roster waiting on an unmerged branch does not block the
+  default branch for every clone that fetched it. A checked-out roster with a lower version is
+  rejected as a downgrade with an explicit error naming the higher version it saw. This is the one
+  check that can be unavailable: outside a repository, or in a shallow repository whose history
+  refuses nothing, BitFort reports that it is not enforced, and `verify --strict` fails. The history read is the commits as they were
+  made. Every git call turns replace refs off and passes git no `GIT_*` variable but an allowlist
+  (commit author and committer, and lazy-fetch authentication), since one variable after another
   (`GIT_REPLACE_REF_BASE`, `GIT_GRAFT_FILE`, `GIT_SHALLOW_FILE`, `GIT_NO_LAZY_FETCH`,
-  `GIT_REFERENCE_BACKEND`, ...) hid a committed version from a process whose environment an
-  attacker could set. Every git call also sets `safe.bareRepository=explicit`: a repository can
-  commit the files of a bare repository (`HEAD`, `objects/`, `refs/`) into a folder, and git run
-  there would take that folder as the repository and run the command its `config` names
-  (`core.fsmonitor`). Git before 2.38 ignores the setting. The history is read at the path git
-  tracks, built from the project root and fixed names, never through a symlink: a pushed commit
-  that put the old roster behind a link (or renamed `keys.json` by case on a case-insensitive
-  disk) sent the lookup to a path whose history held only that old version. The revisions come
-  from plumbing (`git rev-list`), not `git log`, which
-  reads the user's `log.*` settings: with `log.follow`, pushed commits that rename a decoy onto
-  the roster ended the history at the rename. A revision whose roster git reports missing
-  counts as a deletion, or a submodule entry, only when that revision's tree does not hold a
-  blob there; a roster blob the tree names and the clone cannot read (a partial clone that
-  cannot fetch it) is an error, not a lower ceiling.
+  `GIT_REFERENCE_BACKEND`, ...) hid a committed version from a process whose environment an attacker
+  could set. Every git call also sets `safe.bareRepository=explicit`: a repository can commit the
+  files of a bare repository (`HEAD`, `objects/`, `refs/`) into a folder, and git run there would
+  take that folder as the repository and run the command its `config` names (`core.fsmonitor`). Git
+  before 2.38 ignores the setting. The revisions and the rosters they wrote come from plumbing (`git
+  rev-list`, `git diff-tree`), not `git log`, which reads the user's `log.*` settings: with
+  `log.follow`, pushed commits that rename a decoy onto the roster ended the history at the rename.
+  Each roster is read by its object id, never by its path, since a committed path git cannot be
+  asked about by name (one with a newline in it) failed every command for good. A deletion and a
+  submodule entry are not rosters and are skipped; a roster blob the history names and the clone
+  cannot read (a partial clone that cannot fetch it) is an error, not a lower ceiling.
 - **`env` must match** the directory the roster lives in (`environments/<env>/keys.json`); a
   mismatch is rejected (prevents copying a dev roster over prod). **`project_id` must match**
   `config.toml`.

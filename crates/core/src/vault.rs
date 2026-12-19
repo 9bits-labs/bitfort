@@ -21,6 +21,7 @@ use std::io::{Read, Write};
 
 use age::armor::{ArmoredReader, ArmoredWriter, Format};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::chain::Chain;
@@ -122,6 +123,9 @@ pub struct Vault {
     /// because of the *other* one and the vault could never be repaired. Recording what was
     /// already there lets the guard refuse only names a write would *add*.
     admitted: BTreeSet<String>,
+    /// The [`version`] of the file this vault was decrypted from. `None` for one built in
+    /// memory.
+    version: Option<[u8; 32]>,
 }
 
 /// Names only. A derived `Debug` puts every secret into whatever prints it - a panic
@@ -231,6 +235,34 @@ impl Document<'_> {
     }
 }
 
+/// What identifies a version of a vault: the hash of the age file inside the armor. The parser
+/// also accepts CRLF line endings, white space after the end line and a missing final newline,
+/// so one file can be held in many texts, and a committed `.gitattributes` can make git store
+/// a file converted, under a blob id no other commit holds. Only someone with the file key can
+/// change the age file inside, so it identifies the vault however its text is spelled.
+///
+/// `None` for text that is not armor around an age file: the reader passes such text through
+/// as a binary file, and a file git stores converted would otherwise pass for a new version.
+pub fn version(armored: &[u8]) -> Option<[u8; 32]> {
+    if !armored
+        .trim_ascii_start()
+        .starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----")
+    {
+        return None;
+    }
+    const MAGIC: &[u8] = b"age-encryption.org/v1\n";
+    let mut reader = ArmoredReader::new(armored);
+    let mut start = [0u8; MAGIC.len()];
+    reader.read_exact(&mut start).ok()?;
+    if start != MAGIC {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(start);
+    std::io::copy(&mut reader, &mut hasher).ok()?;
+    Some(hasher.finalize().into())
+}
+
 /// Encrypt `plaintext` to `recipients` as an ASCII-armored `age` document.
 fn armor_encrypt<R: age::Recipient>(plaintext: &[u8], recipients: &[R]) -> Result<String> {
     if recipients.is_empty() {
@@ -331,6 +363,7 @@ impl Vault {
             vars: Secrets::default(),
             provenance: None,
             admitted: BTreeSet::new(),
+            version: None,
         }
     }
 
@@ -349,6 +382,7 @@ impl Vault {
             vars,
             provenance: None,
             admitted: BTreeSet::new(),
+            version: None,
         })
     }
 
@@ -356,6 +390,12 @@ impl Vault {
     /// memory that has not been through [`Vault::decrypt`].
     pub fn provenance(&self) -> Option<&Provenance> {
         self.provenance.as_ref()
+    }
+
+    /// The [`version`] of the file this vault was decrypted from, so a check of that file judges
+    /// the bytes that were decrypted, not a second read. `None` for a vault built in memory.
+    pub fn version(&self) -> Option<[u8; 32]> {
+        self.version
     }
 
     /// This vault's secrets, by name.
@@ -593,6 +633,7 @@ impl Vault {
             env: document.env.into_owned(),
             vars,
             admitted,
+            version: version(armored.as_bytes()),
             provenance: Some(Provenance {
                 signer: member.name.clone(),
                 sign_pubkey: document.signature.sign_pubkey,
@@ -1326,6 +1367,26 @@ mod tests {
 
     fn reseal<R: age::Recipient>(document: &Document, recipients: &[R]) -> String {
         armor_encrypt(&serde_jcs::to_vec(document).unwrap(), recipients).unwrap()
+    }
+
+    #[test]
+    fn version_reads_a_reformatted_copy_as_the_same_file() {
+        // The armor parser accepts other texts for the same age file, so a vault is identified
+        // by the age file inside the armor, not by its text.
+        let alice = Identity::generate().unwrap();
+        let armored = sample()
+            .encrypt(&roster(&[(&alice, "alice")]), &alice)
+            .unwrap();
+        let version = version(armored.as_bytes()).unwrap();
+        for copy in [
+            format!("{armored}\n"),
+            armored.replace('\n', "\r\n"),
+            armored.trim_end().to_string(),
+        ] {
+            assert_eq!(super::version(copy.as_bytes()), Some(version));
+        }
+        // The reader passes text that is not armor through as a binary file; this refuses it.
+        assert_eq!(super::version(b"not a vault"), None);
     }
 
     #[test]

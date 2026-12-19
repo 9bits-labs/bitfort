@@ -50,6 +50,12 @@ impl RollbackGuard {
         matches!(self, Self::Enforced { .. })
     }
 
+    /// Whether git can witness vault versions in this state. Where it cannot, there is nothing
+    /// to ask, and the guard already reports that.
+    pub(crate) fn can_witness_replays(&self) -> bool {
+        matches!(self, Self::Enforced { .. } | Self::Uncommitted)
+    }
+
     /// The version to reject below. Zero when no witness is available, which disables the
     /// comparison rather than pretending nothing was ever committed.
     fn ceiling(&self) -> u64 {
@@ -118,6 +124,9 @@ pub struct Verified {
     pub roster: Roster,
     pub chain: Chain,
     pub guard: RollbackGuard,
+    /// The vault's path relative to the git root as the index spells it, found while the case
+    /// spelling was checked. `None` outside a repository or where nothing is tracked yet.
+    pub(crate) vault_rel: Option<String>,
 }
 
 /// The `.bitfort` directory name, found by walking up from the working directory.
@@ -374,6 +383,19 @@ fn decrypt_stage(
         .map_err(|e| Error::Project(format!("the {what} {rel}: {e}")))
 }
 
+/// The path the index tracks that `lexical` names under pathspec `magic`, as git spells it.
+fn tracked_as(root: &Path, magic: &str, lexical: &str) -> Result<Option<String>> {
+    git::tracked(root, &[&format!(":({magic})./{lexical}")])?
+        .into_iter()
+        .next()
+        .map(|path| {
+            String::from_utf8(path).map_err(|_| {
+                Error::Git("git tracks the vault under a path that is not UTF-8".into())
+            })
+        })
+        .transpose()
+}
+
 /// Authenticate index stage 1 for [`Project::load_vault_conflict`].
 fn merge_base(
     blob: Option<Vec<u8>>,
@@ -547,6 +569,10 @@ pub enum VaultConflict {
         base: MergeBase,
         ours: Box<Vault>,
         theirs: Box<Vault>,
+        /// The commit that replaced the version each side repeats, when it repeats one (see
+        /// [`Project::vault_replaced_by`]).
+        ours_replaced_by: Option<git::Replacement>,
+        theirs_replaced_by: Option<git::Replacement>,
     },
     /// Git has an unmerged entry, but not two versions to merge - one or both branches
     /// deleted `vault.enc`, or only one branch ever had it. The three flags say exactly what
@@ -1058,6 +1084,82 @@ impl Project {
         Vault::decrypt(&armored, key, &verified.roster, &verified.chain, env)
     }
 
+    /// When `vault`, read from this environment's `vault.enc`, repeats a version that a later
+    /// commit in HEAD's history replaced, that commit: one that holds the version to restore,
+    /// or else the one that removed the file (see [`git::replaced_by`]).
+    ///
+    /// Anyone who can commit can put an older `vault.enc` back. Its signature is authentic and
+    /// its roster version can be the current one, so neither the payload check nor the drift
+    /// check sees it, and its values may be ones changed since: a rotated credential, say. The
+    /// witness is the one the roster ceiling uses, so where `verified.guard` says git cannot
+    /// serve, there is nothing to ask, and that is already reported. The version is the one of
+    /// the file `vault` was decrypted from, so the file is judged as it was read.
+    pub fn vault_replaced_by(
+        &self,
+        env: &str,
+        verified: &Verified,
+        vault: &Vault,
+    ) -> Result<Option<git::Replacement>> {
+        let Some(version) = vault
+            .version()
+            .filter(|_| verified.guard.can_witness_replays())
+        else {
+            return Ok(None);
+        };
+        let root = self
+            .git_root()?
+            .ok_or_else(|| Error::Git("git reported a work tree but no root".into()))?;
+        let rel = self.history_rel(&root, env, verified)?;
+        let history = git::path_history(&root, &rel, &[], crate::vault::version)?;
+        Ok(git::replaced_by(&history, &version))
+    }
+
+    /// The path of this environment's `vault.enc` relative to the git root, as git spells it,
+    /// or `None` where nothing is tracked. [`Self::verify_roster`] finds it once and keeps it
+    /// on [`Verified`], and the history is read at it.
+    ///
+    /// History is read at git's spelling, not the one built from the project path: on macOS a
+    /// folder name can be stored decomposed, which git composes in its arguments but not in
+    /// what `cat-file --batch` reads, so every revision read as missing and an older vault
+    /// passed. Git composes the Unicode of an argument, so asking for the path built here finds
+    /// the entry under git's spelling.
+    ///
+    /// Refuses a vault that the index tracks under a path that differs from the one built from
+    /// the project path in case, in any component, on a disk where git ignores case: exactly
+    /// that path finds nothing while one that ignores case finds the vault. A commit that
+    /// renames the file, or a folder above it, by case leaves the index with the other
+    /// spelling, so every later commit records the vault at a path the history lookup, which
+    /// asks for the exact one, does not read.
+    fn tracked_vault_rel(&self, env: &str, root: Option<&Path>) -> Result<Option<String>> {
+        let Some(root) = root else {
+            return Ok(None);
+        };
+        let lexical = relativize_under_root(root, &self.vault_path(env))?;
+        if let Some(exact) = tracked_as(root, "literal", &lexical)? {
+            return Ok(Some(exact));
+        }
+        if let Some(other) = tracked_as(root, "icase,literal", &lexical)? {
+            if git::ignores_case(root)? {
+                let other = crate::dotenv::escaped(other.as_bytes());
+                return Err(Error::Verification(format!(
+                    "git tracks the '{env}' vault as {other}, not as {lexical}. History is \
+                     read at the exact name, so a vault recorded under another one escapes \
+                     rollback protection. Rename it back with `git mv {other} {lexical}`."
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The vault's path relative to the git root for reading its history: as the index spells
+    /// it, else as built from the project path, which is as good where nothing is tracked.
+    fn history_rel(&self, root: &Path, env: &str, verified: &Verified) -> Result<String> {
+        match &verified.vault_rel {
+            Some(rel) => Ok(rel.clone()),
+            None => relativize_under_root(root, &self.vault_path(env)),
+        }
+    }
+
     /// The three inputs of an in-progress merge of this environment's vault, read from git's
     /// index and authenticated, for the three-way merge `resolve` performs (docs/SPEC.md
     /// §4.5).
@@ -1086,7 +1188,7 @@ impl Project {
         let Some(root) = self.git_root()? else {
             return Ok(VaultConflict::NoRepository);
         };
-        let rel = relativize_under_root(&root, &self.vault_path(env))?;
+        let rel = self.history_rel(&root, env, verified)?;
         let [base, ours, theirs] = git::unmerged_stages(&root, &rel)?;
 
         // Two versions is the only shape that can be merged. Everything else is reported as
@@ -1108,10 +1210,31 @@ impl Project {
             });
         };
 
+        let base = merge_base(base, key, verified, env, &rel)?;
+        let ours = decrypt_stage(ours, "our side of", key, verified, env, &rel)?;
+        let theirs = decrypt_stage(theirs, "their side of", key, verified, env, &rel)?;
+
+        // `resolve` re-signs what it merges at the current roster version, so a side it
+        // accepted would be trusted by every later read: each side gets the replay check the
+        // file on disk gets. History is that of HEAD and of the other commit being merged,
+        // which holds the change that replaced a side that came from a branch that never saw it.
+        let (ours_replaced_by, theirs_replaced_by) = if verified.guard.can_witness_replays() {
+            let heads = git::in_progress_heads(&root)?;
+            let history = git::path_history(&root, &rel, &heads, crate::vault::version)?;
+            let replaced = |side: &Vault| {
+                side.version()
+                    .and_then(|version| git::replaced_by(&history, &version))
+            };
+            (replaced(&ours), replaced(&theirs))
+        } else {
+            (None, None)
+        };
         Ok(VaultConflict::Sides {
-            base: merge_base(base, key, verified, env, &rel)?,
-            ours: decrypt_stage(ours, "our side of", key, verified, env, &rel)?,
-            theirs: decrypt_stage(theirs, "their side of", key, verified, env, &rel)?,
+            base,
+            ours,
+            theirs,
+            ours_replaced_by,
+            theirs_replaced_by,
         })
     }
 
@@ -1900,6 +2023,7 @@ impl Project {
             self.refuse_converted_files(env, root, &index)?;
             self.refuse_converted_copies(env, root, &index)?;
         }
+        let vault_rel = self.tracked_vault_rel(env, root.as_deref())?;
         let roster = self.load_roster(env)?;
         let chain = self.load_chain(env)?;
 
@@ -1915,6 +2039,7 @@ impl Project {
             roster,
             chain,
             guard,
+            vault_rel,
         })
     }
 }
@@ -4684,6 +4809,7 @@ mod tests {
             roster: now,
             chain: Chain::new(),
             guard: RollbackGuard::NoRepository,
+            vault_rel: None,
         };
         let base = merge_base(
             Some(armored.into_bytes()),

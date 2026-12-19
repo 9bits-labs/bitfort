@@ -209,14 +209,17 @@ fn the_safe_directory_advice_says_to_trust_only_a_repository_you_created() {
     // Git's fix for a repository another user owns is a `safe.directory` exception, and bitfort
     // passed it on as it was. A `.git` that someone else put in a folder above the project
     // (`/tmp/.git`) gets the same advice, and git runs commands that its config names. Git's
-    // own test switch makes it treat the repository as another user's.
+    // own test switch makes it treat the repository as another user's; the global and system
+    // config are left out, since a `safe.directory` exception there (CI runners set one) turns
+    // the switch off.
     let f = init_git_project();
     let bin = tempfile::tempdir().unwrap();
     fake_program(
         bin.path(),
         "git",
         &format!(
-            "#!/bin/sh\nGIT_TEST_ASSUME_DIFFERENT_OWNER=1 exec '{}' \"$@\"\n",
+            "#!/bin/sh\nGIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CONFIG_NOSYSTEM=1 \
+             GIT_CONFIG_GLOBAL=/dev/null exec '{}' \"$@\"\n",
             real_git().display()
         ),
     );

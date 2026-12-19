@@ -825,7 +825,7 @@ fn the_key_file_question_escapes_control_characters() {
     let stderr = String::from_utf8(out).unwrap();
     assert!(stderr.contains("Is that key file yours?"), "{stderr}");
     assert!(
-        stderr.contains("evil\\x1b[2K\\rhome\\u{202e}sledom_edon\\u{200b}"),
+        stderr.contains("evil\\x1b[2K\\rhome\\u202esledom_edon\\u200b"),
         "{stderr}"
     );
     for raw in ['\x1b', '\r', '\u{202e}', '\u{200b}'] {

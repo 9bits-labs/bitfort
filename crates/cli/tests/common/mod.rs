@@ -37,13 +37,18 @@ pub fn fake_program(dir: &Path, name: &str, script: &str) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// The `git` that `PATH` finds.
+pub fn real_git() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .unwrap()
+}
+
 /// A `git` in `dir` that runs the one on `PATH` with `safe.bareRepository` set back to `all`, as
 /// git before 2.38 behaves, which ignores the setting. Put `dir` first on `PATH` to use it.
 pub fn old_git(dir: &Path) {
-    let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|dir| dir.join("git"))
-        .find(|git| git.is_file())
-        .unwrap();
+    let real_git = real_git();
     fake_program(
         dir,
         "git",

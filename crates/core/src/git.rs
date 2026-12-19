@@ -217,9 +217,20 @@ fn locate(dir: &Path) -> Result<Option<(PathBuf, bool)>> {
                 "" => "it finds no work tree there",
                 why => why,
             };
+            // Git's fix for a repository another user owns is a `safe.directory` exception, and
+            // it gives the same advice for a `.git` that someone else put in a folder above the
+            // project, such as `/tmp/.git`. Git runs commands that a repository's config names
+            // (`core.fsmonitor`), so trusting that one lets its owner run commands as the user.
+            let caution = if why.contains("safe.directory") {
+                " Add that exception only for a repository that you or your CI created: git runs \
+                 commands that a repository's config names, so trusting one that another user \
+                 owns lets that user run commands as you."
+            } else {
+                ""
+            };
             Err(Error::Git(format!(
-                "git will not read the repository at {}: {why}",
-                repo.join(".git").display()
+                "git will not read the repository at {}: {why}{caution}",
+                crate::dotenv::quoted_path(&repo.join(".git"))
             )))
         }
     }

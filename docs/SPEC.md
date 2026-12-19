@@ -331,7 +331,10 @@ can provide.
   repository": every command that asks git about the repository (every one that verifies a roster,
   and `status`, `scan --staged`, `hook install`, `resolve` and `init`) refuses there, names the
   repository and git's reason, and for another user's repository names the fix, `git config --global
-  --add safe.directory <path>`.  The history read is the commits as they were made. Every git call
+  --add safe.directory <path>`, with a caution: add it only for a repository that the user or their
+  CI created, because git runs commands that a repository's config names, and git gives the same
+  advice for a `.git` that someone else put in a folder above the project (`/tmp/.git`).  The
+  history read is the commits as they were made. Every git call
   turns replace refs off and passes git no `GIT_*` variable but an allowlist (commit author and
   committer, and lazy-fetch authentication), since one variable after another
   (`GIT_REPLACE_REF_BASE`, `GIT_GRAFT_FILE`, `GIT_SHALLOW_FILE`, `GIT_NO_LAZY_FETCH`,

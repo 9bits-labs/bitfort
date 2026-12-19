@@ -540,3 +540,31 @@ fn a_normal_vault_still_reads_after_a_membership_change() {
             .stderr(predicate::str::contains("did not finish").not());
     }
 }
+
+#[test]
+fn a_gitattributes_rule_that_converts_the_signed_files_is_refused() {
+    // A rule committed before a maintainer's next change has git store that change converted,
+    // where history no longer shows it as a roster, so the older file it replaced could be put
+    // back past the rollback check. Every command refuses while such a rule applies to the
+    // signed files, so no change is written under it.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    bf(dir, &f.id).args(["set", "API_KEY=v"]).assert().success();
+    let invite = invite_for(&Identity::generate().unwrap(), "carol");
+    for rule in ["working-tree-encoding=CP037", "filter=lfs", "ident"] {
+        fs::write(dir.join(".gitattributes"), format!(".bitfort/** {rule}\n")).unwrap();
+        for args in [
+            vec!["set", "API_KEY=w", "--yes"],
+            vec!["get", "API_KEY"],
+            vec!["member", "add", &invite],
+        ] {
+            bf(dir, &f.id)
+                .args(&args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("gitattributes rule"));
+        }
+    }
+    fs::remove_file(dir.join(".gitattributes")).unwrap();
+    bf(dir, &f.id).args(["get", "API_KEY"]).assert().success();
+}

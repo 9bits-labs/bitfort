@@ -3068,7 +3068,7 @@ fn check_drift(vault: &Vault, roster: &Roster, env: &str, intent: Use) -> Result
         // roster this environment has had, so it was rolled back, checked out at an older
         // revision, or substituted. Reads refuse it too, and that is the point - a roster
         // downgrade is what the anti-rollback ceiling exists to catch, and outside a git
-        // repository or in a shallow clone the ceiling cannot run. A vault stamped for a
+        // repository, or in a shallow one whose history refuses nothing, the ceiling cannot run. A vault stamped for a
         // version `keys.json` does not have is the only local evidence left, so serving its
         // values would hand a removed member's file to `run`. `Resign` is refused with the
         // rest: `rotate` re-encrypts to the roster on disk, which is the rolled-back one. So

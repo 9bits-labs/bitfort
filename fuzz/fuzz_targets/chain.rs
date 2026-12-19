@@ -11,6 +11,5 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let _ = chain.highest();
-    let _ = chain.known_maintainer_keys(&ROSTER);
     let _ = chain.verify(&ROSTER, ANCHOR, 0, &ROSTER.project_id, ENV);
 });

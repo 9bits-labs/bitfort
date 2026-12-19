@@ -232,8 +232,9 @@ fn tampers() -> Vec<Tamper> {
             },
         },
         Tamper {
-            // The same, behind a directory symlink: history must be read at the path git
-            // tracks, where it holds every version, not where the link leads, where it holds v1.
+            // The same, behind a directory symlink. The folder check refuses the link; the
+            // ceiling would catch it behind that, since it reads the paths git tracks, which hold
+            // every version, not where the link leads, which holds v1.
             name: "the environment from an older commit, behind a symlink",
             hits: Roster,
             apply: |dir, _| {
@@ -244,6 +245,38 @@ fn tampers() -> Vec<Tamper> {
                 fs::rename(&env_dir, &old).unwrap();
                 std::os::unix::fs::symlink(format!("{ENV}-old"), &env_dir).unwrap();
             },
+        },
+        Tamper {
+            // The files as they are, moved out of `.bitfort/` with a link left in their place:
+            // each later write would go through the link, to a path whose history the
+            // anti-rollback check may not read.
+            name: "the environment moved behind a symlink",
+            hits: Roster,
+            apply: |dir, _| {
+                let env_dir = project(dir).env_dir(ENV);
+                let moved = dir.join("moved");
+                fs::rename(&env_dir, &moved).unwrap();
+                std::os::unix::fs::symlink(&moved, &env_dir).unwrap();
+            },
+        },
+        Tamper {
+            // Git would store each later change converted, where history no longer reads it as a
+            // roster.
+            name: "a .gitattributes rule converts the signed files",
+            hits: Roster,
+            apply: |dir, _| {
+                fs::write(
+                    dir.join(".gitattributes"),
+                    ".bitfort/** working-tree-encoding=CP037\n",
+                )
+                .unwrap()
+            },
+        },
+        Tamper {
+            // The same with a submodule: each later write would be recorded in its repository.
+            name: "the environment made a submodule",
+            hits: Roster,
+            apply: |dir, _| git(&project(dir).env_dir(ENV), &["init", "-q"]),
         },
         Tamper {
             name: "keys.json from an older commit, behind a symlink",
@@ -504,16 +537,14 @@ fn every_command_refuses_every_tamper_it_reads() {
     );
 }
 
-/// On a case-insensitive disk, `KEYS.json` opens as `keys.json`. The history must still be read
-/// at the name bitfort asks for, where it holds v2, not at the name on disk, which has none.
+/// On a case-insensitive disk, `KEYS.json` opens as `keys.json`, and a write to it keeps the
+/// name `KEYS.json`, where git then records it. Every command refuses the file under another
+/// name before it reads history.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_roster_renamed_by_case_is_still_checked_against_its_history() {
+fn a_roster_renamed_by_case_is_refused() {
     let base = base();
     let copy = copy_project(base.clean.dir.path());
-    let env_dir = project(copy.path()).env_dir(ENV);
-    fs::remove_dir_all(&env_dir).unwrap();
-    restore_v1(copy.path(), &env_dir);
     let roster = project(copy.path()).roster_path(ENV);
     fs::rename(&roster, roster.with_file_name("KEYS.json")).unwrap();
     if !roster.exists() {
@@ -529,7 +560,7 @@ fn a_roster_renamed_by_case_is_still_checked_against_its_history() {
         describe("verify", "case rename", "accepted it", &out)
     );
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("downgrade rejected"),
+        String::from_utf8_lossy(&out.stderr).contains("a file of another name"),
         "{}",
         describe("verify", "case rename", "wrong refusal", &out)
     );

@@ -43,6 +43,10 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
         );
     }
 
+    // The same refusal, before anything is written or asked: the commit offer below needs the
+    // repository, and a `.git` git will not read would otherwise send it to `git init`.
+    bitfort_core::git::repo_root(&root)?;
+
     if ui.interactive() {
         ui.header("Set up BitFort")?;
         ui.blank()?;
@@ -137,7 +141,7 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
             Err(e) => ui.report(&e),
         }
     }
-    let committed = offer_initial_commit(ui, &project, &agent_files);
+    let committed = offer_initial_commit(ui, &project, &agent_files)?;
 
     // --- summary ---
     ui.blank()?;
@@ -185,7 +189,7 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
     };
     to_commit.extend(
         project
-            .agent_files_to_commit(&agent_files, committed)
+            .agent_files_to_commit(&agent_files, committed)?
             .into_iter()
             .map(file_name),
     );
@@ -218,20 +222,21 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
 /// Offer to put the fresh project under version control (interactive only). Inside a repo
 /// it offers to commit `.bitfort` + `.gitignore`; outside one it offers `git init` first.
 /// Returns whether a commit was made. Best-effort: a git failure is surfaced but the
-/// project is already usable, so init still succeeds.
+/// project is already usable, so init still succeeds. A `.git` git will not read is an error,
+/// never a reason to offer `git init`.
 fn offer_initial_commit(
     ui: &Ui,
     project: &bitfort_core::Project,
     agent_files: &[AgentFile],
-) -> bool {
-    let in_repo = project.in_git_work_tree();
+) -> Result<bool> {
+    let in_repo = project.in_git_work_tree()?;
     let question = if in_repo {
         "Commit .bitfort to git now?"
     } else {
         "Initialize a git repo and commit .bitfort now?"
     };
     if ui.offer(question) != Some(true) {
-        return false;
+        return Ok(false);
     }
     let result = (|| {
         if !in_repo {
@@ -240,10 +245,10 @@ fn offer_initial_commit(
         project.commit_init("bitfort: initialize project", agent_files)
     })();
     match result {
-        Ok(()) => true,
+        Ok(()) => Ok(true),
         Err(e) => {
             ui.report(&anyhow!(e));
-            false
+            Ok(false)
         }
     }
 }
@@ -3099,7 +3104,7 @@ fn no_conflict_to_resolve(project: &bitfort_core::Project, env: &str) -> Result<
     }
     // Outside a repository there is no index to restore a merge from, so `git checkout
     // --merge` would be the wrong thing to name.
-    if !project.in_git_work_tree() {
+    if !project.in_git_work_tree()? {
         return Err(Failure::hinted(
             format!(
                 "the '{env}' vault carries conflict markers, but this project is not in a git \

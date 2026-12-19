@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use bitfort_core::Identity;
 use common::{
-    bf, exit_within, git, git_command, init_project, invite_for, open_pty, raw_bf, read_until,
+    bf, exit_within, fake_program, git, git_command, init_git_project, init_project, invite_for,
+    open_pty, path_with, raw_bf, read_until,
 };
 use predicates::prelude::*;
 
@@ -479,6 +480,70 @@ fn init_honors_name_flag_and_stays_noninteractive() {
         .path()
         .join(".bitfort/environments/development/keys.json")
         .exists());
+}
+
+#[test]
+fn init_refuses_a_repository_git_will_not_read() {
+    // Regression: `init` took a `.git` that git would not read for no repository, and on a
+    // terminal offered `git init` in the project folder, a nested repository. It refuses
+    // before it writes anything.
+    let id = Identity::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+    bf(dir.path(), &id)
+        .arg("init")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("git will not read the repository"));
+    assert!(!dir.path().join(".bitfort").exists());
+}
+
+#[test]
+fn init_with_a_relative_folder_refuses_a_repository_git_will_not_read() {
+    // Regression: the walk to the `.git` went through the parents of the path as given, and a
+    // relative `--dir app` has none above the current folder, so `init` wrote `.bitfort/`
+    // before a later step found the `.git` git will not read.
+    let id = Identity::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+    let sub = dir.path().join("sub");
+    fs::create_dir_all(sub.join("app")).unwrap();
+    bf(&sub, &id)
+        .args(["init", "--dir", "app"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("git will not read the repository"));
+    assert!(!sub.join("app/.bitfort").exists());
+}
+
+#[test]
+fn a_git_that_cannot_say_whether_history_is_shallow_is_refused() {
+    // Git before 2.15 does not know `--is-shallow-repository` and prints it back. Taking that
+    // for "not shallow" would call a shallow clone's ceiling enforced.
+    let f = init_git_project();
+    let bin = tempfile::tempdir().unwrap();
+    let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .unwrap();
+    fake_program(
+        bin.path(),
+        "git",
+        &format!(
+            "#!/bin/sh\nechoed=\nfor a do\n  shift\n  if [ \"$a\" = --is-shallow-repository ]; \
+             then echoed=1; else set -- \"$@\" \"$a\"; fi\ndone\n'{}' \"$@\" || exit $?\n\
+             [ -n \"$echoed\" ] && echo --is-shallow-repository\nexit 0\n",
+            real_git.display()
+        ),
+    );
+    bf(f.dir.path(), &f.id)
+        .env("PATH", path_with(bin.path()))
+        .arg("verify")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "did not say whether its history is shallow",
+        ));
 }
 
 #[test]

@@ -37,6 +37,24 @@ pub fn fake_program(dir: &Path, name: &str, script: &str) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// A `git` in `dir` that runs the one on `PATH` with `safe.bareRepository` set back to `all`, as
+/// git before 2.38 behaves, which ignores the setting. Put `dir` first on `PATH` to use it.
+pub fn old_git(dir: &Path) {
+    let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .unwrap();
+    fake_program(
+        dir,
+        "git",
+        &format!(
+            "#!/bin/sh\nfor a do\n  shift\n  [ \"$a\" = safe.bareRepository=explicit ] && \
+             a=safe.bareRepository=all\n  set -- \"$@\" \"$a\"\ndone\nexec '{}' \"$@\"\n",
+            real_git.display()
+        ),
+    );
+}
+
 /// An initialized project plus the identity it was initialized with.
 pub struct Fixture {
     pub dir: TempDir,

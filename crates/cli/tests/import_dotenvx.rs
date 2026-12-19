@@ -415,11 +415,14 @@ fn a_key_file_in_git_stops_the_import_before_dotenvx_runs() {
 /// check took the key file for one outside git, and dotenvx decrypted with it and ran the
 /// command in it (reproduced with dotenvx 2.38.2 and an unreadable `.git`). A `.git` that names
 /// no repository stands in for that here, in the folder of the file and in a folder above it.
+/// The file is outside the project: above the project, such a `.git` stops every command at the
+/// roster check, before the import reads anything.
 #[test]
 fn a_key_file_in_a_repository_git_cannot_read_stops_the_import() {
     for sub in ["", "app"] {
         let f = init_project();
-        let folder = f.dir.path().join(sub);
+        let other = tempfile::tempdir().unwrap();
+        let folder = other.path().join(sub);
         fs::create_dir_all(&folder).unwrap();
         encrypted_env(&folder);
         fs::write(
@@ -427,13 +430,13 @@ fn a_key_file_in_a_repository_git_cannot_read_stops_the_import() {
             "DOTENV_PRIVATE_KEY=\"cd7c350c\"\n",
         )
         .unwrap();
-        fs::write(f.dir.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+        fs::write(other.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
         let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
 
         bf(f.dir.path(), &f.id)
             .env("PATH", fake.path())
             .args(["import", "--from", "dotenvx"])
-            .arg(Path::new(sub).join(".env"))
+            .arg(folder.join(".env"))
             .assert()
             .failure()
             .stderr(predicate::str::contains(
@@ -455,10 +458,6 @@ fn a_key_file_in_a_repository_git_cannot_read_stops_the_import() {
 /// PATH that sets it back to `all` stands in for one.
 #[test]
 fn a_bare_repository_planted_beside_the_file_stops_the_import() {
-    let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|dir| dir.join("git"))
-        .find(|git| git.is_file())
-        .unwrap();
     for old_git in [false, true] {
         let f = init_git_project();
         let app = f.dir.path().join("app");
@@ -484,15 +483,7 @@ fn a_bare_repository_planted_beside_the_file_stops_the_import() {
 
         let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
         if old_git {
-            fake_program(
-                fake.dir.path(),
-                "git",
-                &format!(
-                    "#!/bin/sh\nfor a do\n  shift\n  [ \"$a\" = safe.bareRepository=explicit ] && \
-                     a=safe.bareRepository=all\n  set -- \"$@\" \"$a\"\ndone\nexec '{}' \"$@\"\n",
-                    real_git.display()
-                ),
-            );
+            common::old_git(fake.dir.path());
         }
 
         bf(f.dir.path(), &f.id)

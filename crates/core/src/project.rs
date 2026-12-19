@@ -766,19 +766,54 @@ impl Project {
             }
         }
         paths.sort();
-        // One git call for every file, compared by the bytes of the name, so a name that is not
-        // UTF-8 needs no pathspec. Outside a git work tree nothing is tracked.
-        let tracked = if paths.is_empty() || !self.in_git_work_tree() {
-            Vec::new()
-        } else {
-            git::tracked(&self.root, &[".env", ".env.*"])?
+        // One git call for every file, from the work-tree root (see [`git::repo_root`]).
+        // Outside a git work tree nothing is tracked. `depth` is the number of folders between
+        // the root and the project folder.
+        let (tracked, depth) = match self.git_root()? {
+            Some(root) if !paths.is_empty() => {
+                let mut prefix = relativize_under_root(&root, &self.root)?;
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                // Literal up to the project folder, so a folder name holding a glob character
+                // matches only itself; `*` in glob magic stops at a `/`.
+                let mut escaped = String::new();
+                for c in prefix.chars() {
+                    if matches!(c, '*' | '?' | '[' | '\\') {
+                        escaped.push('\\');
+                    }
+                    escaped.push(c);
+                }
+                // Without case where git ignores it too: git keeps the folder's spelling from when
+                // it was added, and a disk that ignores case opens `App/` by `app/`. Where case
+                // counts, `App/` is another folder.
+                let magic = if git::ignores_case(&root)? {
+                    "glob,icase"
+                } else {
+                    "glob"
+                };
+                let exact = format!(":({magic}){escaped}.env");
+                let named = format!(":({magic}){escaped}.env.*");
+                (
+                    git::tracked(&root, &[&exact, &named])?,
+                    prefix.matches('/').count(),
+                )
+            }
+            _ => (Vec::new(), 0),
         };
+        // A pathspec also matches the files below a folder named `.env`, so a tracked path
+        // counts only when it sits directly in the project folder: `depth` folders deep. It is
+        // compared by the last name, because git may spell the folder otherwise than the disk
+        // does (on macOS it composes Unicode, a folder stored decomposed included).
         Ok(paths
             .into_iter()
             .map(|path| {
                 let name = path.file_name().unwrap_or_default().as_encoded_bytes();
                 DotenvFile {
-                    tracked: tracked.iter().any(|t| t == name),
+                    tracked: tracked.iter().any(|t| {
+                        t.iter().filter(|&&b| b == b'/').count() == depth
+                            && t.rsplit(|&b| b == b'/').next() == Some(name)
+                    }),
                     template: dotenv::is_template(name),
                     path,
                 }
@@ -842,7 +877,7 @@ impl Project {
     /// of an environment's files comes through here, so a folder git would record elsewhere is
     /// refused before the write, as [`Self::verify_roster`] refuses it before a read.
     fn create_env_dir(&self, env: &str) -> Result<()> {
-        let root = self.git_root();
+        let root = self.git_root()?;
         let index = self.indexed_files(root.as_deref())?;
         self.refuse_redirected_paths(env, root.as_deref(), &index)?;
         let dir = self.env_dir(env);
@@ -1048,7 +1083,7 @@ impl Project {
         key: &impl AsRef<DecryptionKey>,
         verified: &Verified,
     ) -> Result<VaultConflict> {
-        let Some(root) = self.git_root() else {
+        let Some(root) = self.git_root()? else {
             return Ok(VaultConflict::NoRepository);
         };
         let rel = relativize_under_root(&root, &self.vault_path(env))?;
@@ -1118,17 +1153,24 @@ impl Project {
     /// caller would otherwise have to remember. Each caller keeps its own policy for `None`:
     /// [`Self::require_git_root`] reports an error, and [`Self::load_vault_conflict`] reports
     /// [`VaultConflict::NoRepository`].
-    fn git_root(&self) -> Option<PathBuf> {
-        let root = git::repo_root(&self.root)?;
-        Some(root.canonicalize().unwrap_or(root))
+    ///
+    /// # Errors
+    ///
+    /// A `.git` that git will not read, as [`git::repo_root`] reports it.
+    fn git_root(&self) -> Result<Option<PathBuf>> {
+        Ok(git::repo_root(&self.root)?.map(|root| root.canonicalize().unwrap_or(root)))
     }
 
     /// Whether the project sits inside a git work tree. Used by the `init` wizard to decide
     /// whether to offer `git init`. Verification does not consult this: the roster chain is
     /// read from `chain.json`, and the anti-rollback witness reports its own state through
     /// [`RollbackGuard`].
-    pub fn in_git_work_tree(&self) -> bool {
-        git::repo_root(&self.root).is_some()
+    ///
+    /// # Errors
+    ///
+    /// A `.git` that git will not read, as [`git::repo_root`] reports it.
+    pub fn in_git_work_tree(&self) -> Result<bool> {
+        Ok(self.git_root()?.is_some())
     }
 
     /// Initialize a git repository at the project root (`git init`), for the `init` wizard
@@ -1166,12 +1208,16 @@ impl Project {
     /// it suggests: each one it created or updated, less the ones [`Self::commit_init`] took
     /// when `committed`, and less the ones git ignores, which `git add` refuses. Outside a git
     /// work tree, or when git cannot tell, a file counts as not ignored.
+    ///
+    /// # Errors
+    ///
+    /// A `.git` that git will not read, as [`git::repo_root`] reports it.
     pub fn agent_files_to_commit<'a>(
         &self,
         agent_files: &'a [AgentFile],
         committed: bool,
-    ) -> Vec<&'a Path> {
-        let root = self.git_root();
+    ) -> Result<Vec<&'a Path>> {
+        let root = self.git_root()?;
         let ignored = |path: &Path| {
             root.as_deref().is_some_and(|root| {
                 relativize_under_root(root, path)
@@ -1179,7 +1225,7 @@ impl Project {
                     .unwrap_or(false)
             })
         };
-        agent_files
+        Ok(agent_files
             .iter()
             .filter_map(|file| match file {
                 AgentFile::Created(path) if !committed => Some(path.as_path()),
@@ -1187,12 +1233,12 @@ impl Project {
                 _ => None,
             })
             .filter(|path| !ignored(path))
-            .collect()
+            .collect())
     }
 
     /// The git work-tree root, or an error naming `what` needs one.
     fn require_git_root(&self, what: &str) -> Result<PathBuf> {
-        self.git_root()
+        self.git_root()?
             .ok_or_else(|| Error::Git(format!("not inside a git repository, which {what} needs")))
     }
 
@@ -1404,14 +1450,14 @@ impl Project {
         // a history of its own. The project and environment filters below keep other projects
         // out. A shallow repository is read too: what its history holds is real, so a downgrade
         // it shows is one.
-        let mut shallow = own == git::RepoState::Shallow;
+        let mut shallow = matches!(own, git::RepoState::Shallow { .. });
         let mut repositories = vec![root.clone()];
         for outer in git::superproject_roots(&root)? {
             match git::repo_state(&outer)? {
                 // No commits yet: no history that could have held the project.
                 git::RepoState::Outside => {}
                 state => {
-                    shallow |= state == git::RepoState::Shallow;
+                    shallow |= matches!(state, git::RepoState::Shallow { .. });
                     repositories.push(outer);
                 }
             }
@@ -1846,7 +1892,7 @@ impl Project {
     /// could supply one. Callers refuse on `Err`; `--strict` additionally refuses a guard
     /// that is not enforced (docs/SPEC.md §4.3, §5.5).
     pub fn verify_roster(&self, env: &str) -> Result<Verified> {
-        let root = self.git_root();
+        let root = self.git_root()?;
         let index = self.indexed_files(root.as_deref())?;
         self.refuse_redirected_paths(env, root.as_deref(), &index)?;
         let config = self.load_config()?;
@@ -2854,7 +2900,10 @@ mod tests {
                     let add = ["submodule", "add", "-q", "--depth", "1", &url, "app"];
                     run_git(repo, &[&with_file_urls[..], &add].concat());
                     let app = repo.join("app");
-                    assert_eq!(git::repo_state(&app).unwrap(), git::RepoState::Shallow);
+                    assert!(matches!(
+                        git::repo_state(&app).unwrap(),
+                        git::RepoState::Shallow { .. }
+                    ));
                     git_commit_all(repo, "app is a shallow submodule");
                 }
                 _ => unreachable!(),
@@ -2871,7 +2920,8 @@ mod tests {
     fn project_with_a_separate_git_dir(parent: &Path, git_dir: &Path) -> Project {
         let proj = parent.join("proj");
         std::fs::create_dir(&proj).unwrap();
-        let (project, _alice) = init_project_at(&proj);
+        // The repository first: a `.git` above that git will not read is refused while the
+        // project has no repository of its own.
         let git_dir = git_dir.to_str().unwrap();
         run_git(
             parent,
@@ -2885,6 +2935,7 @@ mod tests {
                 "proj",
             ],
         );
+        let (project, _alice) = init_project_at(&proj);
         run_git(&proj, &["config", "user.email", "t@e.com"]);
         run_git(&proj, &["config", "user.name", "t"]);
         git_commit_all(&proj, "v1");
@@ -3682,9 +3733,9 @@ mod tests {
     fn commit_init_commits_the_project_its_gitignore_and_the_created_files_only() {
         // The `init` wizard's path, which only a terminal reaches in the CLI tests.
         let (dir, project, _id) = init_project();
-        assert!(!project.in_git_work_tree());
+        assert!(!project.in_git_work_tree().unwrap());
         project.init_git().unwrap();
-        assert!(project.in_git_work_tree());
+        assert!(project.in_git_work_tree().unwrap());
         run_git(dir.path(), &["config", "user.email", "t@e.com"]);
         run_git(dir.path(), &["config", "user.name", "t"]);
         std::fs::write(dir.path().join("unrelated.txt"), "x").unwrap();
@@ -3819,6 +3870,130 @@ mod tests {
         assert!(!at(dir.path()).dotenv_files().unwrap()[0].tracked);
     }
 
+    #[test]
+    fn a_tracked_dotenv_stays_tracked_beside_a_planted_bare_repository() {
+        // Regression: a bare repository committed into the project folder answered instead of
+        // the repository (see `git::repo_root`), so a tracked `.env` read as untracked.
+        let (repo, project) = project_in_repo("app");
+        let app = project.root();
+        std::fs::write(app.join(".env"), "K=v\n").unwrap();
+        run_git(repo.path(), &["add", "-f", "app/.env"]);
+        git_commit_all(repo.path(), "a tracked .env");
+        std::fs::create_dir_all(app.join("objects")).unwrap();
+        std::fs::create_dir_all(app.join("refs")).unwrap();
+        std::fs::write(app.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let files = project.dotenv_files().unwrap();
+        assert!(
+            files.iter().any(|f| f.tracked && f.path.ends_with(".env")),
+            "the tracked .env read as untracked"
+        );
+    }
+
+    #[test]
+    fn a_dotenv_tracked_under_another_case_counts_only_where_git_ignores_case() {
+        // Regression: the tracked check matched the project folder without case everywhere, so
+        // on a disk that keeps case, a `.env` tracked in `App/` made the untracked `.env` in
+        // `app/` read as tracked, and `status` said to change credentials that never leaked.
+        let (repo, project) = project_in_repo("app");
+        run_git(repo.path(), &["config", "core.ignorecase", "false"]);
+        std::fs::write(project.root().join(".env"), "K=v\n").unwrap();
+        let blob = run_git(repo.path(), &["hash-object", "-w", "app/.env"]);
+        let entry = format!("100644,{},App/.env", blob.trim());
+        run_git(
+            repo.path(),
+            &["update-index", "--add", "--cacheinfo", &entry],
+        );
+
+        let files = project.dotenv_files().unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(
+            !files[0].tracked,
+            "an untracked .env read as tracked: {files:?}"
+        );
+    }
+
+    #[test]
+    fn a_tracked_dotenv_in_a_folder_git_spells_in_another_case_stays_tracked() {
+        // Regression: git keeps a folder's spelling from when it was added, and a disk that
+        // ignores case opens `App/` by `app/`, so the pathspec built from the name on disk
+        // missed `app/.env` and a tracked `.env` read as untracked.
+        let (repo, project) = project_in_repo("app");
+        std::fs::write(project.root().join(".env"), "K=v\n").unwrap();
+        run_git(project.root(), &["add", "-f", ".env"]);
+        git_commit_all(repo.path(), "a tracked .env");
+        let renamed = repo.path().join("App");
+        std::fs::rename(project.root(), repo.path().join("moved")).unwrap();
+        std::fs::rename(repo.path().join("moved"), &renamed).unwrap();
+        // Only a disk that ignores case (macOS) still opens it by git's spelling.
+        if !repo.path().join("app/.env").exists() {
+            return;
+        }
+        let project = Project::discover(&renamed).unwrap();
+
+        let files = project.dotenv_files().unwrap();
+        assert!(
+            files.iter().all(|f| f.tracked) && !files.is_empty(),
+            "a tracked .env read as untracked: {files:?}"
+        );
+    }
+
+    #[test]
+    fn a_tracked_dotenv_in_a_decomposed_folder_name_stays_tracked() {
+        // Regression: the tracked check compared git's paths with a prefix built from the
+        // folder's name on disk. On macOS git composes Unicode in the names it is given and
+        // gives back, so a folder name stored decomposed ("e" + U+0301) never matched, and a
+        // tracked `.env` read as untracked.
+        let (repo, project) = project_in_repo("cafe\u{301}");
+        for name in [".env", ".env.local"] {
+            std::fs::write(project.root().join(name), "K=v\n").unwrap();
+        }
+        run_git(project.root(), &["add", "-f", ".env", ".env.local"]);
+        git_commit_all(repo.path(), "tracked .env files");
+
+        let files = project.dotenv_files().unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(
+            files.iter().all(|f| f.tracked),
+            "a tracked .env read as untracked: {files:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_below_a_tracked_dotenv_folder_does_not_make_the_dotenv_file_tracked() {
+        // Regression: a pathspec matches the files below a folder, so a tracked `app/.env/.env`
+        // answered for the `.env` file in `app`, which index and disk may disagree on.
+        let (repo, project) = project_in_repo("app");
+        let app = project.root();
+        std::fs::create_dir(app.join(".env")).unwrap();
+        std::fs::write(app.join(".env/.env"), "K=v\n").unwrap();
+        run_git(repo.path(), &["add", "-f", "app/.env/.env"]);
+        git_commit_all(repo.path(), "a folder named .env");
+        std::fs::remove_dir_all(app.join(".env")).unwrap();
+        std::fs::write(app.join(".env"), "K=v\n").unwrap();
+
+        let files = project.dotenv_files().unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(!files[0].tracked, "the .env file read as tracked");
+    }
+
+    #[test]
+    fn git_questions_refuse_a_repository_git_will_not_read() {
+        // Regression: the answer was "not in a repository" for a `.git` git would not read, so
+        // `status` listed every `.env` as untracked and `init` offered a nested `git init`.
+        let (repo, project) = project_in_repo("app");
+        std::fs::write(project.root().join(".env"), "K=v\n").unwrap();
+        std::fs::remove_dir_all(repo.path().join(".git")).unwrap();
+        std::fs::write(repo.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+
+        assert!(project.dotenv_files().is_err());
+        assert!(project.in_git_work_tree().is_err());
+        assert!(project.dir_in_work_tree().is_err());
+        assert!(project.staged_files().is_err());
+        assert!(project.install_pre_commit_hook(HOOK, MARKER).is_err());
+        assert!(project.agent_files_to_commit(&[], false).is_err());
+    }
+
     /// The `git add` hint names each file `init` changed that no commit holds, and not one
     /// git ignores. Outside a repository nothing is ignored yet.
     #[test]
@@ -3833,18 +4008,18 @@ mod tests {
             AgentFile::Skipped(claude.clone(), "it is a link"),
         ];
         assert_eq!(
-            project.agent_files_to_commit(&files, false),
+            project.agent_files_to_commit(&files, false).unwrap(),
             [agents.as_path(), claude.as_path()]
         );
         assert_eq!(
-            project.agent_files_to_commit(&files, true),
+            project.agent_files_to_commit(&files, true).unwrap(),
             [claude.as_path()]
         );
 
         git_init(dir.path());
         std::fs::write(dir.path().join(".gitignore"), "CLAUDE.md\n").unwrap();
         assert_eq!(
-            project.agent_files_to_commit(&files, false),
+            project.agent_files_to_commit(&files, false).unwrap(),
             [agents.as_path()]
         );
     }

@@ -243,6 +243,45 @@ fn the_safe_directory_advice_says_to_trust_only_a_repository_you_created() {
 }
 
 #[test]
+fn status_in_a_repository_with_no_commits_says_to_commit() {
+    // Found with the released 0.2.0: in a repository with no commits yet, `status` said "not a
+    // git repository" and to run `git init`. What is missing is the commit.
+    let f = init_project();
+    git(f.dir.path(), &["init", "-q"]);
+    bf(f.dir.path(), &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("never been committed"))
+        .stdout(predicate::str::contains("not a git repo").not());
+}
+
+#[test]
+fn a_repository_with_no_commits_still_opens_the_vault() {
+    // Found in review for 0.2.1: the replay check has no history to read in a repository with no
+    // commits, so nothing there was replaced. An error in place of that answer made `run`,
+    // `verify` and `status` fail there, and only a hook test noticed.
+    let f = init_project();
+    let dir = f.dir.path();
+    git(dir, &["init", "-q"]);
+    bf(dir, &f.id)
+        .args(["set", "API_KEY=sk_live_value"])
+        .assert()
+        .success();
+    bf(dir, &f.id)
+        .args(["run", "--", "printenv", "API_KEY"])
+        .assert()
+        .success()
+        .stdout("sk_live_value\n");
+    bf(dir, &f.id).arg("verify").assert().success();
+    bf(dir, &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("unreadable").not());
+}
+
+#[test]
 fn status_names_a_missing_vault_as_the_next_step() {
     // The `next_step` chain skipped `Unreadable`, so a deleted vault printed the failure line
     // and then "all set", while `verify` exited 1 on the same state.

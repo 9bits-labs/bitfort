@@ -6,6 +6,8 @@ into that version's GitHub release notes.
 
 ## Unreleased
 
+- In a repository with no commits yet, `status` says to commit `.bitfort`. It said "not a git
+  repository" and to run `git init`.
 - The `safe.directory` caution starts on its own line. It ran into the path at the end of git's
   advice.
 

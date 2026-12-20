@@ -28,11 +28,11 @@ pub enum RollbackGuard {
     /// Enforced against `highest`, the greatest `roster_version` that history shows for this
     /// environment (docs/SPEC.md §4.3).
     Enforced { highest: u64 },
-    /// Not inside a git work tree, or the repository has no commits yet.
+    /// Not inside a git work tree.
     NoRepository,
     /// Inside a full repository, but no committed roster of this environment counts toward a
-    /// ceiling - none was ever committed, or every one in history failed the parse,
-    /// project/env, or maintainer-signature filters.
+    /// ceiling - none was ever committed (the repository may have no commits at all yet), or
+    /// every one in history failed the parse, project/env, or maintainer-signature filters.
     ///
     /// Distinct from `Enforced { highest: 0 }`, which this used to report. Zero is not a
     /// ceiling: every roster starts at v1, so `>= 0` accepts anything and the check is off.
@@ -1153,10 +1153,10 @@ impl Project {
             .git_root()?
             .ok_or_else(|| Error::Git("git reported a work tree but no root".into()))?;
         let rel = self.history_rel(&root, env, verified.vault_rel.as_deref())?;
-        let head = verified
-            .head
-            .as_deref()
-            .ok_or_else(|| Error::Git("git reported history but no HEAD".into()))?;
+        // A repository with no commits has no history, so nothing in it was replaced.
+        let Some(head) = verified.head.as_deref() else {
+            return Ok(None);
+        };
         let history = self.histories.vault_history(&root, head, &rel);
         self.histories.flush();
         Ok(git::replaced_by(&history?, &version))
@@ -1625,8 +1625,11 @@ impl Project {
         own: &git::RepoState,
         outers: &[PathBuf],
     ) -> Result<RollbackGuard> {
-        let Some(tips) = own.tips() else {
-            return Ok(RollbackGuard::NoRepository);
+        let tips = match own {
+            git::RepoState::Outside => return Ok(RollbackGuard::NoRepository),
+            // What the repository lacks is the commit: `status` said to run `git init` in one.
+            git::RepoState::NoCommits => return Ok(RollbackGuard::Uncommitted),
+            git::RepoState::Full { tips, .. } | git::RepoState::Shallow { tips, .. } => tips,
         };
         // Confirmed inside a repo, so a missing root is anomalous: an error, never a pass, which
         // would silently open a rollback hole.
@@ -1643,8 +1646,8 @@ impl Project {
         let mut repositories = vec![(root.clone(), tips.all())];
         for outer in outers {
             match git::repo_state(outer)? {
-                // No commits yet: no history that could have held the project.
-                git::RepoState::Outside => {}
+                // No history that could have held the project.
+                git::RepoState::Outside | git::RepoState::NoCommits => {}
                 git::RepoState::Full { tips, .. } => repositories.push((outer.clone(), tips.all())),
                 git::RepoState::Shallow { tips, .. } => {
                     shallow = true;

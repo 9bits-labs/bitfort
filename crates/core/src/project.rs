@@ -1923,6 +1923,17 @@ impl Project {
         }
         for name in [ROSTER_FILE, CHAIN_FILE, VAULT_FILE] {
             let file = env_dir.join(name);
+            // A read follows a link wherever it leads: committed as a link to `/dev/zero` or a
+            // pipe, the file made every command read forever. Git stores the link, not the file,
+            // so the history the checks read holds no roster or vault there either.
+            if file.is_symlink() {
+                return refuse(
+                    &file,
+                    "is a symbolic link, so a read follows it wherever it leads and git records the \
+                     link, not the file",
+                    "Put the file itself in place of the link",
+                );
+            }
             if named_otherwise(&listings[3], &file) {
                 return refuse(
                     &file,

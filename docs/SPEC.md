@@ -279,11 +279,14 @@ can provide.
   hide the full history above it. Every command that reads or writes an environment refuses while
   `.bitfort`, `environments` or the environment's folder is a symbolic link, holds a `.git`, or is a
   folder of another name that the disk opens by this one (by case, or by a Unicode fold such as `ſ`
-  for `s` on macOS), and while `keys.json`, `chain.json` or `vault.enc` is a file of such another
-  name: git records a write through a link where the link leads, a write into a submodule in that
-  repository, and a write to a folder or file named otherwise under that name, which a write keeps,
-  so a commit that put any of them in place left every later roster where the check may not read all
-  of the history. The index gets the same look: git folds ASCII case only, and macOS also opens
+  for `s` on macOS), and while `keys.json`, `chain.json` or `vault.enc` is a symbolic link or a file
+  of such another name: git records a write through a link where the link leads, a write into a
+  submodule in that repository, and a write to a folder or file named otherwise under that name,
+  which a write keeps, so a commit that put any of them in place left every later roster where the
+  check may not read all of the history. A signed file that is a link also holds no roster or vault
+  in history, where git stores the link, and a read follows it wherever it leads: committed as a
+  link to a pipe or to `/dev/zero`, it made every command that read the file hang. The index
+  gets the same look: git folds ASCII case only, and macOS also opens
   `environmentſ` or `keyſ.json` by the name with `s`, so a fresh clone of a commit that moved the
   files under such a spelling holds them under the exact names on disk and the other spelling in the
   index, and `git commit -a` then records each honest change under it. The ceiling reads those

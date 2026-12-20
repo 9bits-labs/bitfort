@@ -600,6 +600,29 @@ fn a_committed_link_to_stdin_leaves_the_input_of_run_alone() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "the input\n");
 }
 
+#[test]
+fn a_vault_that_is_a_link_to_a_pipe_is_refused_without_reading_it() {
+    // Found while fixing the replay check for 0.2.1, older than it: a read follows a link, so a
+    // `vault.enc` committed as a link to a pipe (or to `/dev/zero`) made every command that reads
+    // the vault wait forever, for everyone who pulled it.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let outside = tempfile::tempdir().unwrap();
+    let pipe = outside.path().join("pipe");
+    mkfifo(&pipe);
+    let vault = vault_path(dir, ENV);
+    fs::remove_file(&vault).unwrap();
+    std::os::unix::fs::symlink(&pipe, &vault).unwrap();
+    git_commit_all(dir, "vault.enc is a link");
+
+    bf(dir, &f.id)
+        .args(["get", "API_KEY"])
+        .timeout(std::time::Duration::from_secs(30))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is a symbolic link"));
+}
+
 /// Found with the released 0.2.0: the replay check ran only on a vault it could decrypt, so
 /// `verify --strict` with no identity, a CI gate's usual state, or with one the vault is not
 /// addressed to, passed an older vault put back, and `status` said all was set. The version is

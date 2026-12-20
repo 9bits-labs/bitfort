@@ -444,6 +444,17 @@ fn tampers() -> Vec<Tamper> {
             },
         },
         Tamper {
+            // A read follows the link; git records the link, not the file.
+            name: "vault.enc is a symbolic link",
+            hits: Roster,
+            apply: |dir, _| {
+                let vault = vault_path(dir, ENV);
+                let moved = dir.join("vault-elsewhere.enc");
+                fs::rename(&vault, &moved).unwrap();
+                std::os::unix::fs::symlink(&moved, &vault).unwrap();
+            },
+        },
+        Tamper {
             name: "vault.enc byte altered",
             hits: RosterAndVault,
             apply: |dir, _| {

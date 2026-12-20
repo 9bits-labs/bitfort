@@ -12,6 +12,9 @@ into that version's GitHub release notes.
   and the Git history and needs no key.
 - In a repository with no commits yet, `status` says to commit `.bitfort`. It said "not a git
   repository" and to run `git init`.
+- Every command refuses a `keys.json`, `chain.json` or `vault.enc` that is a symbolic link. A
+  commit that made one a link to a pipe or to `/dev/zero` made every command that read the file
+  hang.
 - The `safe.directory` caution starts on its own line. It ran into the path at the end of git's
   advice.
 

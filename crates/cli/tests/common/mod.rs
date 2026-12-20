@@ -20,6 +20,15 @@ use assert_cmd::Command;
 use bitfort_core::{clock, Identity, Member, Project, Role, Roster, Vault};
 use tempfile::TempDir;
 
+/// Make a pipe (FIFO) at `path`. A read of it waits for a writer.
+pub fn mkfifo(path: &Path) {
+    let made = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
 /// `PATH` with `dir` first, so a program there runs in place of one later on `PATH`.
 pub fn path_with(dir: &Path) -> OsString {
     let mut dirs = vec![dir.to_path_buf()];

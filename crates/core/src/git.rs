@@ -122,9 +122,10 @@ impl Tips {
 }
 
 /// Start a `git -C <repo_dir>` command with every `GIT_*` variable but [`KEPT_GIT_VARS`]
-/// cleared and replace refs off.
+/// cleared and replace refs off. The `git` is one in an absolute `PATH` entry
+/// ([`crate::search_path`]).
 fn git_command(repo_dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::search_path::command("git");
     cmd.arg("-C").arg(repo_dir);
     for (name, _) in std::env::vars_os() {
         let kept = name.to_str().is_some_and(|n| KEPT_GIT_VARS.contains(&n));

@@ -4,6 +4,33 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## Unreleased
+
+- The import command that `status` suggests now works from where `status` ran. From a subfolder
+  it named the root `.env` by its name alone, so the command imported the subfolder's `.env`;
+  with `--dir`, it left `--dir` out. It now names the file by its full path from anywhere but
+  the project root, and keeps `--dir`. The `git rm --cached` command it suggests for a committed
+  `.env` file names the file the same way.
+- bitfort runs `git`, and `import --from dotenvx` runs `dotenvx`, only from a directory that
+  `PATH` gives by its full path, and warns about a relative entry that holds the one a shell would
+  run. With a relative entry such as `node_modules/.bin` on `PATH`, every command ran the
+  repository's `git`, which answers the rollback checks, and `import --from dotenvx` ran the
+  repository's `dotenvx` and stored what it printed.
+- `import --from dotenvx` stops on a value that starts with `op://` or `bw://`. dotenvx 2.x read
+  such a value from your 1Password or Bitwarden, so a file from a repository could copy one of
+  your secrets into the vault.
+- `import --from dotenvx` no longer lets dotenvx take a private key from your OS keychain,
+  1Password, Bitwarden, dotenvx Armor or dotenvx Ops. dotenvx found such a key by the public key
+  in the file, so a file from a repository, encrypted to your public key, decrypted with no
+  question and ran any `$(...)` in its values. Give the key in the `.env.keys` beside the
+  file, or as the `DOTENV_PRIVATE_KEY` variable for the file, such as
+  `DOTENV_PRIVATE_KEY_PRODUCTION`.
+- `import --from dotenvx` runs dotenvx in an empty folder that it makes for the run, not in the
+  folder of the file, and needs dotenvx 1.56.0 or later. dotenvx 1.30 to 1.72 ran a program from
+  the repository's `node_modules` there. dotenvx before 1.55.0 put the file's path into a shell
+  command line, where a folder name could run a command, and dotenvx 1.55 took the file's private
+  key from dotenvx Ops whatever the environment said, so a command in an encrypted value ran.
+
 ## 0.2.1 - 2026-12-20
 
 Fixes for problems found in 0.2.0. If your CI runs `verify --strict` without an identity, it now

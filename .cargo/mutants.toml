@@ -11,6 +11,7 @@
 examine_globs = [
   "crates/core/src/chain.rs",
   "crates/core/src/git.rs",
+  "crates/core/src/search_path.rs",
   "crates/core/src/project.rs",
   "crates/core/src/roster.rs",
   "crates/core/src/vault.rs",

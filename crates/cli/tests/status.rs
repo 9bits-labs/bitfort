@@ -566,6 +566,28 @@ fn status_fails_a_tracked_dotenv_file_that_holds_a_vault_value() {
         .stdout(predicate::str::contains(
             "run `git rm --cached .env.production`",
         ));
+
+    // From a subfolder, the name alone is another file: the command names the full path, and
+    // git run there removes the root file from the index.
+    let sub = f.dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let file = f.dir.path().canonicalize().unwrap().join(".env.production");
+    let word = bitfort_core::dotenv::shell_word(file.as_os_str()).unwrap();
+    bf(&sub, &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "run `git rm --cached {word}`"
+        )));
+    let removed = git_command(&sub)
+        .args(["rm", "-q", "--cached"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(removed.success());
+    let tracked = git_command(f.dir.path()).arg("ls-files").output().unwrap();
+    assert!(!String::from_utf8_lossy(&tracked.stdout).contains(".env.production"));
 }
 
 /// A key the vaults lack is named, with `import` as the next step. A template such as
@@ -583,7 +605,7 @@ fn status_names_keys_to_import_but_not_from_a_template() {
             ".env has keys the vaults lack: NEW_KEY",
         ))
         .stdout(predicate::str::contains(
-            "import them: `bitfort import .env --env development`",
+            "import them: `bitfort import --env development .env`",
         ))
         .stdout(predicate::str::contains(
             ".env.example holds no vault value",
@@ -715,12 +737,12 @@ fn status_quotes_a_file_name_in_a_suggested_command() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "import them: `bitfort import '.env.$(touch pwned)' --env development`",
+            "import them: `bitfort import --env development '.env.$(touch pwned)'`",
         ));
 }
 
-/// A name with a control character cannot be pasted as a command, so the next step names no
-/// command with it.
+/// A name with a control character cannot be pasted as a command, so the command in the next
+/// step has a placeholder in its place.
 #[test]
 fn status_suggests_no_command_for_a_name_with_a_control_character() {
     let f = project_with_secret();
@@ -730,9 +752,164 @@ fn status_suggests_no_command_for_a_name_with_a_control_character() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "`.env.\\x07bell` has keys the vaults lack - rename it and import them with \
-             `bitfort import`",
+            "`.env.\\x07bell` has keys the vaults lack - import them: \
+             `bitfort import --env development <PATH>`",
         ));
+}
+
+/// Regression: from a subfolder, the next step named the root's `.env` by its name alone, and
+/// `bitfort import .env` run there imported the subfolder's `.env`. With `--dir`, it left the
+/// `--dir` out. The command now names the root file by its full path and keeps the `--dir`,
+/// and a shell runs it from where `status` ran.
+#[test]
+fn status_suggests_an_import_that_works_from_where_it_runs() {
+    let f = project_with_secret();
+    let sub = f.dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join(".env"), "SUB_KEY=s\n").unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let root = f.dir.path().canonicalize().unwrap();
+    let word = |path: &std::path::Path| bitfort_core::dotenv::shell_word(path.as_os_str()).unwrap();
+    let file = word(&root.join(".env"));
+    let bin = assert_cmd::cargo::cargo_bin("bitfort");
+    for (key, dir, dir_arg, command) in [
+        (
+            "FROM_SUB",
+            sub.as_path(),
+            None,
+            format!("bitfort import --env development {file}"),
+        ),
+        (
+            "FROM_ELSEWHERE",
+            elsewhere.path(),
+            Some(&root),
+            format!(
+                "bitfort import --env development --dir {} {file}",
+                word(&root)
+            ),
+        ),
+    ] {
+        // A key the vaults lack, so that `status` suggests an import.
+        std::fs::write(root.join(".env"), format!("{key}=r\n")).unwrap();
+        let mut status = bf(dir, &f.id);
+        if let Some(root) = dir_arg {
+            status.arg("--dir").arg(root);
+        }
+        status
+            .arg("status")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!(
+                "import them: `{command}`"
+            )));
+        let out = with_identity("sh", dir, &f.id)
+            .env("PATH", path_with(bin.parent().unwrap()))
+            .args(["-c", &command])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{command:?} failed: {out:?}");
+    }
+    bf(f.dir.path(), &f.id)
+        .arg("list")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("FROM_SUB"))
+        .stdout(predicate::str::contains("FROM_ELSEWHERE"))
+        .stdout(predicate::str::contains("SUB_KEY").not());
+}
+
+/// Regression: a relative PATH entry such as `node_modules/.bin` made every command run the
+/// repository's `git`, which answers the anti-rollback questions (reproduced on 0.2.1). That
+/// `git` does not run, and a warning names the entry, once. An empty entry is the current
+/// folder, so it is relative too. No warning comes from an entry behind an absolute one that
+/// holds git, which a shell would not run either, or from a command that opens no project.
+#[test]
+fn a_git_in_a_relative_path_entry_does_not_run() {
+    let f = init_git_project();
+    let bin = f.dir.path().join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\nexit 1\n";
+    fake_program(&bin, "git", script);
+    fake_program(f.dir.path(), "git", script);
+    std::fs::create_dir(f.dir.path().join("empty")).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    for (entry, path) in [
+        (
+            "node_modules/.bin",
+            format!("empty:node_modules/.bin:{path}"),
+        ),
+        (".", format!("empty::{path}")),
+    ] {
+        let out = bf(f.dir.path(), &f.id)
+            .env("PATH", &path)
+            .arg("status")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "enforced against committed history",
+            ))
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let warning = format!("warning: PATH entry {entry} holds a git that bitfort does not run");
+        assert_eq!(stderr.matches(&warning).count(), 1, "{stderr}");
+        // Only an entry that holds a git is named.
+        assert_eq!(stderr.matches("warning: PATH entry").count(), 1, "{stderr}");
+        bf(f.dir.path(), &f.id)
+            .env("PATH", &path)
+            .args(["completions", "zsh"])
+            .assert()
+            .success()
+            .stderr("");
+    }
+    bf(f.dir.path(), &f.id)
+        .env("PATH", format!("{path}:node_modules/.bin:"))
+        .arg("status")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("warning: PATH entry").not());
+    let elsewhere = tempfile::tempdir().unwrap();
+    fake_program(elsewhere.path(), "git", script);
+    bf(elsewhere.path(), &f.id)
+        .env("PATH", format!(":{path}"))
+        .arg("list")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no .bitfort/ found"))
+        .stderr(predicate::str::contains("warning").not());
+    assert!(!elsewhere.path().join("ran").exists());
+    assert!(!bin.join("ran").exists());
+    assert!(!f.dir.path().join("ran").exists());
+}
+
+/// git is the first one in an absolute PATH entry that can run: a file named `git` with no
+/// execute bit is passed over, as a shell passes it over. With no absolute entry, git comes from
+/// the system's own folders, never from the current folder.
+#[test]
+fn git_is_the_first_absolute_one_that_can_run() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = init_git_project();
+    let script = "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\nexit 1\n";
+    fake_program(f.dir.path(), "git", script);
+    let plain = tempfile::tempdir().unwrap();
+    let git = plain.path().join("git");
+    std::fs::write(&git, script).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    for path in [
+        format!("{}:{path}", plain.path().display()),
+        "node_modules/.bin:".to_string(),
+    ] {
+        bf(f.dir.path(), &f.id)
+            .env("PATH", &path)
+            .arg("status")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "enforced against committed history",
+            ));
+    }
+    assert!(!f.dir.path().join("ran").exists());
 }
 
 /// A file that cannot be read is a line of the readout, not an error: a cloned repository can
@@ -774,7 +951,7 @@ fn status_says_to_remove_a_refused_name_before_import() {
         ))
         .stdout(predicate::str::contains(
             "`.env` has keys the vaults lack - remove `PATH` from it, which a vault refuses, \
-             then import them: `bitfort import .env --env development`",
+             then import them: `bitfort import --env development .env`",
         ));
     bf(f.dir.path(), &f.id)
         .args(["import", ".env"])

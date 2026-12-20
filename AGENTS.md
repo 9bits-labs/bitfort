@@ -131,7 +131,9 @@ Load-bearing. A change that breaks one is a regression even if tests pass. Detai
    Revocation depends on this. The roster **chain** lives in `chain.json` in the tree, not in
    git history, so verification works in a shallow clone and outside a repository; git is the
    anti-rollback witness only, and where it cannot serve as one that must be reported, never
-   folded into a zero.
+   folded into a zero. The witness `git` comes from an absolute `PATH` entry only
+   (`crates/core/src/search_path.rs`): a relative entry such as `node_modules/.bin` is a folder
+   of the repository, which would then choose the `git` that answers.
 4. **Deterministic signing bytes.** Roster and vault signatures are over RFC 8785 JCS with a
    per-payload domain tag, never ad-hoc key sorting - a byte-for-byte mismatch silently breaks
    verification. A signed field is never conditionally serialized: presence must not depend on

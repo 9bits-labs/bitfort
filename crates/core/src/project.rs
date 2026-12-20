@@ -140,6 +140,9 @@ const ROSTER_FILE: &str = "keys.json";
 const CHAIN_FILE: &str = "chain.json";
 const VAULT_FILE: &str = "vault.enc";
 const SCAN_IGNORE_FILE: &str = "scan-ignore";
+/// The dotenv names that git must ignore in the project root whether a file has the name or
+/// not: the ones a project starts with.
+const DOTENV_PROBES: [&str; 2] = [".env", ".env.local"];
 
 /// The instructions `init` gives coding agents, between two markers so a later command can
 /// find the block and replace it (docs/SPEC.md §7.2).
@@ -262,15 +265,19 @@ type AgentRead = std::result::Result<Option<String>, &'static str>;
 
 /// Read the file at `path` for [`put_agent_block`], through a link. Anything but a regular
 /// file is refused before it is opened: a FIFO would wait for a writer, and a device such as
-/// `/dev/zero` would never end. A link to a missing file reads as no file.
+/// `/dev/zero` would never end. A file such as `/proc/self/pagemap`, which procfs calls regular,
+/// is read up to [`FILE_LIMIT`]. A link to a missing file reads as no file.
 fn read_agent_file(path: &Path) -> AgentRead {
     match std::fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err("it could not be read"),
         Ok(meta) if !meta.is_file() => Err("it is not a regular file"),
-        Ok(_) => match std::fs::read_to_string(path) {
+        Ok(_) => match read_capped_text(path, FILE_LIMIT) {
             Ok(text) => Ok(Some(text)),
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err("it is not UTF-8 text"),
+            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                Err("it is larger than 16 MiB")
+            }
             Err(_) => Err("it could not be read"),
         },
     }
@@ -514,28 +521,56 @@ fn signed_name(path: &[u8]) -> Option<(String, &'static str)> {
 /// config of a few hundred, and a list of names to skip is not much longer.
 const TEXT_LIMIT: u64 = 64 * 1024;
 
-/// The text of the `config.toml` or `scan-ignore` at `path`, through a link (a `scan-ignore`
-/// that is one is refused before this reads it). Anything but a regular file, and a file larger than [`TEXT_LIMIT`], is an error before more is read: a FIFO
-/// would wait for a writer, a device such as `/dev/zero` or a file such as `/proc/self/pagemap`
-/// would not end, and a large file would slow every command. The size is checked before the
-/// text: the limit can fall inside a character.
-fn read_small_text(path: &Path) -> std::io::Result<String> {
+/// The most bytes of a `.env*` file, an `AGENTS.md` or a `CLAUDE.md` that bitfort reads. A vault
+/// value can be 512 KiB, so a dotenv file holds many such values before it reaches this.
+pub const FILE_LIMIT: u64 = 16 * MIB;
+const MIB: u64 = 1024 * 1024;
+// [`read_agent_file`] gives the limit in words, as [`read_capped`] does.
+const _: () = assert!(FILE_LIMIT == 16 * MIB);
+
+/// The bytes of the file at `path`, through a link, when it holds at most `limit`; a larger file
+/// is an error ([`std::io::ErrorKind::FileTooLarge`]) before more is read. A link that a
+/// repository commits can name a file that does not end, such as `/proc/self/pagemap` on Linux,
+/// and procfs gives its size as 0, so only the bytes read count. Any kind of file is read, a
+/// pipe included: a caller that must not wait for a writer refuses anything but a regular file
+/// first.
+pub fn read_capped(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_file() {
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata().map_or(0, |meta| meta.len().min(limit));
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        let size = if limit.is_multiple_of(MIB) {
+            format!("{} MiB", limit / MIB)
+        } else {
+            format!("{limit} bytes")
+        };
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("it is larger than {size}"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// [`read_capped`] as UTF-8 text. The size is checked before the text: the limit can fall
+/// inside a character.
+pub fn read_capped_text(path: &Path, limit: u64) -> std::io::Result<String> {
+    String::from_utf8(read_capped(path, limit)?)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "it is not UTF-8 text"))
+}
+
+/// The text of the `config.toml` or `scan-ignore` at `path`, through a link (a `scan-ignore`
+/// that is one is refused before this reads it). Anything but a regular file, and a file larger
+/// than [`TEXT_LIMIT`], is an error before more is read: a FIFO would wait for a writer, a device
+/// such as `/dev/zero` or a file such as `/proc/self/pagemap` would not end, and a large file
+/// would slow every command.
+fn read_small_text(path: &Path) -> std::io::Result<String> {
+    if !std::fs::metadata(path)?.is_file() {
         return Err(std::io::Error::other("it is not a regular file"));
     }
-    let mut bytes = Vec::with_capacity(meta.len().min(TEXT_LIMIT) as usize);
-    std::fs::File::open(path)?
-        .take(TEXT_LIMIT + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > TEXT_LIMIT {
-        return Err(std::io::Error::other(format!(
-            "it is larger than {TEXT_LIMIT} bytes"
-        )));
-    }
-    String::from_utf8(bytes)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "it is not UTF-8 text"))
+    read_capped_text(path, TEXT_LIMIT)
 }
 
 /// Whether a tracked path names a `config.toml` directly in a `.bitfort` folder, each name
@@ -748,7 +783,14 @@ impl Project {
                 )))
             }
         };
-        if Self::ignores_dotenv(&existing) {
+        // The line alone does not make git ignore `.env`: a later `!.env` undoes it, and git
+        // skips a `.gitignore` over 100 MiB. In a git work tree git also has to agree, and a
+        // `.env*` added last wins over the rules before it. Outside one, the line is all there is.
+        if Self::ignores_dotenv(&existing)
+            && self
+                .dotenv_not_ignored(&[])?
+                .is_none_or(|names| names.is_empty())
+        {
             return Ok(());
         }
         let mut content = existing;
@@ -798,12 +840,42 @@ impl Project {
         done
     }
 
-    /// Whether the repo-root `.gitignore` already ignores `.env*` - the read-only
-    /// counterpart to [`Self::ensure_dotenv_gitignored`], used by `status` reporting
-    /// (invariant 1: a plaintext dotenv must stay uncommittable).
-    pub fn is_dotenv_gitignored(&self) -> bool {
-        self.read_gitignore()
-            .is_ok_and(|text| Self::ignores_dotenv(&text))
+    /// The dotenv names in the project root that git does not ignore, for `status` and `init`
+    /// (invariant 1: a plaintext dotenv must stay uncommittable): `.env`, `.env.local` and each of `files`
+    /// that is not a template, whether it exists or not. `None` outside a git work tree, where
+    /// nothing commits a file.
+    ///
+    /// Git answers, from the top of the work tree ([`git::ignored_by_rules`]): a rule can be in
+    /// any `.gitignore` above the file, in `.git/info/exclude` or in `core.excludesFile`, a
+    /// later `!` rule undoes an earlier one, and git skips a `.gitignore` over 100 MiB. The
+    /// rules alone decide, so a tracked file the rules match counts as ignored: `status`
+    /// reports it as tracked.
+    pub fn dotenv_not_ignored(&self, files: &[DotenvFile]) -> Result<Option<Vec<OsString>>> {
+        let Some(root) = self.git_root()? else {
+            return Ok(None);
+        };
+        // The files are the entries of one folder, so only a probe can repeat a name.
+        let mut names: Vec<OsString> = DOTENV_PROBES.map(OsString::from).to_vec();
+        for file in files.iter().filter(|file| !file.template) {
+            let name = file.path.file_name().unwrap_or_default();
+            if !DOTENV_PROBES.iter().any(|probe| name == *probe) {
+                names.push(name.to_os_string());
+            }
+        }
+        let prefix = self.prefix_in(&root)?;
+        let paths: Vec<Vec<u8>> = names
+            .iter()
+            .map(|name| [prefix.as_bytes(), name.as_encoded_bytes()].concat())
+            .collect();
+        let ignored: HashSet<Vec<u8>> = git::ignored_by_rules(&root, &paths)?.into_iter().collect();
+        Ok(Some(
+            names
+                .into_iter()
+                .zip(paths)
+                .filter(|(_, path)| !ignored.contains(path))
+                .map(|(name, _)| name)
+                .collect(),
+        ))
     }
 
     fn gitignore_path(&self) -> PathBuf {
@@ -861,10 +933,7 @@ impl Project {
         // the root and the project folder.
         let (tracked, depth) = match self.git_root()? {
             Some(root) if !paths.is_empty() => {
-                let mut prefix = relativize_under_root(&root, &self.root)?;
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
+                let prefix = self.prefix_in(&root)?;
                 // Literal up to the project folder, so a folder name holding a glob character
                 // matches only itself; `*` in glob magic stops at a `/`.
                 let mut escaped = String::new();
@@ -909,6 +978,16 @@ impl Project {
                 }
             })
             .collect())
+    }
+
+    /// The project folder as a path from `root`, the top of its work tree, with a `/` after
+    /// it, or empty when the two are one folder: what goes before a name in the folder.
+    fn prefix_in(&self, root: &Path) -> Result<String> {
+        let mut prefix = relativize_under_root(root, &self.root)?;
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        Ok(prefix)
     }
 
     /// The directory containing `.bitfort/`.
@@ -1439,6 +1518,9 @@ impl Project {
     /// is left alone, and errs outside a git work tree.
     pub fn commit_init(&self, message: &str, agent_files: &[AgentFile]) -> Result<()> {
         let root = self.require_git_root("committing the project")?;
+        // `init` asks git only where a repository exists already. The wizard makes one after
+        // it, so git is asked again before the `.gitignore` is committed.
+        self.ensure_dotenv_gitignored()?;
         let mut rels = [self.bitfort_dir(), self.gitignore_path()]
             .iter()
             .map(|t| relativize_under_root(&root, t))
@@ -2548,6 +2630,54 @@ mod tests {
         assert_eq!(read_agent_file(&claude), Err("it is not a regular file"));
         let done = at(dir.path()).write_agent_instructions();
         assert_eq!(done[1], AgentFile::Skipped(claude, "it is a link"));
+    }
+
+    /// A file of `len` bytes at `path`, written as a hole: no bytes reach the disk.
+    fn sparse(path: &Path, len: u64) {
+        std::fs::File::create(path).unwrap().set_len(len).unwrap();
+    }
+
+    /// Found in review for 0.2.1: on Linux a `CLAUDE.md` that links to `/proc/self/pagemap`,
+    /// which procfs calls a regular file and which does not end, made `init` read until it ran
+    /// out of memory. An agent file is read up to [`FILE_LIMIT`].
+    #[test]
+    fn an_agent_file_larger_than_the_limit_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("CLAUDE.md");
+        sparse(&claude, FILE_LIMIT + 1);
+        assert_eq!(read_agent_file(&claude), Err("it is larger than 16 MiB"));
+        sparse(&claude, FILE_LIMIT);
+        assert!(read_agent_file(&claude).is_ok());
+    }
+
+    /// The limit holds where the size says nothing: a device, a pipe, and on Linux
+    /// `/proc/self/pagemap`, whose size procfs gives as 0. A pipe is read to its end.
+    #[test]
+    fn read_capped_stops_at_the_limit_whatever_the_size_says() {
+        let err = read_capped(Path::new("/dev/zero"), 1024).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::FileTooLarge, "{err}");
+        assert!(err.to_string().contains("larger than 1024 bytes"), "{err}");
+        // A limit of whole MiB is given in MiB, as `FILE_LIMIT` is.
+        let err = read_capped(Path::new("/dev/zero"), 1024 * 1024).unwrap_err();
+        assert!(err.to_string().contains("larger than 1 MiB"), "{err}");
+        // procfs refuses a read whose length is not a multiple of 8, which the limit asks for
+        // at its end, so that read ends with an error rather than at the limit.
+        #[cfg(target_os = "linux")]
+        assert!(read_capped(Path::new("/proc/self/pagemap"), 1024).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || std::fs::write(fifo, "A=1\n").unwrap())
+        };
+        assert_eq!(read_capped(&fifo, 1024).unwrap(), b"A=1\n");
+        writer.join().unwrap();
     }
 
     /// A silently dropped component would send `git log` at a different path, and a path with
@@ -4299,6 +4429,24 @@ mod tests {
         assert_eq!(verified.guard, RollbackGuard::Enforced { highest: 1 });
     }
 
+    /// Found in review: `init` asks git only where a repository exists, and the wizard makes
+    /// one after it, so a `!.env` in the user's `.gitignore` was committed as it was.
+    #[test]
+    fn commit_init_adds_the_dotenv_rule_where_git_does_not_ignore_dotenv() {
+        let (dir, project, _id) = init_project();
+        let gitignore = project.gitignore_path();
+        std::fs::write(&gitignore, ".env*\n!.env\n").unwrap();
+        project.init_git().unwrap();
+        run_git(dir.path(), &["config", "user.email", "t@e.com"]);
+        run_git(dir.path(), &["config", "user.name", "t"]);
+        project.commit_init("init", &[]).unwrap();
+        assert_eq!(
+            run_git(dir.path(), &["show", "HEAD:.gitignore"]),
+            ".env*\n!.env\n.env*\n"
+        );
+        assert_eq!(not_ignored(&project, &[]), Some(vec![]));
+    }
+
     #[test]
     fn commit_init_commits_the_project_its_gitignore_and_the_created_files_only() {
         // The `init` wizard's path, which only a terminal reaches in the CLI tests.
@@ -4438,6 +4586,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".env"), "A=1\n").unwrap();
         assert!(!at(dir.path()).dotenv_files().unwrap()[0].tracked);
+    }
+
+    /// Found by mutation testing: with no dotenv file there is nothing to ask git about, so
+    /// `dotenv_files` does not read the index.
+    #[test]
+    fn dotenv_files_do_not_read_the_index_when_there_is_no_dotenv_file() {
+        let (repo, project) = project_in_repo("app");
+        std::fs::write(repo.path().join(".git/index"), "not an index").unwrap();
+        assert!(project.dotenv_files().unwrap().is_empty());
+        std::fs::write(project.root().join(".env"), "A=1\n").unwrap();
+        assert!(
+            project.dotenv_files().is_err(),
+            "the index is read for a dotenv file"
+        );
     }
 
     #[test]
@@ -4830,12 +4992,105 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), ".env*\n");
     }
 
+    /// The names [`Project::dotenv_not_ignored`] reports, as text.
+    fn not_ignored(project: &Project, files: &[DotenvFile]) -> Option<Vec<String>> {
+        project.dotenv_not_ignored(files).unwrap().map(|names| {
+            names
+                .into_iter()
+                .map(|name| name.into_string().unwrap())
+                .collect()
+        })
+    }
+
+    /// Found in review for 0.2.1: `status` matched the text `.env*` in the project's
+    /// `.gitignore` and did not ask git. It said `.env` was ignored where git commits it, and
+    /// warned where a rule elsewhere ignores it.
     #[test]
-    fn is_dotenv_gitignored_reflects_gitignore() {
-        let (_dir, project, _id) = init_project();
-        assert!(project.is_dotenv_gitignored());
-        std::fs::remove_file(project.root().join(".gitignore")).unwrap();
-        assert!(!project.is_dotenv_gitignored());
+    fn dotenv_not_ignored_is_what_git_says() {
+        let (repo, project) = project_in_repo("app");
+        let gitignore = project.gitignore_path();
+        let both = Some(vec![".env".to_string(), ".env.local".to_string()]);
+        assert_eq!(not_ignored(&project, &[]), Some(vec![]));
+
+        // Git commits these, and the text matcher said ignored.
+        std::fs::write(&gitignore, ".env*\n!.env\n").unwrap();
+        assert_eq!(not_ignored(&project, &[]), Some(vec![".env".into()]));
+        std::fs::write(&gitignore, " .env*\n").unwrap();
+        assert_eq!(not_ignored(&project, &[]), both);
+        // Git does not follow a `.gitignore` that is a link.
+        let elsewhere = repo.path().join("rules");
+        std::fs::write(&elsewhere, ".env*\n").unwrap();
+        std::fs::remove_file(&gitignore).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &gitignore).unwrap();
+        assert_eq!(not_ignored(&project, &[]), both);
+        std::fs::remove_file(&gitignore).unwrap();
+
+        // Git ignores these, and the text matcher warned.
+        for (file, rule) in [
+            (gitignore.clone(), "/.env*\n"),
+            (gitignore.clone(), ".env\n.env.*\n"),
+            (repo.path().join(".gitignore"), ".env*\n"),
+            (repo.path().join(".git/info/exclude"), ".env*\n"),
+        ] {
+            std::fs::write(&file, rule).unwrap();
+            assert_eq!(
+                not_ignored(&project, &[]),
+                Some(vec![]),
+                "{rule:?} in {file:?}"
+            );
+            std::fs::remove_file(&file).unwrap();
+        }
+
+        // Each file that is not a template is asked too, and a tracked one by the rules alone.
+        std::fs::write(&gitignore, ".env\n.env.local\n").unwrap();
+        let file = |name: &str| DotenvFile {
+            path: project.root().join(name),
+            tracked: false,
+            template: dotenv::is_template(name.as_bytes()),
+        };
+        assert_eq!(
+            not_ignored(&project, &[file(".env.example"), file(".env.production")]),
+            Some(vec![".env.production".into()])
+        );
+        std::fs::write(project.root().join(".env"), "A=1\n").unwrap();
+        run_git(repo.path(), &["add", "-f", "app/.env"]);
+        assert_eq!(not_ignored(&project, &[file(".env")]), Some(vec![]));
+
+        // Outside a git work tree nothing commits a file.
+        let (_dir, outside, _id) = init_project();
+        assert_eq!(not_ignored(&outside, &[]), None);
+    }
+
+    /// `init` adds `.env*` where git still does not ignore `.env` or `.env.local`, and the line
+    /// added last wins over a `!.env` before it.
+    #[test]
+    fn ensure_dotenv_gitignored_adds_the_rule_where_git_does_not_ignore_dotenv() {
+        let (_repo, project) = project_in_repo("");
+        let gitignore = project.gitignore_path();
+        for before in [".env*\n!.env\n", " .env*\n.env*\n!.env.local\n"] {
+            std::fs::write(&gitignore, before).unwrap();
+            project.ensure_dotenv_gitignored().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&gitignore).unwrap(),
+                format!("{before}.env*\n")
+            );
+            assert_eq!(not_ignored(&project, &[]), Some(vec![]));
+        }
+
+        // Where git agrees, or outside a git work tree, the line is enough.
+        std::fs::write(&gitignore, "target/\n.env*\n").unwrap();
+        project.ensure_dotenv_gitignored().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&gitignore).unwrap(),
+            "target/\n.env*\n"
+        );
+        let (_dir, outside, _id) = init_project();
+        std::fs::write(outside.gitignore_path(), ".env*\n!.env\n").unwrap();
+        outside.ensure_dotenv_gitignored().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(outside.gitignore_path()).unwrap(),
+            ".env*\n!.env\n"
+        );
     }
 
     #[test]
@@ -4858,16 +5113,15 @@ mod tests {
     #[test]
     fn a_gitignore_that_is_a_link_is_not_followed() {
         // Found in review for 0.2.1, older than it. Git does not follow a `.gitignore` that is a
-        // link, so `.env*` in the file it leads to ignores nothing, and `status` said it did.
-        // Committed as a link to a pipe, it made `status` and `init` wait forever. A link is
-        // refused before it is opened, whatever it leads to.
+        // link, so `.env*` in the file it leads to ignores nothing. Committed as a link to a
+        // pipe, it made `status` and `init` wait forever. A link is refused before it is
+        // opened, whatever it leads to.
         let (_dir, project, _id) = init_project();
         let gitignore = project.gitignore_path();
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().join("gitignore");
         std::fs::rename(&gitignore, &target).unwrap();
         std::os::unix::fs::symlink(&target, &gitignore).unwrap();
-        assert!(!project.is_dotenv_gitignored());
         let err = project.ensure_dotenv_gitignored().unwrap_err();
         assert!(err.to_string().contains("symbolic link"), "{err}");
         assert!(gitignore.is_symlink(), "the link was replaced");

@@ -12,6 +12,7 @@ use bitfort_core::Identity;
 use common::{
     bf, exit_within, fake_program, git, git_command, git_commit_all, init_git_project,
     init_project, invite_for, mkfifo, open_pty, path_with, project, raw_bf, read_until, real_git,
+    sparse,
 };
 use predicates::prelude::*;
 
@@ -181,6 +182,24 @@ fn a_failed_init_leaves_nothing_behind_to_retry_against() {
     assert!(gitignore.contains(".env*"));
 }
 
+/// Found in review for 0.2.1: `init` added `.env*` only when the `.gitignore` text did not hold
+/// the line, so a later `!.env` left `.env` committable. Git answers now, and the line added
+/// last wins.
+#[test]
+fn init_adds_the_dotenv_rule_where_git_does_not_ignore_dotenv() {
+    let id = Identity::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    fs::write(dir.path().join(".gitignore"), ".env*\n!.env\n").unwrap();
+
+    bf(dir.path(), &id).arg("init").assert().success();
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+        ".env*\n!.env\n.env*\n"
+    );
+    git(dir.path(), &["check-ignore", "-q", ".env"]);
+}
+
 #[test]
 fn discover_error_hints_init_only_when_the_dir_exists() {
     // In a real directory with no project, the error carries the actionable `bitfort init`
@@ -313,6 +332,45 @@ fn import_delete_source_removes_the_file() {
         .assert()
         .success();
     assert!(!src.exists());
+}
+
+/// Found in review for 0.2.1: on Linux a `.env` that links to `/proc/self/pagemap`, which procfs
+/// calls a regular file and which does not end, made `import` read until it ran out of memory.
+/// A file is read up to a limit; a pipe, such as `<(command)`, is still read to its end.
+#[test]
+fn import_reads_a_file_up_to_a_limit_and_a_pipe_to_its_end() {
+    let f = init_project();
+    let dir = f.dir.path();
+    let large = dir.join("large.env");
+    sparse(&large, bitfort_core::project::FILE_LIMIT + 1);
+    bf(dir, &f.id)
+        .arg("import")
+        .arg(&large)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("larger than"));
+    // procfs refuses a read whose length is not a multiple of 8, which the limit asks for at its
+    // end, so that read ends with an error rather than at the limit.
+    if cfg!(target_os = "linux") {
+        std::os::unix::fs::symlink("/proc/self/pagemap", dir.join(".env")).unwrap();
+        bf(dir, &f.id)
+            .args(["import", ".env"])
+            .timeout(Duration::from_secs(30))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("cannot read .env"));
+    }
+
+    bf(dir, &f.id)
+        .args(["import", "/dev/stdin"])
+        .write_stdin("API_KEY=from-a-pipe\n")
+        .assert()
+        .success();
+    bf(dir, &f.id)
+        .args(["run", "--", "printenv", "API_KEY"])
+        .assert()
+        .success()
+        .stdout("from-a-pipe\n");
 }
 
 #[test]

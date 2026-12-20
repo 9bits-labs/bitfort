@@ -75,6 +75,11 @@ pub struct Fixture {
     pub id: Identity,
 }
 
+/// A file of `len` bytes at `path`, written as a hole: no bytes reach the disk.
+pub fn sparse(path: &Path, len: u64) {
+    std::fs::File::create(path).unwrap().set_len(len).unwrap();
+}
+
 /// A `bitfort` command rooted at `dir` with `id` supplied out-of-band as the identity.
 pub fn bf(dir: &Path, id: &Identity) -> Command {
     Command::from_std(raw_bf(dir, id))

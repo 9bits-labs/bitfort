@@ -6,6 +6,23 @@ into that version's GitHub release notes.
 
 ## Unreleased
 
+- `status` asks Git whether it ignores `.env`, `.env.local` and each other `.env*` file in the
+  project root, and names each one Git does not ignore. It read only the text of the root
+  `.gitignore`, so it said `.env` was ignored when a later `!.env` line, a space before `.env*`,
+  or a `.gitignore` over 100 MiB (Git skips such a file) let Git commit it. It also warned when a
+  rule elsewhere ignored `.env`: `/.env*`, a parent folder's `.gitignore`, `.git/info/exclude` or
+  `core.excludesFile`. Outside a Git repository it no longer checks; in `status --json`,
+  `dotenv_gitignored` is then null.
+- `init` also adds `.env*` to `.gitignore` when the file has the line but Git still does not
+  ignore `.env` or `.env.local`.
+- `status` marks each `.env*` file that Git tracks as a failure, whatever it holds, and says to
+  run `git rm --cached`. It marked only a file that held a vault value, so a committed `.env`
+  with other values showed as gitignored. A template such as `.env.example` is marked only when
+  it holds a vault value.
+- `status`, `init` and `import` read a `.env*` file, an `AGENTS.md` or a `CLAUDE.md` up to
+  16 MiB. On Linux, a repository could commit one of them as a link to `/proc/self/pagemap`,
+  which does not end, and the command read it until it ran out of memory. `status` now names
+  such a file as one it cannot read, `init` leaves it alone, and `import` stops.
 - The import command that `status` suggests now works from where `status` ran. From a subfolder
   it named the root `.env` by its name alone, so the command imported the subfolder's `.env`;
   with `--dir`, it left `--dir` out. It now names the file by its full path from anywhere but

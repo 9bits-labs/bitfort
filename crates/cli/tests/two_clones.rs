@@ -1,0 +1,345 @@
+//! Two developers share one project through a bare remote, each in a clone of their own, and
+//! move changes between them only with `git push` and `git pull`. A single repository cannot
+//! show these flows: a clone that has not pulled a change yet, a merge of the vaults two clones
+//! wrote, and a member removal that reaches the other clone only through git.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use bitfort_core::Identity;
+use common::{bf, git, git_command, git_commit_all, git_try, invite_for, project, vault_path};
+use predicates::prelude::*;
+use tempfile::TempDir;
+
+const ENV: &str = "development";
+
+/// A bare remote and two clones of it. ada made the project and added bob as a maintainer,
+/// so either one can change the roster; bob cloned after that push.
+struct Team {
+    _root: TempDir,
+    ada_dir: PathBuf,
+    bob_dir: PathBuf,
+    ada: Identity,
+    bob: Identity,
+}
+
+impl Team {
+    fn clones(&self) -> [(&Path, &Identity); 2] {
+        [(&self.ada_dir, &self.ada), (&self.bob_dir, &self.bob)]
+    }
+}
+
+fn team() -> Team {
+    let root = tempfile::tempdir().unwrap();
+    let ada = Identity::generate().unwrap();
+    let bob = Identity::generate().unwrap();
+    git(
+        root.path(),
+        &["init", "-q", "--bare", "-b", "main", "remote.git"],
+    );
+
+    let ada_dir = root.path().join("ada");
+    std::fs::create_dir(&ada_dir).unwrap();
+    git(&ada_dir, &["init", "-q", "-b", "main"]);
+    bf(&ada_dir, &ada).arg("init").assert().success();
+    bf(&ada_dir, &ada)
+        .args(["member", "add", "--maintainer", &invite_for(&bob, "bob")])
+        .assert()
+        .success();
+    git_commit_all(&ada_dir, "init, add bob");
+    git(&ada_dir, &["remote", "add", "origin", "../remote.git"]);
+    git(&ada_dir, &["push", "-q", "-u", "origin", "main"]);
+
+    git(root.path(), &["clone", "-q", "remote.git", "bob"]);
+    Team {
+        bob_dir: root.path().join("bob"),
+        _root: root,
+        ada_dir,
+        ada,
+        bob,
+    }
+}
+
+/// `git pull` with a merge, whatever `pull.rebase` or `pull.ff` the machine sets. False when it
+/// conflicts.
+fn pull(dir: &Path) -> bool {
+    git_try(dir, &["pull", "-q", "--no-rebase", "--ff", "--no-edit"])
+}
+
+fn push(dir: &Path) {
+    git(dir, &["push", "-q"]);
+}
+
+/// `id` sets `key=value` in the clone at `dir` and commits it.
+fn set_and_commit(dir: &Path, id: &Identity, key: &str, value: &str) {
+    bf(dir, id)
+        .args(["set", &format!("{key}={value}")])
+        .assert()
+        .success();
+    git_commit_all(dir, &format!("set {key}"));
+}
+
+/// `id` adds `who` as a member in the clone at `dir`, without a commit.
+fn add_member(dir: &Path, id: &Identity, who: &Identity, name: &str) {
+    bf(dir, id)
+        .args(["member", "add", &invite_for(who, name)])
+        .assert()
+        .success();
+}
+
+fn reads(dir: &Path, id: &Identity, key: &str, value: &str) {
+    bf(dir, id)
+        .args(["get", key])
+        .assert()
+        .success()
+        .stdout(format!("{value}\n"));
+}
+
+fn cannot_read(dir: &Path, id: &Identity, key: &str) {
+    bf(dir, id).args(["get", key]).assert().failure().stdout("");
+}
+
+fn members(dir: &Path, id: &Identity) -> String {
+    let out = bf(dir, id).args(["member", "list"]).assert().success();
+    String::from_utf8(out.get_output().stdout.clone()).unwrap()
+}
+
+/// The vault in each clone holds exactly `dotenv`, as `export` writes it.
+fn both_export(t: &Team, dotenv: &'static str) {
+    for (dir, id) in t.clones() {
+        bf(dir, id).arg("export").assert().success().stdout(dotenv);
+    }
+}
+
+/// Both clones hold the same commit, and the roster verifies there with anti-rollback enforced.
+fn both_verify(t: &Team) {
+    let head = |dir: &Path| {
+        git_command(dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout
+    };
+    assert_eq!(head(&t.ada_dir), head(&t.bob_dir));
+    for (dir, id) in t.clones() {
+        bf(dir, id).args(["verify", "--strict"]).assert().success();
+    }
+}
+
+#[test]
+fn a_change_pushed_from_one_clone_is_read_in_the_other() {
+    let t = team();
+    let (ada, bob) = (&t.ada_dir, &t.bob_dir);
+    let carol = Identity::generate().unwrap();
+
+    set_and_commit(ada, &t.ada, "FROM_ADA", "a");
+    push(ada);
+    assert!(pull(bob));
+    reads(bob, &t.bob, "FROM_ADA", "a");
+
+    // bob is a maintainer, so his clone changes the roster too.
+    add_member(bob, &t.bob, &carol, "carol");
+    set_and_commit(bob, &t.bob, "FROM_BOB", "b");
+    push(bob);
+    assert!(pull(ada));
+
+    assert!(members(ada, &t.ada).contains("carol"));
+    reads(ada, &t.ada, "FROM_BOB", "b");
+    reads(ada, &carol, "FROM_ADA", "a");
+    both_verify(&t);
+}
+
+#[test]
+fn a_member_removed_in_one_clone_loses_access_in_the_other_after_a_pull() {
+    let t = team();
+    let (ada, bob) = (&t.ada_dir, &t.bob_dir);
+    let carol = Identity::generate().unwrap();
+    add_member(ada, &t.ada, &carol, "carol");
+    set_and_commit(ada, &t.ada, "SHARED", "s");
+    push(ada);
+    assert!(pull(bob));
+    reads(bob, &carol, "SHARED", "s");
+
+    bf(ada, &t.ada)
+        .args(["member", "rm", "carol", "--yes"])
+        .assert()
+        .success();
+    git_commit_all(ada, "remove carol");
+    push(ada);
+
+    // A fetch moves `origin/HEAD` to the newer roster. Until bob merges it, his clone refuses
+    // the roster that still lists carol, so it cannot write a vault she can open.
+    git(bob, &["fetch", "-q"]);
+    for args in [["get", "SHARED"], ["set", "NEW=n"]] {
+        bf(bob, &t.bob)
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("downgrade rejected"));
+    }
+
+    assert!(pull(bob));
+    assert!(!members(bob, &t.bob).contains("carol"));
+    cannot_read(bob, &carol, "SHARED");
+    reads(bob, &t.bob, "SHARED", "s");
+    both_verify(&t);
+}
+
+#[test]
+fn a_set_written_before_a_pulled_removal_is_refused_and_done_again() {
+    let t = team();
+    let (ada, bob) = (&t.ada_dir, &t.bob_dir);
+    let carol = Identity::generate().unwrap();
+    add_member(ada, &t.ada, &carol, "carol");
+    git_commit_all(ada, "add carol");
+    push(ada);
+    assert!(pull(bob));
+
+    bf(ada, &t.ada)
+        .args(["member", "rm", "carol", "--yes"])
+        .assert()
+        .success();
+    git_commit_all(ada, "remove carol");
+    push(ada);
+
+    // bob has not pulled the removal, so his vault is encrypted to carol too.
+    set_and_commit(bob, &t.bob, "LATE", "l");
+    assert!(
+        !git_try(bob, &["push", "-q"]),
+        "the remote moved on, so the push is refused"
+    );
+    assert!(!pull(bob), "both sides re-encrypted the vault");
+
+    // Merging bob's side would carry a vault written for the roster that still lists carol.
+    bf(bob, &t.bob)
+        .arg("resolve")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("predates a membership change"));
+
+    // The way out: take the vault written for the current roster and set the value again.
+    let vault = vault_path(bob, ENV);
+    git(
+        bob,
+        &["checkout", "--theirs", "--", vault.to_str().unwrap()],
+    );
+    set_and_commit(bob, &t.bob, "LATE", "l");
+    push(bob);
+    assert!(pull(ada));
+
+    cannot_read(bob, &carol, "LATE");
+    reads(ada, &t.ada, "LATE", "l");
+    both_verify(&t);
+}
+
+#[test]
+fn sets_of_different_keys_in_both_clones_merge_after_a_pull() {
+    let t = team();
+    let (ada, bob) = (&t.ada_dir, &t.bob_dir);
+    set_and_commit(ada, &t.ada, "FROM_ADA", "a");
+    push(ada);
+    set_and_commit(bob, &t.bob, "FROM_BOB", "b");
+
+    assert!(!pull(bob), "both sides changed the vault");
+    bf(bob, &t.bob).arg("resolve").assert().success();
+    git_commit_all(bob, "merge");
+    push(bob);
+    assert!(pull(ada));
+
+    both_export(&t, "FROM_ADA=a\nFROM_BOB=b\n");
+    both_verify(&t);
+}
+
+#[test]
+fn sets_of_different_keys_in_both_clones_merge_in_a_rebase() {
+    // `pull --rebase` replays bob's commit on top of ada's, so git's "ours" is ada's side and
+    // "theirs" is bob's: the reverse of a merge.
+    let t = team();
+    let (ada, bob) = (&t.ada_dir, &t.bob_dir);
+    set_and_commit(ada, &t.ada, "FROM_ADA", "a");
+    push(ada);
+    set_and_commit(bob, &t.bob, "FROM_BOB", "b");
+
+    assert!(!git_try(bob, &["pull", "-q", "--rebase"]));
+    bf(bob, &t.bob).arg("resolve").assert().success();
+    git(bob, &["add", "-A"]);
+    git(bob, &["-c", "core.editor=true", "rebase", "--continue"]);
+    push(bob);
+    assert!(pull(ada));
+
+    both_export(&t, "FROM_ADA=a\nFROM_BOB=b\n");
+    both_verify(&t);
+}
+
+#[test]
+fn the_same_key_set_in_both_clones_waits_for_a_choice() {
+    let t = team();
+    let (ada, bob) = (&t.ada_dir, &t.bob_dir);
+    set_and_commit(ada, &t.ada, "API_KEY", "from-ada");
+    push(ada);
+    set_and_commit(bob, &t.bob, "API_KEY", "from-bob");
+    assert!(!pull(bob));
+
+    bf(bob, &t.bob).arg("resolve").assert().failure().stderr(
+        predicate::str::contains("API_KEY")
+            .and(predicate::str::contains("from-").not())
+            .and(predicate::str::contains("--theirs")),
+    );
+    // In a merge, "theirs" is the side pulled in: ada's.
+    bf(bob, &t.bob)
+        .args(["resolve", "--theirs"])
+        .assert()
+        .success();
+    git_commit_all(bob, "merge");
+    push(bob);
+    assert!(pull(ada));
+
+    both_export(&t, "API_KEY=from-ada\n");
+    both_verify(&t);
+}
+
+#[test]
+fn member_adds_in_both_clones_collide_and_one_is_done_again() {
+    // Both clones sign a roster at the same version. Only one of them can stay: the clone that
+    // pulls second takes the other's roster and vault, then adds its member again at the next
+    // version.
+    let t = team();
+    let (ada, bob) = (&t.ada_dir, &t.bob_dir);
+    let carol = Identity::generate().unwrap();
+    let dan = Identity::generate().unwrap();
+    set_and_commit(ada, &t.ada, "SHARED", "s");
+    push(ada);
+    assert!(pull(bob));
+
+    add_member(ada, &t.ada, &carol, "carol");
+    git_commit_all(ada, "add carol");
+    push(ada);
+    add_member(bob, &t.bob, &dan, "dan");
+    git_commit_all(bob, "add dan");
+
+    assert!(!pull(bob), "both sides signed a new roster");
+    bf(bob, &t.bob).arg("verify").assert().failure();
+
+    let (keys, vault) = (project(bob).roster_path(ENV), vault_path(bob, ENV));
+    git(
+        bob,
+        &[
+            "checkout",
+            "--theirs",
+            "--",
+            keys.to_str().unwrap(),
+            vault.to_str().unwrap(),
+        ],
+    );
+    add_member(bob, &t.bob, &dan, "dan");
+    git_commit_all(bob, "merge, add dan again");
+    push(bob);
+    assert!(pull(ada));
+
+    let list = members(ada, &t.ada);
+    assert!(list.contains("carol") && list.contains("dan"), "{list}");
+    reads(ada, &carol, "SHARED", "s");
+    reads(ada, &dan, "SHARED", "s");
+    both_verify(&t);
+}

@@ -1,0 +1,15 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+{
+  "environments": [
+    {
+      "default": true,
+      "member_count": 2,
+      "name": "development",
+      "rollback_enforced": true,
+      "roster_version": 2,
+      "verified": true
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+schema_version = 1
+project_id = "[project id]"
+default_env = "development"
+environments = ["development"]
+trust_anchor_fingerprint = "bf1:b2ef9d3c874d8377"

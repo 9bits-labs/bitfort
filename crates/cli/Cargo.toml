@@ -38,6 +38,7 @@ libc = "0.2.186"
 
 [dev-dependencies]
 assert_cmd = "2.2.2"
+insta = { version = "1.49.0", default-features = false, features = ["filters"] }
 predicates = "3.1.4"
 proptest = "1.11.0"
 tempfile = "3.27.0"

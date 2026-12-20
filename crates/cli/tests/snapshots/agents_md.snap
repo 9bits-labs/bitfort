@@ -1,0 +1,21 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+<!-- bitfort:start -->
+## Secrets (BitFort)
+
+This project keeps its secrets encrypted in `.bitfort/`.
+There is no `.env` file to read, and you must not create one.
+
+- Run a command that needs secrets through BitFort:
+  `bitfort run -- npm test`. Add `--redact` when you read
+  the output; each value then shows as `[REDACTED:KEY]`.
+- `bitfort list` shows the secret names. Do not print a
+  value (`bitfort get`, `bitfort export`) unless the
+  user asks for it.
+- Never write a secret value into a file, a commit or a
+  log. To add or change a secret, ask the user to run
+  `bitfort set KEY`.
+- Before a commit, `bitfort scan --staged` finds a
+  secret value in the staged files.
+<!-- bitfort:end -->

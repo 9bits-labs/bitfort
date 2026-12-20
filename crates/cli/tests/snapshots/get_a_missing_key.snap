@@ -1,0 +1,8 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort get MISSING
+--- stdout
+--- stderr
+x no secret named `MISSING` in 'development'
+--- exit 1

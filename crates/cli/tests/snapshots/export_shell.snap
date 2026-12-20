@@ -1,0 +1,10 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort export --format shell
+--- stdout
+export API_KEY='k1'
+export DATABASE_URL='postgres://localhost/app'
+--- stderr
+warning: exposing 2 plaintext secret(s) from 'development'
+--- exit 0

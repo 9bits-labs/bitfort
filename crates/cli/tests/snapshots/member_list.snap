@@ -1,0 +1,9 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort member list
+--- stdout
+bf1:1d64c3431ab76747  maintainer  ada
+bf1:e797a51c51c847d2  member      bob
+--- stderr
+--- exit 0

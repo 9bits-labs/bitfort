@@ -10,3 +10,6 @@
 # Personal agent instructions, never committed.
 CLAUDE.local.md
 /mutants.out*
+
+# insta writes the new value of a failed snapshot next to it for review; never committed.
+*.snap.new

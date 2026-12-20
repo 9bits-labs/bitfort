@@ -495,3 +495,11 @@ pub fn read_until(master: &mut std::fs::File, needle: &str, budget: Duration) ->
     }
     seen
 }
+
+/// Lines that look like an install pin but are not one: `scripts/set-version.sh` must leave them
+/// as they are, and the pin test must skip them.
+pub const NOT_INSTALL_PINS: &str = "TAG=\"$1\"\n\
+                                    TAG= v9.9.9\n\
+                                    TAG:v9.9.9\n\
+                                    set TAG=v9.9.9\n\
+                                    TAGS=v9.9.9\n";

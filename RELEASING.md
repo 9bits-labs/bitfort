@@ -5,12 +5,14 @@ with dist) builds, signs, notarizes and publishes; these are the steps around it
 
 ## 1. The version PR
 
-- Set the version in `Cargo.toml` (`[workspace.package]`). `cargo build` updates `Cargo.lock`.
-- In `CHANGELOG.md`, rename `## Unreleased` to `## <version> - <YYYY-MM-DD>` (the UTC date of the
-  tag), and check that it lists every change a user sees since the last release. dist uses this
+- Run `scripts/set-version.sh <version>`. It sets the version in `Cargo.toml`
+  (`[workspace.package]`) and `Cargo.lock`, sets each install pin (`TAG=v<version>`,
+  `TAG: v<version>`) in `README.md` and `docs/*.mdx`, and renames `## Unreleased` in
+  `CHANGELOG.md` to `## <version> - <YYYY-MM-DD>`, with today's UTC date. The test
+  `install_pins_name_this_version` fails while a pin differs from `Cargo.toml`.
+- The date in the heading is the UTC date of the tag: change it if you tag on another day.
+  Check that the section lists every change a user sees since the last release. dist uses this
   section as the release notes and its heading as the release title.
-- In `README.md`, set the install pin to `TAG=v<version>`. The test
-  `the_readme_installs_this_version` fails until it matches `Cargo.toml`.
 - Check it: `./target/debug/bitfort --version` prints the new version, and
   `dist plan --tag=v<version>` announces the release (use dist 0.33.1 from
   `scripts/install-dist.sh`). dist refuses a tag that does not match `Cargo.toml`.

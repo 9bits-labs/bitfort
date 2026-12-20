@@ -4576,6 +4576,72 @@ mod tests {
         assert_eq!(verified.guard, RollbackGuard::Enforced { highest: 1 });
     }
 
+    #[test]
+    fn a_roster_committed_in_another_environments_folder_does_not_raise_the_ceiling() {
+        // The folder binds a committed roster to its environment too: a roster of this
+        // environment in another environment's folder is not counted, as a roster that names
+        // another environment at this path is not (the test above).
+        let (dir, project, alice) = init_project();
+        let root = dir.path();
+        git_init(root);
+        git_commit_all(root, "v1");
+        let mut newer = project.load_roster("development").unwrap();
+        newer.roster_version = 9;
+        newer.signatures.clear();
+        newer.sign(&alice, "alice").unwrap();
+        let elsewhere = project.roster_path("staging");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::write(&elsewhere, pretty_json(&newer).unwrap()).unwrap();
+        git_commit_all(root, "a development roster in the staging folder");
+
+        let verified = project.verify_roster("development").unwrap();
+        assert_eq!(verified.guard, RollbackGuard::Enforced { highest: 1 });
+    }
+
+    #[test]
+    fn a_newer_version_in_an_outer_repository_is_named_as_the_replacement() {
+        // A commit of a repository that holds the project as a submodule cannot be checked
+        // out in the project's own, so it is named as the one that replaced the version, with
+        // nothing to restore; in the project's own repository it is the one to restore.
+        let (older, newer) = ([1u8; 32], [2u8; 32]);
+        let listing = || {
+            vec![
+                git::Revision {
+                    commit: "b".into(),
+                    parents: vec!["a".into()],
+                    held: vec![git::Held::Version(newer)],
+                },
+                git::Revision {
+                    commit: "a".into(),
+                    parents: Vec::new(),
+                    held: vec![git::Held::Version(older)],
+                },
+            ]
+        };
+        let unchanged = vec![git::Revision {
+            commit: "c".into(),
+            parents: Vec::new(),
+            held: vec![git::Held::Version(older)],
+        }];
+        let history = |repo: &str| VaultHistory {
+            repo: repo.into(),
+            head: String::new(),
+            paths: vec![VAULT_FILE.as_bytes().to_vec()],
+        };
+        assert_eq!(
+            first_replacement(&[history("own")], &[listing()], &older),
+            Some(git::Replacement::Newer("b".into()))
+        );
+        assert_eq!(
+            first_replacement(
+                &[history("own"), history("outer")],
+                &[unchanged, listing()],
+                &older
+            ),
+            Some(git::Replacement::Replaced("b".into()))
+        );
+    }
+
     /// Found in review: `init` asks git only where a repository exists, and the wizard makes
     /// one after it, so a `!.env` in the user's `.gitignore` was committed as it was.
     #[test]

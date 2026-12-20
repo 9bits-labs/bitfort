@@ -1034,6 +1034,60 @@ fn resolve_refuses_a_side_that_repeats_an_older_version() {
 }
 
 #[test]
+fn a_newer_vault_where_the_project_is_now_is_restored_with_a_checkout() {
+    // The history is read at every path the project was in, its own path first: a newer
+    // version where the project is now is restored with `git checkout`, not named as one in
+    // another folder, though the paths it was in before (`.bitfort/` and `app/`) sort first.
+    let f = init_git_project();
+    let root = f.dir.path();
+    fs::create_dir(root.join("app")).unwrap();
+    git(root, &["mv", ".bitfort", "app/.bitfort"]);
+    git_commit_all(root, "move the project to app");
+    git(root, &["mv", "app", "web"]);
+    git_commit_all(root, "move app to web");
+    let web = root.join("web");
+    let leaked = commit_leaked_then_changed(&web, &f.id);
+    fs::write(vault_path(&web, ENV), leaked).unwrap();
+    git_commit_all(root, "put the leaked vault back");
+
+    bf(&web, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("leaked").not())
+        .stderr(predicate::str::contains("repeats an older version"))
+        .stderr(predicate::str::contains(
+            "Restore the newer one with `git checkout",
+        ))
+        .stderr(predicate::str::contains("another folder").not());
+}
+
+#[test]
+fn resolve_reads_the_history_of_the_commit_being_merged() {
+    // Only the branch being merged holds the change that replaced its side: the branch changed
+    // the password and then put the older vault back. The current branch never held either
+    // version, so its history alone shows nothing replaced.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    git(dir, &["branch", "-M", "main"]);
+    git(dir, &["checkout", "-q", "-b", "feature"]);
+    let leaked = commit_leaked_then_changed(dir, &f.id);
+    fs::write(vault_path(dir, ENV), leaked).unwrap();
+    git_commit_all(dir, "put the leaked vault back");
+    git(dir, &["checkout", "-q", "main"]);
+    bf(dir, &f.id).args(["set", "KEY2=v"]).assert().success();
+    git_commit_all(dir, "add a key");
+
+    assert!(!git_try(dir, &["merge", "--no-edit", "feature"]));
+    bf(dir, &f.id)
+        .arg("resolve")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("their side"))
+        .stderr(predicate::str::contains("repeats an older version"));
+}
+
+#[test]
 fn resolve_still_merges_two_sides_that_hold_new_versions() {
     // The refusal is about a repeated version, not about a conflict: two branches that each
     // set a value hold bytes no commit held, and merge as before.

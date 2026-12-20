@@ -2489,6 +2489,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn empty_tree_like_names_the_empty_tree_of_either_hash_function_with_no_git() {
+        // A folder that does not exist, where no git process can start: the two ids git uses
+        // need none, and an id of another length still asks git.
+        let dir = tempfile::tempdir().unwrap();
+        let nowhere = dir.path().join("missing");
+        assert_eq!(
+            empty_tree_like(&nowhere, &"0".repeat(40)).unwrap(),
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        );
+        assert_eq!(
+            empty_tree_like(&nowhere, &"0".repeat(64)).unwrap(),
+            "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+        );
+        assert!(empty_tree_like(&nowhere, &"0".repeat(50)).is_err());
+    }
+
+    #[test]
+    fn changed_since_counts_a_change_at_the_paths_only() {
+        // The history cache reuses a listing when HEAD moved on with nothing changed at the
+        // paths, so a commit that changes another file is not a change.
+        let dir = tempfile::tempdir().unwrap();
+        init_at(dir.path());
+        let paths = [MOVED_FROM.as_bytes().to_vec(), MOVED_TO.as_bytes().to_vec()];
+        let old = commit_file(dir.path(), MOVED_FROM, "x");
+        let other = commit_file(dir.path(), "README", "r");
+        assert!(!changed_since(dir.path(), &other, &old, &paths).unwrap());
+        let copy = commit_file(dir.path(), MOVED_TO, "x");
+        assert!(changed_since(dir.path(), &copy, &old, &paths).unwrap());
+        assert!(changed_since(dir.path(), &copy, &other, &paths[1..]).unwrap());
+        assert!(!changed_since(dir.path(), &copy, &other, &paths[..1]).unwrap());
+    }
+
     /// The empty tree's id is known for both hash functions git has, and a history is read
     /// against it in a repository of either.
     #[test]

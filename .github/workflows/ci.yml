@@ -2,6 +2,9 @@
 # step 1, and is the platform invariant 5 is about. macOS runs the tests and check-heap-wipe.sh
 # (invariant 6), which interposes the macOS allocator and runs nowhere else. Both run
 # check-keyring.sh, the OS keyring path that every other test avoids.
+#
+# Two more Linux jobs, `coverage report` and `e2e release`, are not required checks; the comment
+# on each says why it runs.
 name: ci
 
 on:
@@ -66,3 +69,52 @@ jobs:
         timeout-minutes: 10
       - run: cargo build --workspace
       - run: scripts/check-heap-wipe.sh
+
+  # Coverage of the workspace suite, as a report only: no threshold fails the job, a failing
+  # test does. The bitfort binary that the e2e tests start is built instrumented too, so its
+  # lines count. These two jobs gate nothing, so their caches are saved from main only.
+  coverage:
+    name: coverage report
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component llvm-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # rust-cache keeps ~/.cargo/bin, so only a cache miss builds it. Nothing updates this pin,
+      # so bump it by hand.
+      - run: cargo install --locked cargo-llvm-cov@0.9.4
+      # A test that sends SIGKILL to bitfort while it exits leaves a partial profile, and the
+      # default (`any`) then fails the report; `all` skips that profile with a warning.
+      - run: cargo llvm-cov --workspace --failure-mode all --html --output-dir coverage
+      - run: |
+          {
+            echo '```'
+            cargo llvm-cov report --failure-mode all
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-html
+          path: coverage/html
+          retention-days: 14
+
+  # Users run a release build: no debug assertions and no overflow checks. Code that depends on
+  # either one behaves differently there, and every other job builds the dev profile.
+  release-e2e:
+    name: e2e release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --release -p bitfort --test e2e

@@ -59,6 +59,12 @@ pub enum Error {
     #[error("serialization failed: {0}")]
     Serde(String),
 
+    /// A signed file holds git conflict markers: a merge, rebase or cherry-pick stopped on it.
+    /// Kept apart from the parse or decode error the markers cause, which names a `<` and not
+    /// the merge, because the way out is a git step.
+    #[error("{} holds git conflict markers", crate::dotenv::quoted_path(.path))]
+    Conflicted { path: PathBuf },
+
     /// Roster failed verification (bad signature chain, downgrade, or env mismatch).
     #[error("roster verification failed: {0}")]
     Verification(String),

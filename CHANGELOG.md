@@ -6,6 +6,17 @@ into that version's GitHub release notes.
 
 ## Unreleased
 
+- A command that reads a `keys.json`, `chain.json` or `vault.enc` with Git conflict markers in it
+  now says the file holds conflict markers. It said `serialization failed: expected , or }` or
+  `decryption failed: DecodeError: Invalid symbol 60`. For a roster, it says that two membership
+  changes met and gives the way out: abort the merge, pull with `--rebase`, keep the remote's
+  side of the environment folder and repeat your own change. For a vault, it names
+  `bitfort resolve`, and `status` says the same.
+- When one side of a vault conflict was written for an older roster, `resolve` no longer names
+  `bitfort rotate`, which fails on a file with conflict markers. In a merge or a rebase it says
+  whether that commit is yours and gives the same way out. A merge would keep your commit as a
+  parent, and a push would give its values to every member of the older roster, a member removed
+  since included.
 - `status` asks Git whether it ignores `.env`, `.env.local` and each other `.env*` file in the
   project root, and names each one Git does not ignore. It read only the text of the root
   `.gitignore`, so it said `.env` was ignored when a later `!.env` line, a space before `.env*`,

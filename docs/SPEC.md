@@ -588,6 +588,16 @@ the usual sense. The v1 stance:
   **defined error**, not undefined behavior: `verify` detects two distinct v8 rosters in history
   and refuses until one maintainer rebases and re-signs the loser as v9. Version is authoritative
   and must stay unique per environment.
+- **A membership change that meets another change in a merge is redone on a rebase, never
+  merged.** Two rosters at one version leave git conflict markers in `keys.json`, and a signed
+  roster cannot be merged line by line; every command names the file and the way out instead of
+  a parse error. A vault side written for an older roster is the other case (`resolve` refuses
+  it): a merge commit keeps that commit as a parent, so a push publishes its vault to every
+  member of the roster it was written for, a removed one included. The way out is the same for
+  both: abort the merge, pull with `--rebase`, take the remote's side of the environment folder
+  (`git checkout HEAD -- <folder>` in a rebase; `--ours` would take only the files that
+  conflict), and repeat the local `set` or `member` change on it. The rebase replays the local
+  commit, so the one written for the older roster never reaches the remote.
 - A future `.gitattributes` entry will mark the vault/roster paths so a custom merge driver can be
   slotted in without changing the format. Not written yet - `init` writes only `.gitignore`.
 

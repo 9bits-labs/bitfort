@@ -431,6 +431,18 @@ When both sides changed the same key, choose one value: `--ours` keeps your valu
 keeps theirs. `resolve` names every secret the merge adds or removes. It warns when there is no
 common ancestor to merge against.
 
+A membership change is not merged. A teammate added or removed a member while you changed the
+same environment: then Git cannot merge the signed roster, or your side of the vault was written
+for the old roster. That old vault opens for every member of the old roster, a removed member
+too. A merge commit keeps your old commit, and a push sends it to the remote. `bitfort` says so
+and gives these steps:
+
+1. Stop the merge with `git merge --abort`, then run `git pull --rebase`.
+2. When the rebase stops on `.bitfort/environments/<env>`, take the remote's side with
+   `git checkout HEAD -- .bitfort/environments/<env>`. In a rebase, `HEAD` is the remote's side.
+3. Repeat your own `bitfort set` or `bitfort member` commands.
+4. Run `git add .bitfort/environments/<env>` and `git rebase --continue`.
+
 ## Shell integration
 
 ### `bitfort completions <SHELL>`

@@ -140,6 +140,9 @@ const ROSTER_FILE: &str = "keys.json";
 const CHAIN_FILE: &str = "chain.json";
 const VAULT_FILE: &str = "vault.enc";
 const SCAN_IGNORE_FILE: &str = "scan-ignore";
+/// The dotenv names that git must ignore in the project root whether a file has the name or
+/// not: the ones a project starts with.
+const DOTENV_PROBES: [&str; 2] = [".env", ".env.local"];
 
 /// The instructions `init` gives coding agents, between two markers so a later command can
 /// find the block and replace it (docs/SPEC.md §7.2).
@@ -748,7 +751,14 @@ impl Project {
                 )))
             }
         };
-        if Self::ignores_dotenv(&existing) {
+        // The line alone does not make git ignore `.env`: a later `!.env` undoes it, and git
+        // skips a `.gitignore` over 100 MiB. In a git work tree git also has to agree, and a
+        // `.env*` added last wins over the rules before it. Outside one, the line is all there is.
+        if Self::ignores_dotenv(&existing)
+            && self
+                .dotenv_not_ignored(&[])?
+                .is_none_or(|names| names.is_empty())
+        {
             return Ok(());
         }
         let mut content = existing;
@@ -798,12 +808,42 @@ impl Project {
         done
     }
 
-    /// Whether the repo-root `.gitignore` already ignores `.env*` - the read-only
-    /// counterpart to [`Self::ensure_dotenv_gitignored`], used by `status` reporting
-    /// (invariant 1: a plaintext dotenv must stay uncommittable).
-    pub fn is_dotenv_gitignored(&self) -> bool {
-        self.read_gitignore()
-            .is_ok_and(|text| Self::ignores_dotenv(&text))
+    /// The dotenv names in the project root that git does not ignore, for `status` and `init`
+    /// (invariant 1: a plaintext dotenv must stay uncommittable): `.env`, `.env.local` and each of `files`
+    /// that is not a template, whether it exists or not. `None` outside a git work tree, where
+    /// nothing commits a file.
+    ///
+    /// Git answers, from the top of the work tree ([`git::ignored_by_rules`]): a rule can be in
+    /// any `.gitignore` above the file, in `.git/info/exclude` or in `core.excludesFile`, a
+    /// later `!` rule undoes an earlier one, and git skips a `.gitignore` over 100 MiB. The
+    /// rules alone decide, so a tracked file the rules match counts as ignored: `status`
+    /// reports it as tracked.
+    pub fn dotenv_not_ignored(&self, files: &[DotenvFile]) -> Result<Option<Vec<OsString>>> {
+        let Some(root) = self.git_root()? else {
+            return Ok(None);
+        };
+        // The files are the entries of one folder, so only a probe can repeat a name.
+        let mut names: Vec<OsString> = DOTENV_PROBES.map(OsString::from).to_vec();
+        for file in files.iter().filter(|file| !file.template) {
+            let name = file.path.file_name().unwrap_or_default();
+            if !DOTENV_PROBES.iter().any(|probe| name == *probe) {
+                names.push(name.to_os_string());
+            }
+        }
+        let prefix = self.prefix_in(&root)?;
+        let paths: Vec<Vec<u8>> = names
+            .iter()
+            .map(|name| [prefix.as_bytes(), name.as_encoded_bytes()].concat())
+            .collect();
+        let ignored: HashSet<Vec<u8>> = git::ignored_by_rules(&root, &paths)?.into_iter().collect();
+        Ok(Some(
+            names
+                .into_iter()
+                .zip(paths)
+                .filter(|(_, path)| !ignored.contains(path))
+                .map(|(name, _)| name)
+                .collect(),
+        ))
     }
 
     fn gitignore_path(&self) -> PathBuf {
@@ -861,10 +901,7 @@ impl Project {
         // the root and the project folder.
         let (tracked, depth) = match self.git_root()? {
             Some(root) if !paths.is_empty() => {
-                let mut prefix = relativize_under_root(&root, &self.root)?;
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
+                let prefix = self.prefix_in(&root)?;
                 // Literal up to the project folder, so a folder name holding a glob character
                 // matches only itself; `*` in glob magic stops at a `/`.
                 let mut escaped = String::new();
@@ -909,6 +946,16 @@ impl Project {
                 }
             })
             .collect())
+    }
+
+    /// The project folder as a path from `root`, the top of its work tree, with a `/` after
+    /// it, or empty when the two are one folder: what goes before a name in the folder.
+    fn prefix_in(&self, root: &Path) -> Result<String> {
+        let mut prefix = relativize_under_root(root, &self.root)?;
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        Ok(prefix)
     }
 
     /// The directory containing `.bitfort/`.
@@ -1439,6 +1486,9 @@ impl Project {
     /// is left alone, and errs outside a git work tree.
     pub fn commit_init(&self, message: &str, agent_files: &[AgentFile]) -> Result<()> {
         let root = self.require_git_root("committing the project")?;
+        // `init` asks git only where a repository exists already. The wizard makes one after
+        // it, so git is asked again before the `.gitignore` is committed.
+        self.ensure_dotenv_gitignored()?;
         let mut rels = [self.bitfort_dir(), self.gitignore_path()]
             .iter()
             .map(|t| relativize_under_root(&root, t))
@@ -4299,6 +4349,24 @@ mod tests {
         assert_eq!(verified.guard, RollbackGuard::Enforced { highest: 1 });
     }
 
+    /// Found in review: `init` asks git only where a repository exists, and the wizard makes
+    /// one after it, so a `!.env` in the user's `.gitignore` was committed as it was.
+    #[test]
+    fn commit_init_adds_the_dotenv_rule_where_git_does_not_ignore_dotenv() {
+        let (dir, project, _id) = init_project();
+        let gitignore = project.gitignore_path();
+        std::fs::write(&gitignore, ".env*\n!.env\n").unwrap();
+        project.init_git().unwrap();
+        run_git(dir.path(), &["config", "user.email", "t@e.com"]);
+        run_git(dir.path(), &["config", "user.name", "t"]);
+        project.commit_init("init", &[]).unwrap();
+        assert_eq!(
+            run_git(dir.path(), &["show", "HEAD:.gitignore"]),
+            ".env*\n!.env\n.env*\n"
+        );
+        assert_eq!(not_ignored(&project, &[]), Some(vec![]));
+    }
+
     #[test]
     fn commit_init_commits_the_project_its_gitignore_and_the_created_files_only() {
         // The `init` wizard's path, which only a terminal reaches in the CLI tests.
@@ -4830,12 +4898,105 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), ".env*\n");
     }
 
+    /// The names [`Project::dotenv_not_ignored`] reports, as text.
+    fn not_ignored(project: &Project, files: &[DotenvFile]) -> Option<Vec<String>> {
+        project.dotenv_not_ignored(files).unwrap().map(|names| {
+            names
+                .into_iter()
+                .map(|name| name.into_string().unwrap())
+                .collect()
+        })
+    }
+
+    /// Found in review for 0.2.1: `status` matched the text `.env*` in the project's
+    /// `.gitignore` and did not ask git. It said `.env` was ignored where git commits it, and
+    /// warned where a rule elsewhere ignores it.
     #[test]
-    fn is_dotenv_gitignored_reflects_gitignore() {
-        let (_dir, project, _id) = init_project();
-        assert!(project.is_dotenv_gitignored());
-        std::fs::remove_file(project.root().join(".gitignore")).unwrap();
-        assert!(!project.is_dotenv_gitignored());
+    fn dotenv_not_ignored_is_what_git_says() {
+        let (repo, project) = project_in_repo("app");
+        let gitignore = project.gitignore_path();
+        let both = Some(vec![".env".to_string(), ".env.local".to_string()]);
+        assert_eq!(not_ignored(&project, &[]), Some(vec![]));
+
+        // Git commits these, and the text matcher said ignored.
+        std::fs::write(&gitignore, ".env*\n!.env\n").unwrap();
+        assert_eq!(not_ignored(&project, &[]), Some(vec![".env".into()]));
+        std::fs::write(&gitignore, " .env*\n").unwrap();
+        assert_eq!(not_ignored(&project, &[]), both);
+        // Git does not follow a `.gitignore` that is a link.
+        let elsewhere = repo.path().join("rules");
+        std::fs::write(&elsewhere, ".env*\n").unwrap();
+        std::fs::remove_file(&gitignore).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &gitignore).unwrap();
+        assert_eq!(not_ignored(&project, &[]), both);
+        std::fs::remove_file(&gitignore).unwrap();
+
+        // Git ignores these, and the text matcher warned.
+        for (file, rule) in [
+            (gitignore.clone(), "/.env*\n"),
+            (gitignore.clone(), ".env\n.env.*\n"),
+            (repo.path().join(".gitignore"), ".env*\n"),
+            (repo.path().join(".git/info/exclude"), ".env*\n"),
+        ] {
+            std::fs::write(&file, rule).unwrap();
+            assert_eq!(
+                not_ignored(&project, &[]),
+                Some(vec![]),
+                "{rule:?} in {file:?}"
+            );
+            std::fs::remove_file(&file).unwrap();
+        }
+
+        // Each file that is not a template is asked too, and a tracked one by the rules alone.
+        std::fs::write(&gitignore, ".env\n.env.local\n").unwrap();
+        let file = |name: &str| DotenvFile {
+            path: project.root().join(name),
+            tracked: false,
+            template: dotenv::is_template(name.as_bytes()),
+        };
+        assert_eq!(
+            not_ignored(&project, &[file(".env.example"), file(".env.production")]),
+            Some(vec![".env.production".into()])
+        );
+        std::fs::write(project.root().join(".env"), "A=1\n").unwrap();
+        run_git(repo.path(), &["add", "-f", "app/.env"]);
+        assert_eq!(not_ignored(&project, &[file(".env")]), Some(vec![]));
+
+        // Outside a git work tree nothing commits a file.
+        let (_dir, outside, _id) = init_project();
+        assert_eq!(not_ignored(&outside, &[]), None);
+    }
+
+    /// `init` adds `.env*` where git still does not ignore `.env` or `.env.local`, and the line
+    /// added last wins over a `!.env` before it.
+    #[test]
+    fn ensure_dotenv_gitignored_adds_the_rule_where_git_does_not_ignore_dotenv() {
+        let (_repo, project) = project_in_repo("");
+        let gitignore = project.gitignore_path();
+        for before in [".env*\n!.env\n", " .env*\n.env*\n!.env.local\n"] {
+            std::fs::write(&gitignore, before).unwrap();
+            project.ensure_dotenv_gitignored().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&gitignore).unwrap(),
+                format!("{before}.env*\n")
+            );
+            assert_eq!(not_ignored(&project, &[]), Some(vec![]));
+        }
+
+        // Where git agrees, or outside a git work tree, the line is enough.
+        std::fs::write(&gitignore, "target/\n.env*\n").unwrap();
+        project.ensure_dotenv_gitignored().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&gitignore).unwrap(),
+            "target/\n.env*\n"
+        );
+        let (_dir, outside, _id) = init_project();
+        std::fs::write(outside.gitignore_path(), ".env*\n!.env\n").unwrap();
+        outside.ensure_dotenv_gitignored().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(outside.gitignore_path()).unwrap(),
+            ".env*\n!.env\n"
+        );
     }
 
     #[test]
@@ -4858,16 +5019,15 @@ mod tests {
     #[test]
     fn a_gitignore_that_is_a_link_is_not_followed() {
         // Found in review for 0.2.1, older than it. Git does not follow a `.gitignore` that is a
-        // link, so `.env*` in the file it leads to ignores nothing, and `status` said it did.
-        // Committed as a link to a pipe, it made `status` and `init` wait forever. A link is
-        // refused before it is opened, whatever it leads to.
+        // link, so `.env*` in the file it leads to ignores nothing. Committed as a link to a
+        // pipe, it made `status` and `init` wait forever. A link is refused before it is
+        // opened, whatever it leads to.
         let (_dir, project, _id) = init_project();
         let gitignore = project.gitignore_path();
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().join("gitignore");
         std::fs::rename(&gitignore, &target).unwrap();
         std::os::unix::fs::symlink(&target, &gitignore).unwrap();
-        assert!(!project.is_dotenv_gitignored());
         let err = project.ensure_dotenv_gitignored().unwrap_err();
         assert!(err.to_string().contains("symbolic link"), "{err}");
         assert!(gitignore.is_symlink(), "the link was replaced");

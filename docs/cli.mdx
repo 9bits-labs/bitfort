@@ -43,7 +43,8 @@ Set up BitFort in the current directory. `init`:
 - uses your identity, or creates one if you have none
 - records your identity as the trust anchor
 - writes roster version 1, with you as its only maintainer, and an empty `development` vault
-- adds `.env*` to `.gitignore` if it is not there
+- adds `.env*` to `.gitignore` if it is not there, or if Git still does not ignore `.env` or
+  `.env.local`
 
 `--name <NAME>` sets your display name on the roster.
 
@@ -112,10 +113,17 @@ maintainer adds its invite with `member add`. See [CI and headless use](/docs/ci
 Show the state of the project on one screen: the roster, the vault, Git, any plain-text `.env`
 files, and the next step to take.
 
+`status` asks Git whether it ignores `.env`, `.env.local` and each other `.env*` file in the
+project root, except a template such as `.env.example`. Git reads every rule that applies: the
+`.gitignore` files, `.git/info/exclude` and your `core.excludesFile`. When Git does not ignore one
+of these names, `status` names it and warns you. Outside a Git repository, `status` does not
+check.
+
 `status` compares `.env` and each `.env.<name>` file in the project root with the vault of each
 environment you can open. When a file still holds a value from a vault, `status` warns you. When
-Git also tracks that file, `status` marks it as a failure, because Git history keeps the value.
-These results do not change the exit code of `status`.
+Git tracks a file, `status` marks it as a failure, whatever the file holds, because Git history
+keeps it. A template such as `.env.example` is in Git on purpose, so it is marked only when it
+holds a value from a vault. These results do not change the exit code of `status`.
 
 When a file has a key that no vault holds, `status` names the key and suggests `bitfort import`,
 or `bitfort import --from dotenvx` for a file that dotenvx encrypted.

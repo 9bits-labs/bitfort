@@ -437,6 +437,84 @@ fn a_gitignore_that_links_to_a_pipe_is_not_followed() {
         .stdout(predicate::str::contains("not gitignored"));
 }
 
+/// The `dotenv_gitignored` field of `status --json` in `dir`.
+fn json_gitignored(dir: &std::path::Path, id: &bitfort_core::Identity) -> serde_json::Value {
+    let out = bf(dir, id)
+        .args(["--json", "status"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    v["dotenv_gitignored"].clone()
+}
+
+/// Found in review for 0.2.1: `status` matched the text `.env*` in the root `.gitignore`. It
+/// said gitignored where git commits `.env` (a later `!.env`), and warned where a rule git
+/// reads elsewhere ignores it. Git answers now, in a repository with no commits too.
+#[test]
+fn status_asks_git_whether_dotenv_files_are_ignored() {
+    let f = init_project();
+    let dir = f.dir.path();
+    git(dir, &["init", "-q"]);
+
+    std::fs::write(dir.join(".gitignore"), ".env*\n!.env\n").unwrap();
+    bf(dir, &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("not gitignored: .env\n"));
+    assert_eq!(json_gitignored(dir, &f.id), false);
+    // Once `.bitfort` is committed, the rule is the next step.
+    git_commit_all(dir, "init");
+    bf(dir, &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "add `.env*` as the last line of `.gitignore`",
+        ));
+
+    std::fs::remove_file(dir.join(".gitignore")).unwrap();
+    std::fs::write(dir.join(".git/info/exclude"), ".env*\n").unwrap();
+    bf(dir, &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("gitignored"))
+        .stdout(predicate::str::contains("not gitignored").not());
+    assert_eq!(json_gitignored(dir, &f.id), true);
+
+    // Each file that is not a template is named; a template lists keys on purpose.
+    std::fs::write(dir.join(".gitignore"), ".env\n.env.local\n").unwrap();
+    std::fs::remove_file(dir.join(".git/info/exclude")).unwrap();
+    std::fs::write(dir.join(".env.production"), "").unwrap();
+    std::fs::write(dir.join(".env.example"), "").unwrap();
+    bf(dir, &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "not gitignored: .env.production\n",
+        ));
+
+    // Outside a git repository nothing commits a file.
+    let outside = init_project();
+    bf(outside.dir.path(), &outside.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "not checked - not a git repository",
+        ))
+        .stdout(predicate::str::contains("gitignored").not());
+    assert_eq!(
+        json_gitignored(outside.dir.path(), &outside.id),
+        serde_json::Value::Null
+    );
+}
+
 #[test]
 fn status_names_who_last_wrote_the_vault() {
     // The vault's signature lives inside the ciphertext, where no diff shows it. `status`
@@ -565,6 +643,27 @@ fn status_fails_a_tracked_dotenv_file_that_holds_a_vault_value() {
         ))
         .stdout(predicate::str::contains(
             "run `git rm --cached .env.production`",
+        ));
+}
+
+/// Found in review: a tracked `.env` that held no vault value showed only "gitignored" and its
+/// keys to import, with no word that git history keeps it. Every tracked file that is not a
+/// template is named; a template is tracked on purpose.
+#[test]
+fn status_fails_every_tracked_dotenv_file_but_a_template() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    std::fs::write(dir.join(".env"), "NEW_KEY=not-in-any-vault\n").unwrap();
+    std::fs::write(dir.join(".env.example"), "NEW_KEY=\n").unwrap();
+    git(dir, &["add", "-f", ".env", ".env.example"]);
+    bf(dir, &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(".env is in git\n"))
+        .stdout(predicate::str::contains(".env.example is in git").not())
+        .stdout(predicate::str::contains(
+            "`.env` is in git - run `git rm --cached .env`, then change the credentials it holds",
         ));
 }
 

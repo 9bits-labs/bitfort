@@ -2248,6 +2248,8 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     // Listed before any key is looked up: with no `.env*` file in the root, the plaintext
     // check needs no key and decrypts nothing.
     let dotenv_files = project.dotenv_files()?;
+    // `None` outside a git work tree, where nothing commits a file.
+    let not_ignored = project.dotenv_not_ignored(&dotenv_files)?;
 
     // The same classification `verify` gates on, so the readout and the gate can never
     // disagree about the same file. The key it looks up serves the plaintext check too, which
@@ -2260,7 +2262,7 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
 
     let guard = roster.as_ref().ok().map(|v| v.guard);
     let rollback_warning = guard.and_then(|g| g.warning());
-    let gitignored = project.is_dotenv_gitignored();
+    let gitignored = not_ignored.as_ref().map(Vec::is_empty);
 
     // The single highest-priority next action, worst posture first. Each source answers for
     // itself - `VaultState::next_step` sits beside the `match` tables the compiler already
@@ -2276,8 +2278,9 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
             .or(committed.as_deref())
             .or_else(|| guard.and_then(|g| g.unavailable()).map(|u| u.fix))
             .or_else(|| {
-                (!gitignored).then_some(
-                    "`.env*` is not gitignored - add it so a plaintext dotenv can't be committed",
+                (gitignored == Some(false)).then_some(
+                    "`.env*` is not gitignored - add `.env*` as the last line of `.gitignore` so a \
+                     plaintext dotenv can't be committed",
                 )
             })
             .or(cleanup.as_deref())
@@ -2329,12 +2332,22 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
         None => (Level::Ok, "enforced against committed history"),
     };
     ui.status(rollback_level, "rollback", rollback_msg)?;
-    let (env_level, env_msg) = if gitignored {
-        (Level::Ok, "gitignored")
-    } else {
-        (Level::Warn, "not gitignored")
-    };
-    ui.status(env_level, ".env", env_msg)?;
+    match not_ignored.as_deref() {
+        None => ui.status(Level::Info, ".env", "not checked - not a git repository")?,
+        Some([]) => ui.status(Level::Ok, ".env", "gitignored")?,
+        // A cloned repository chooses the names, so every control character is escaped.
+        Some(names) => {
+            let names: Vec<String> = names
+                .iter()
+                .map(|name| dotenv::escaped(name.as_encoded_bytes()))
+                .collect();
+            ui.status(
+                Level::Warn,
+                ".env",
+                &format!("not gitignored: {}", names.join(", ")),
+            )?
+        }
+    }
     for (level, line) in plaintext.lines() {
         ui.status(level, "plaintext", &line)?;
     }
@@ -2451,6 +2464,11 @@ impl Plaintext {
         for file in &self.files {
             let name = file.shown();
             let (values, new_keys) = (&file.found.values, file.new_keys());
+            // History keeps what a tracked file holds, a vault value or not. A template is
+            // tracked on purpose. A file with vault values gets the line below that names them.
+            if file.tracked && !file.template && values.is_empty() {
+                lines.push((Level::Fail, format!("{name} is in git")));
+            }
             if let Some(why) = &file.unreadable {
                 lines.push((Level::Warn, format!("{name} cannot be read: {why}")));
             } else if self.checked.is_empty() {
@@ -2493,19 +2511,26 @@ impl Plaintext {
         lines
     }
 
-    /// The next step for a file git tracks that holds a vault value: history keeps the value.
+    /// The next step for a file git tracks that holds a vault value, or that is not a
+    /// template: history keeps what it holds. A file with vault values comes first.
     fn committed_step(&self) -> Option<String> {
         let file = self
             .files
             .iter()
-            .find(|f| f.tracked && !f.found.values.is_empty())?;
+            .find(|f| f.tracked && !f.found.values.is_empty())
+            .or_else(|| self.files.iter().find(|f| f.tracked && !f.template))?;
         let remove = match dotenv::shell_word(&file.name) {
             Some(word) => format!("run `git rm --cached {word}`"),
             None => "remove it from git with `git rm --cached`".to_string(),
         };
+        let (what, change) = if file.found.values.is_empty() {
+            ("", "the credentials it holds")
+        } else {
+            (" with vault values", "those credentials")
+        };
         Some(format!(
-            "`{}` is in git with vault values - {remove}, then change those credentials, \
-             because git history keeps them",
+            "`{}` is in git{what} - {remove}, then change {change}, because git history keeps \
+             them",
             file.shown()
         ))
     }

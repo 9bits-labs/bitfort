@@ -168,9 +168,20 @@ fn checked(cmd: &mut Command, what: &str) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-/// [`checked`] for a command that reads `input` from stdin. The input is written from a
-/// thread: git can fill its output pipe before it has read all of a large input.
+/// [`checked`] for a command that reads `input` from stdin.
 fn checked_with_input(cmd: &mut Command, input: Vec<u8>, what: &str) -> Result<Vec<u8>> {
+    Ok(answered_with_input(cmd, input, &[0], what)?.stdout)
+}
+
+/// Run `cmd` with `input` on its stdin, and return its output when it exits with one of
+/// `answers`; any other exit is an error. The input is written from a thread: git can fill its
+/// output pipe before it has read all of a large input.
+fn answered_with_input(
+    cmd: &mut Command,
+    input: Vec<u8>,
+    answers: &[i32],
+    what: &str,
+) -> Result<Output> {
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -185,7 +196,11 @@ fn checked_with_input(cmd: &mut Command, input: Vec<u8>, what: &str) -> Result<V
     let out = child
         .wait_with_output()
         .map_err(|_| Error::Git(format!("{what}: git did not run")))?;
-    if !out.status.success() {
+    if !out
+        .status
+        .code()
+        .is_some_and(|code| answers.contains(&code))
+    {
         return Err(Error::Git(format!(
             "{what}: {}",
             String::from_utf8_lossy(&out.stderr).trim()
@@ -195,7 +210,7 @@ fn checked_with_input(cmd: &mut Command, input: Vec<u8>, what: &str) -> Result<V
         .join()
         .map_err(|_| Error::Git(format!("{what}: writer panicked")))?
         .map_err(|e| Error::Git(format!("{what}: input failed: {e}")))?;
-    Ok(out.stdout)
+    Ok(out)
 }
 
 /// The work-tree root containing `dir` and whether its history is shallow, from one git call.
@@ -1611,6 +1626,30 @@ pub fn is_ignored(repo_dir: &Path, rel_path: &str) -> Result<bool> {
             String::from_utf8_lossy(&out.stderr).trim()
         ))),
     }
+}
+
+/// The paths among `paths` (each relative to `repo_dir`, the top of the work tree) that git's
+/// ignore rules match: every `.gitignore` from the top down, `.git/info/exclude` and
+/// `core.excludesFile`, as git reads them. The rules alone decide (`--no-index`), so a tracked
+/// file that a rule matches counts as ignored. One git call for all of them.
+pub fn ignored_by_rules(repo_dir: &Path, paths: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
+    // `:(top)` before each path: git reads a path that starts with `:` as pathspec magic, and
+    // `top` is the only magic `check-ignore` takes. Git writes each path back as it was given.
+    const TOP: &[u8] = b":(top)";
+    let input: Vec<u8> = paths
+        .iter()
+        .flat_map(|path| [TOP, path, b"\0"].concat())
+        .collect();
+    let mut cmd = git_command(repo_dir);
+    cmd.args(["check-ignore", "--no-index", "--stdin", "-z"]);
+    // Exit 1 is the answer "none of them".
+    let out = answered_with_input(&mut cmd, input, &[0, 1], "git check-ignore")?;
+    Ok(out
+        .stdout
+        .split(|&b| b == 0)
+        .filter_map(|path| path.strip_prefix(TOP))
+        .map(<[u8]>::to_vec)
+        .collect())
 }
 
 /// Each attribute among `working-tree-encoding`, `filter` and `ident` that applies to one of
@@ -3131,6 +3170,47 @@ mod tests {
 
         let outside = tempfile::tempdir().unwrap();
         assert!(is_ignored(outside.path(), "AGENTS.md").is_err());
+    }
+
+    /// The rules decide, read as git reads them: a later `!` rule, a rule anchored to its
+    /// folder, a rule in `.git/info/exclude`, and a tracked file the rules match. A path that
+    /// starts with `:` is a path, not pathspec magic. No repository is an error, not "none".
+    #[test]
+    fn ignored_by_rules_answers_as_git_reads_the_rules() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        let dir = repo.path();
+        fs::create_dir(dir.join("app")).unwrap();
+        fs::write(dir.join(".gitignore"), ".env*\n!.env.example\n/:x\n").unwrap();
+        fs::write(dir.join("app/.gitignore"), "/anchored\n").unwrap();
+        fs::write(dir.join(".git/info/exclude"), "excluded\n").unwrap();
+        fs::write(dir.join(".env"), "A=1\n").unwrap();
+        run_git(dir, &["add", "-f", ".env"]);
+        let paths: Vec<Vec<u8>> = [
+            ".env",
+            ".env.example",
+            "app/anchored",
+            "app/x/anchored",
+            "excluded",
+            "main.rs",
+            ":x",
+            "x",
+        ]
+        .map(|p| p.as_bytes().to_vec())
+        .to_vec();
+        let ignored: Vec<String> = ignored_by_rules(dir, &paths)
+            .unwrap()
+            .into_iter()
+            .map(|p| String::from_utf8(p).unwrap())
+            .collect();
+        assert_eq!(ignored, [".env", "app/anchored", "excluded", ":x"]);
+        // Exit 1 is the answer "none of them".
+        assert!(ignored_by_rules(dir, &[b"main.rs".to_vec()])
+            .unwrap()
+            .is_empty());
+
+        let outside = tempfile::tempdir().unwrap();
+        assert!(ignored_by_rules(outside.path(), &paths).is_err());
     }
 
     /// The index's paths below a directory, relative to it, raw bytes included. An untracked

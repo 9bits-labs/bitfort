@@ -4,6 +4,22 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## Unreleased
+
+- `status` asks Git whether it ignores `.env`, `.env.local` and each other `.env*` file in the
+  project root, and names each one Git does not ignore. It read only the text of the root
+  `.gitignore`, so it said `.env` was ignored when a later `!.env` line, a space before `.env*`,
+  or a `.gitignore` over 100 MiB (Git skips such a file) let Git commit it. It also warned when a
+  rule elsewhere ignored `.env`: `/.env*`, a parent folder's `.gitignore`, `.git/info/exclude` or
+  `core.excludesFile`. Outside a Git repository it no longer checks; in `status --json`,
+  `dotenv_gitignored` is then null.
+- `init` also adds `.env*` to `.gitignore` when the file has the line but Git still does not
+  ignore `.env` or `.env.local`.
+- `status` marks each `.env*` file that Git tracks as a failure, whatever it holds, and says to
+  run `git rm --cached`. It marked only a file that held a vault value, so a committed `.env`
+  with other values showed as gitignored. A template such as `.env.example` is marked only when
+  it holds a vault value.
+
 ## 0.2.1 - 2026-12-20
 
 Fixes for problems found in 0.2.0. If your CI runs `verify --strict` without an identity, it now

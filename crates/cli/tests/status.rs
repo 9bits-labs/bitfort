@@ -882,6 +882,36 @@ fn a_git_in_a_relative_path_entry_does_not_run() {
     assert!(!f.dir.path().join("ran").exists());
 }
 
+/// git is the first one in an absolute PATH entry that can run: a file named `git` with no
+/// execute bit is passed over, as a shell passes it over. With no absolute entry, git comes from
+/// the system's own folders, never from the current folder.
+#[test]
+fn git_is_the_first_absolute_one_that_can_run() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = init_git_project();
+    let script = "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\nexit 1\n";
+    fake_program(f.dir.path(), "git", script);
+    let plain = tempfile::tempdir().unwrap();
+    let git = plain.path().join("git");
+    std::fs::write(&git, script).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    for path in [
+        format!("{}:{path}", plain.path().display()),
+        "node_modules/.bin:".to_string(),
+    ] {
+        bf(f.dir.path(), &f.id)
+            .env("PATH", &path)
+            .arg("status")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "enforced against committed history",
+            ));
+    }
+    assert!(!f.dir.path().join("ran").exists());
+}
+
 /// A file that cannot be read is a line of the readout, not an error: a cloned repository can
 /// commit a link to a file only root reads, and the error printed its name unescaped.
 #[cfg(unix)]

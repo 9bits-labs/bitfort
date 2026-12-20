@@ -92,12 +92,13 @@ watch "run --redact" 0 "" run --redact -- /bin/sh -c '/usr/bin/printenv A; /usr/
 watch "set (argument)" 0 "" set "B=$ours"
 printf 'C=%s\n' "$ours" >"$work/import.env"
 watch "import" 0 "" import "$work/import.env"
-# A stand-in for `dotenvx get`, in folder $1, that prints $2: the values come through a pipe
-# as JSON, as from dotenvx.
+# A stand-in for dotenvx, in folder $1: it reports version 2.38.2, and `get` prints $2. The
+# values come through a pipe as JSON, as from dotenvx.
 fake_dotenvx() {
   mkdir "$1"
   cat >"$1/dotenvx" <<EOF
 #!/bin/sh
+[ "\$1" = --version ] && echo 2.38.2 && exit
 echo '$2'
 EOF
   chmod +x "$1/dotenvx"

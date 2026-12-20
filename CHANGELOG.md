@@ -22,10 +22,14 @@ into that version's GitHub release notes.
 - `import --from dotenvx` no longer lets dotenvx take a private key from your OS keychain,
   1Password, Bitwarden, dotenvx Armor or dotenvx Ops. dotenvx found such a key by the public key
   in the file, so a file from a repository, encrypted to your public key, decrypted with no
-  question and ran any `$(...)` in its values. dotenvx 1.56 to 1.69 also ran a `dotenvx-ops`
-  program from the repository's `node_modules/.bin`. Give the key in the `.env.keys` beside the
+  question and ran any `$(...)` in its values. Give the key in the `.env.keys` beside the
   file, or as the `DOTENV_PRIVATE_KEY` variable for the file, such as
   `DOTENV_PRIVATE_KEY_PRODUCTION`.
+- `import --from dotenvx` runs dotenvx in an empty folder that it makes for the run, not in the
+  folder of the file, and needs dotenvx 1.56.0 or later. dotenvx 1.30 to 1.72 ran a program from
+  the repository's `node_modules` there. dotenvx before 1.55.0 put the file's path into a shell
+  command line, where a folder name could run a command, and dotenvx 1.55 took the file's private
+  key from dotenvx Ops whatever the environment said, so a command in an encrypted value ran.
 
 ## 0.2.1 - 2026-12-20
 

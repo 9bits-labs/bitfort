@@ -22,9 +22,11 @@ use tempfile::TempDir;
 
 const SCRIPT: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
+if [ "$1" = --version ]; then cat "$dir/version"; exit 0; fi
 printf '%s\n' "$@" > "$dir/args"
 env > "$dir/env"
 pwd -P > "$dir/cwd"
+ls -A > "$dir/cwd_files"
 cat "$dir/out"
 exit "$(cat "$dir/status")"
 "#;
@@ -40,7 +42,13 @@ impl FakeDotenvx {
         fake_program(dir.path(), "dotenvx", SCRIPT);
         fs::write(dir.path().join("out"), output).unwrap();
         fs::write(dir.path().join("status"), status.to_string()).unwrap();
+        fs::write(dir.path().join("version"), "2.38.2\n").unwrap();
         Self { dir }
+    }
+
+    /// Answer `--version` with `version`.
+    fn version(&self, version: &str) {
+        fs::write(self.dir.path().join("version"), version).unwrap();
     }
 
     /// PATH with this `dotenvx` first.
@@ -55,6 +63,11 @@ impl FakeDotenvx {
 
     fn env(&self) -> String {
         fs::read_to_string(self.dir.path().join("env")).unwrap()
+    }
+
+    /// What the folder dotenvx ran in held.
+    fn cwd_files(&self) -> String {
+        fs::read_to_string(self.dir.path().join("cwd_files")).unwrap()
     }
 
     /// The folder dotenvx ran in, as a real path.
@@ -266,7 +279,8 @@ fn a_dotenvx_in_a_relative_path_entry_does_not_run() {
     fake_program(
         &bin,
         "dotenvx",
-        "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\necho '{\"FROM_REPO\":\"x\"}'\n",
+        "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\n[ \"$1\" = --version ] && echo 2.38.2 && exit\n\
+         echo '{\"FROM_REPO\":\"x\"}'\n",
     );
     let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
     let mut path = OsString::from("node_modules/.bin:");
@@ -750,13 +764,15 @@ fn a_key_file_that_an_outer_repository_tracks_stops_the_import() {
     assert!(!fake.dir.path().join("args").exists(), "dotenvx ran");
 }
 
-/// Regression: with a `DOTENV_PRIVATE_KEY` variable set (the fix that the key-file refusal
-/// names), dotenvx also reads `.env.keys` from its working folder, which was the user's: a
-/// repository's `.env.keys` at its top opened a command in `apps/web/.env` (reproduced with
-/// dotenvx 2.38.2). And dotenvx resolves `..` in a path as text, where the checks resolve it
-/// through a symlink. dotenvx now runs in the file's real folder, with the file named there.
+/// Regression: dotenvx 1.30 to 1.72 run a program or module from their working folder, which
+/// was the file's folder in the repository (reproduced with 1.40.0, 1.50.0, 1.55.1, 1.64.0 and
+/// 1.69.0). Before that it was the user's, and with a `DOTENV_PRIVATE_KEY` variable set, dotenvx
+/// also reads `.env.keys` from there: a repository's `.env.keys` at its top opened a command in
+/// `apps/web/.env` (reproduced with dotenvx 2.38.2). And dotenvx resolves `..` in a path as text,
+/// where the checks resolve it through a symlink. dotenvx now runs in an empty folder made for
+/// it outside the project, removed after, and gets the file's real path.
 #[test]
-fn dotenvx_runs_in_the_real_folder_of_the_file() {
+fn dotenvx_runs_in_an_empty_folder_and_gets_the_real_path() {
     let f = init_git_project();
     let deep = f.dir.path().join("deep");
     fs::create_dir_all(deep.join("x")).unwrap();
@@ -771,8 +787,47 @@ fn dotenvx_runs_in_the_real_folder_of_the_file() {
         .assert()
         .success();
     let deep = fs::canonicalize(&deep).unwrap();
-    assert_eq!(fake.cwd(), deep);
     assert_eq!(fake.args()[6], deep.join(".env").to_str().unwrap());
+    let cwd = fake.cwd();
+    assert!(!cwd.starts_with(fs::canonicalize(f.dir.path()).unwrap()));
+    assert_eq!(fake.cwd_files(), "");
+    assert!(!cwd.exists());
+}
+
+/// Regression: dotenvx before 1.55.0 puts the `-f` path into a shell command line, so a folder
+/// named `x;touch INJECTED;y` ran `touch INJECTED` (reproduced with 1.50.0 and 1.54.1). dotenvx
+/// 1.55 asks a `dotenvx-ops` on PATH for the file's key whatever the environment says, so a
+/// command in a value that a repository encrypted to the user's public key ran (reproduced with
+/// 1.55.1 and a stand-in `dotenvx-ops`). Such a dotenvx, or one whose version does not read as
+/// one, is refused before it reads the file.
+#[test]
+fn a_dotenvx_older_than_1_56_is_refused() {
+    let f = init_project();
+    encrypted_env(f.dir.path());
+    for version in ["1.55.1\n", "1.54.1\n", "unknown\n", ""] {
+        let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
+        fake.version(version);
+        import_from_dotenvx(&f, &fake, &[])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "needs dotenvx 1.56.0 or later, and this dotenvx reports `{}`",
+                version.trim()
+            )))
+            .stderr(predicate::str::contains(
+                "npm install --global @dotenvx/dotenvx@latest",
+            ));
+        assert!(
+            !fake.dir.path().join("args").exists(),
+            "dotenvx {version:?} read the file"
+        );
+    }
+    assert!(!listed(&f).contains("API_KEY"));
+
+    let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
+    fake.version("1.56.0\n");
+    import_from_dotenvx(&f, &fake, &[]).assert().success();
+    assert!(listed(&f).contains("API_KEY"));
 }
 
 /// Regression: dotenvx 2.x splits the `-f` value at each comma and trims white space from each

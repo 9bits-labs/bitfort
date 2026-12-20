@@ -648,13 +648,11 @@ fn read_dotenvx(
     use std::process::Stdio;
 
     // The file by its real folder and its own name: the checks below and dotenvx all read that
-    // one. dotenvx reads `.env.keys` beside the path it is given, and from its working folder
-    // when a `DOTENV_PRIVATE_KEY*` variable is set, so it runs in that folder, and the only key
-    // file it can read is the one checked below. A symlinked file stops the import: dotenvx
-    // would follow it on its own (one through `/proc/self/cwd` follows the working folder of
-    // the process that opens it), and resolving it here would move the key file to wherever a
-    // cloned repository points it. A real path never starts with `-`, so dotenvx cannot read it
-    // as an option.
+    // one. dotenvx reads `.env.keys` beside the path it is given, the key file checked below. A
+    // symlinked file stops the import: dotenvx would follow it on its own (one through
+    // `/proc/self/cwd` follows the working folder of the process that opens it), and resolving
+    // it here would move the key file to wherever a cloned repository points it. A real path
+    // never starts with `-`, so dotenvx cannot read it as an option.
     let file =
         std::path::absolute(path).with_context(|| format!("cannot read {}", path.display()))?;
     let name = file
@@ -720,53 +718,66 @@ fn read_dotenvx(
 
     // A dotenvx in a relative PATH entry is one the repository chose ([`search_path`]).
     let skipped = warn_skipped("dotenvx");
-    let mut command = search_path::command("dotenvx");
-    // `-f` names the file in dotenvx 1.x (`--env-file`) and 2.x (`--file`) alike. dotenvx
-    // keeps the terminal, so its own errors and any question it asks reach the user.
-    command
-        .args(["get", "--format", "json", "--strict", "--overload", "-f"])
-        .arg(&file)
-        .current_dir(dir)
-        .stdin(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    // dotenvx is another program, and needs none of the identity variables (invariant 6).
-    for key in keystore::IDENTITY_VARS {
-        command.env_remove(key);
-    }
-    // With a convention set, dotenvx 2.x also reads `.env.local` and the like from its working
-    // folder, files that no check here read.
-    command
-        .env_remove("DOTENV_CONVENTION")
-        .env_remove("DOTENV_CONFIG_CONVENTION");
-    // dotenvx 2.x reads an `op://` value from the user's 1Password (`op read`) and a `bw://` one
-    // from Bitwarden (`bw get`), so a value the repository wrote would put one of the user's
-    // secrets in the vault; with these set it leaves them as text, and they are refused below.
-    // It also finds a private key by the public key the file names, in the user's OS keychain,
-    // 1Password, Bitwarden or dotenvx Armor, and dotenvx 1.56 to 1.69 in dotenvx Ops, through a
-    // `node_modules/.bin/dotenvx-ops` or `dotenvx-vlt` in its working folder, the repository.
-    // Such a key serves every folder, and a public key is public, so a repository could ship a
-    // file encrypted to it with a `$(...)` in a value, which runs as dotenvx decrypts it. These
-    // turn every store off: only the key file asked about above, or a `DOTENV_PRIVATE_KEY*`
-    // variable the user sets, decrypts. A version without a store ignores its variable.
-    for off in [
-        "DOTENVX_NO_1PASSWORD",
-        "DOTENVX_NO_BITWARDEN",
-        "DOTENVX_NO_NATIVE",
-        "DOTENVX_NO_ARMOR",
-        "DOTENVX_NO_OPS",
-        "DOTENVX_NO_VLT",
-        "DOTENVX_OPS_OFF",
-    ] {
-        command.env(off, "true");
-    }
-    let output = command.output().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
+    // dotenvx 1.30 to 1.72 run a program or module from their working folder as they read a file
+    // (`node_modules/.bin/dotenvx-pro`, `dotenvx-ops`, `dotenvx-vlt` or `dotenvx-armor`, or the
+    // module `@dotenvx/dotenvx-pro`), and with a `DOTENV_PRIVATE_KEY*` variable set, dotenvx also
+    // reads `.env.keys` there. So dotenvx runs in an empty folder made for it, never in the
+    // repository, and reads the file by its absolute path.
+    let empty = EmptyFolder::new()?;
+    let dotenvx = || {
+        let mut command = search_path::command("dotenvx");
+        command.current_dir(&empty.0);
+        // dotenvx is another program, and needs none of the identity variables (invariant 6).
+        for key in keystore::IDENTITY_VARS {
+            command.env_remove(key);
+        }
+        // With a convention set, dotenvx 2.x also reads `.env.local` and the like from its
+        // working folder, files that no check here read.
+        command
+            .env_remove("DOTENV_CONVENTION")
+            .env_remove("DOTENV_CONFIG_CONVENTION");
+        // dotenvx 2.x reads an `op://` value from the user's 1Password (`op read`) and a `bw://`
+        // one from Bitwarden (`bw get`), so a value the repository wrote would put one of the
+        // user's secrets in the vault; with these set it leaves them as text, and they are
+        // refused below. It also finds a private key by the public key the file names, in the
+        // user's OS keychain, 1Password, Bitwarden or dotenvx Armor, and dotenvx 1.56 to 1.72 in
+        // dotenvx Ops, through a `dotenvx-ops`, `dotenvx-vlt` or `dotenvx-armor` program. Such a
+        // key serves every folder, and a public key is public, so a repository could ship a file
+        // encrypted to it with a `$(...)` in a value, which runs as dotenvx decrypts it. These
+        // turn every store off: only the key file asked about above, or a `DOTENV_PRIVATE_KEY*`
+        // variable the user sets, decrypts. A version without a store ignores its variable.
+        for off in [
+            "DOTENVX_NO_1PASSWORD",
+            "DOTENVX_NO_BITWARDEN",
+            "DOTENVX_NO_NATIVE",
+            "DOTENVX_NO_ARMOR",
+            "DOTENVX_NO_OPS",
+            "DOTENVX_NO_VLT",
+            "DOTENVX_OPS_OFF",
+        ] {
+            command.env(off, "true");
+        }
+        command
+    };
+
+    // dotenvx before 1.55.0 puts the `-f` path into a shell command line, where a folder name
+    // runs a command, and 1.55 asks a `dotenvx-ops` on `PATH` for the key, which no variable
+    // turns off.
+    let probe = dotenvx()
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return anyhow!(e).context("cannot run dotenvx");
+            }
             // A project's own dotenvx, in `node_modules/.bin` say, runs from that folder's full
             // path: the user then chose it, not the repository.
-            let skipped = skipped
+            let (why, hint) = match skipped
                 .iter()
-                .find_map(|dir| dotenv::shell_word(dir.as_os_str()));
-            let (why, hint) = match skipped {
+                .find_map(|dir| dotenv::shell_word(dir.as_os_str()))
+            {
                 Some(dir) => (
                     "is only in a relative PATH entry, which bitfort does not run programs from",
                     format!("PATH=\"$PWD\"/{dir}:\"$PATH\" {retry}"),
@@ -780,10 +791,28 @@ fn read_dotenvx(
                 format!("`--from dotenvx` runs dotenvx to decrypt the file, and dotenvx {why}"),
                 hint,
             )
-        } else {
-            anyhow!(e).context("cannot run dotenvx")
-        }
-    })?;
+        })?;
+    let version = String::from_utf8_lossy(&probe.stdout);
+    if !probe.status.success() || !dotenvx_is_supported(version.trim()) {
+        return Err(Failure::hinted(
+            format!(
+                "`--from dotenvx` needs dotenvx 1.56.0 or later, and this dotenvx reports `{}`: \
+                 an older one can run a command that the repository chose",
+                dotenv::escaped(version.trim().as_bytes())
+            ),
+            "npm install --global @dotenvx/dotenvx@latest",
+        ));
+    }
+
+    // `-f` names the file in dotenvx 1.x (`--env-file`) and 2.x (`--file`) alike. dotenvx
+    // keeps the terminal, so its own errors and any question it asks reach the user.
+    let output = dotenvx()
+        .args(["get", "--format", "json", "--strict", "--overload", "-f"])
+        .arg(&file)
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .output()
+        .context("cannot run dotenvx")?;
     let stdout = Zeroizing::new(output.stdout);
     if !output.status.success() {
         let stores = if has_keys {
@@ -828,6 +857,49 @@ fn read_dotenvx(
         pairs.push((key, value));
     }
     Ok(pairs)
+}
+
+/// Whether `version`, as `dotenvx --version` prints it, reads as 1.56.0 or later.
+fn dotenvx_is_supported(version: &str) -> bool {
+    let mut parts = version.split('.').map(str::parse::<u64>);
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= (1, 56)
+    )
+}
+
+/// An empty folder made for one process to run in, removed with what it holds when dropped.
+struct EmptyFolder(std::path::PathBuf);
+
+impl EmptyFolder {
+    /// A new folder in the temp folder that only this user can open. A name is used only when
+    /// it is new, so the folder is never one that something else made or links to.
+    fn new() -> Result<Self> {
+        let temp = std::env::temp_dir();
+        for n in 0..100 {
+            let path = temp.join(format!("bitfort-{}-{n}", std::process::id()));
+            let mut folder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+            match folder.create(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                made => {
+                    made.with_context(|| format!("cannot make a folder in {}", temp.display()))?;
+                    return Ok(Self(path));
+                }
+            }
+        }
+        bail!(
+            "cannot make a folder in {}: every name is taken",
+            temp.display()
+        )
+    }
+}
+
+impl Drop for EmptyFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The prefixes of the values that dotenvx 2.x reads from a password manager: 1Password, then
@@ -3717,6 +3789,43 @@ fn warn_oversized(vault: &Vault) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// dotenvx 1.56.0 is the first that runs no command the repository chose: before it, a folder
+    /// name or a key from dotenvx Ops can. A version that does not read as one is refused.
+    #[test]
+    fn dotenvx_from_1_56_is_supported() {
+        for version in ["1.56.0", "1.75.1", "2.0.0", "2.38.2", "3.0.0-rc1", "10.0"] {
+            assert!(dotenvx_is_supported(version), "{version}");
+        }
+        for version in [
+            "1.55.1",
+            "1.54.1",
+            "1.9.0",
+            "0.99.0",
+            "1",
+            "",
+            "v2.38.2",
+            "dotenvx 2.38.2",
+        ] {
+            assert!(!dotenvx_is_supported(version), "{version}");
+        }
+    }
+
+    /// The folder is new, empty and private, and it goes with what it holds.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_folder_is_private_and_removed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (first, second) = (EmptyFolder::new().unwrap(), EmptyFolder::new().unwrap());
+        assert_ne!(first.0, second.0);
+        let path = first.0.clone();
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::write(path.join("left"), "").unwrap();
+        drop(first);
+        assert!(!path.exists());
+    }
 
     /// A tracked entry with nothing on disk is not the key file; one that cannot be looked up
     /// for another reason could be, so the check stops instead of passing it.

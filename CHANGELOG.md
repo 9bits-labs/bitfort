@@ -4,6 +4,11 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## Unreleased
+
+- The `safe.directory` caution starts on its own line. It ran into the path at the end of git's
+  advice.
+
 ## 0.2.0 - 2026-12-20
 
 Rollback protection now covers more ways to bring back an older roster or vault, and every

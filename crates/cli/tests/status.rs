@@ -223,15 +223,23 @@ fn the_safe_directory_advice_says_to_trust_only_a_repository_you_created() {
             real_git().display()
         ),
     );
-    bf(f.dir.path(), &f.id)
+    let out = bf(f.dir.path(), &f.id)
         .env("PATH", path_with(bin.path()))
         .args(["get", "API_KEY"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("safe.directory"))
-        .stderr(predicate::str::contains(
-            "only for a repository that you or your CI created",
-        ));
+        .get_output()
+        .stderr
+        .clone();
+    // On a line of its own: git's advice ends with the path, which the caution ran into.
+    let stderr = String::from_utf8(out).unwrap();
+    assert!(
+        stderr.lines().any(|line| line
+            .trim_start()
+            .starts_with("Add that exception only for a repository that you or your CI created")),
+        "{stderr}"
+    );
 }
 
 #[test]

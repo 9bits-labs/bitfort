@@ -254,8 +254,9 @@ pub fn locate(dir: &Path) -> Result<Option<(PathBuf, bool)>> {
             // it gives the same advice for a `.git` that someone else put in a folder above the
             // project, such as `/tmp/.git`. Git runs commands that a repository's config names
             // (`core.fsmonitor`), so trusting that one lets its owner run commands as the user.
+            // On a line of its own: git's advice ends with the path, which the caution ran into.
             let caution = if why.contains("safe.directory") {
-                " Add that exception only for a repository that you or your CI created: git runs \
+                "\nAdd that exception only for a repository that you or your CI created: git runs \
                  commands that a repository's config names, so trusting one that another user \
                  owns lets that user run commands as you."
             } else {

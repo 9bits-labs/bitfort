@@ -4,7 +4,10 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
-## Unreleased
+## 0.2.1 - 2026-12-20
+
+Fixes for problems found in 0.2.0. If your CI runs `verify --strict` without an identity, it now
+fails when an older vault is put back, as it already did with one.
 
 - `verify --strict` and `status` now see an older `vault.enc` put back with no identity, or with
   one that holds no seat, as a CI gate usually runs. 0.2.0 checked it only for a vault it could

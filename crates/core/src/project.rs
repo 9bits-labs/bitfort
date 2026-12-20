@@ -2657,6 +2657,9 @@ mod tests {
         let err = read_capped(Path::new("/dev/zero"), 1024).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::FileTooLarge, "{err}");
         assert!(err.to_string().contains("larger than 1024 bytes"), "{err}");
+        // A limit of whole MiB is given in MiB, as `FILE_LIMIT` is.
+        let err = read_capped(Path::new("/dev/zero"), 1024 * 1024).unwrap_err();
+        assert!(err.to_string().contains("larger than 1 MiB"), "{err}");
         // procfs refuses a read whose length is not a multiple of 8, which the limit asks for
         // at its end, so that read ends with an error rather than at the limit.
         #[cfg(target_os = "linux")]
@@ -4583,6 +4586,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".env"), "A=1\n").unwrap();
         assert!(!at(dir.path()).dotenv_files().unwrap()[0].tracked);
+    }
+
+    /// Found by mutation testing: with no dotenv file there is nothing to ask git about, so
+    /// `dotenv_files` does not read the index.
+    #[test]
+    fn dotenv_files_do_not_read_the_index_when_there_is_no_dotenv_file() {
+        let (repo, project) = project_in_repo("app");
+        std::fs::write(repo.path().join(".git/index"), "not an index").unwrap();
+        assert!(project.dotenv_files().unwrap().is_empty());
+        std::fs::write(project.root().join(".env"), "A=1\n").unwrap();
+        assert!(
+            project.dotenv_files().is_err(),
+            "the index is read for a dotenv file"
+        );
     }
 
     #[test]

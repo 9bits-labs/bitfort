@@ -18,8 +18,8 @@ use bitfort_core::project::{
 };
 use bitfort_core::vault::{Drift, VALUE_SIZE_WARN};
 use bitfort_core::{
-    clock, config, dotenv, keystore, scan, wordlist, Config, DecryptionKey, Identity, Invite,
-    Member, Role, Roster, Vault,
+    clock, config, dotenv, keystore, scan, search_path, wordlist, Config, DecryptionKey, Identity,
+    Invite, Member, Role, Roster, Vault,
 };
 
 use crate::ui::{outln, Failure, Level, Ui, WRITE_FAILED};
@@ -47,6 +47,7 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
 
     // The same refusal, before anything is written or asked: the commit offer below needs the
     // repository, and a `.git` git will not read would otherwise send it to `git init`.
+    warn_skipped("git");
     bitfort_core::git::repo_root(&root)?;
 
     if ui.interactive() {
@@ -486,11 +487,13 @@ pub fn import(
     let identity = load_identity()?;
     let mut vault = open_vault(project, env, &identity, &verified, Use::Rewrite)?;
 
+    // The command this import suggests for a file that dotenvx encrypted.
+    let retry = import_command(path, start, env, " --from dotenvx");
     let mut pairs = match from {
         ImportFrom::Dotenv => read_dotenv(path)?,
         // A cloned repository names the folders, so the question shows them escaped
         // (`dotenv::escaped`): one could rewrite or reorder the line the user reads.
-        ImportFrom::Dotenvx => read_dotenvx(path, |keys| {
+        ImportFrom::Dotenvx => read_dotenvx(path, &retry, |keys| {
             ui.confirm(
                 &format!(
                     "dotenvx will decrypt {} with {}, and run any `$(...)` in its values. Is that \
@@ -499,7 +502,7 @@ pub fn import(
                     dotenv::escaped(keys.as_os_str().as_encoded_bytes())
                 ),
                 yes,
-                &dotenvx_import_command(path, start, env, " --yes"),
+                &import_command(path, start, env, " --from dotenvx --yes"),
             )
         })?,
     };
@@ -518,7 +521,7 @@ pub fn import(
                 "{key} in {} is encrypted by dotenvx; a plain import would store the ciphertext",
                 path.display()
             ),
-            dotenvx_import_command(path, start, env, ""),
+            retry,
         ));
     }
     // dotenvx's own keys, which its files carry beside the secrets: the public one is no
@@ -582,19 +585,33 @@ pub fn import(
     Ok(())
 }
 
-/// The `bitfort import --from dotenvx` command for `path`, with this import's environment, its
-/// `--dir` and `flags`. Where a name has no shell word ([`dotenv::shell_word`]), placeholders
-/// take the place of both. The file comes last, so a placeholder ends the command, where a paste
-/// of it is a syntax error and runs nothing; elsewhere the shell reads `<PATH>` as two
-/// redirections.
-fn dotenvx_import_command(path: &Path, start: Option<&Path>, env: &str, flags: &str) -> String {
+/// The `bitfort import` command for `path`, with `flags`, and the environment and `--dir`
+/// (`start`) of the command that suggests it. Where a name has no shell word
+/// ([`dotenv::shell_word`]), placeholders take the place of both. The file comes last, so a
+/// placeholder ends the command, where a paste of it is a syntax error and runs nothing;
+/// elsewhere the shell reads `<PATH>` as two redirections.
+fn import_command(path: &Path, start: Option<&Path>, env: &str, flags: &str) -> String {
     let word = |name: &Path| dotenv::shell_word(name.as_os_str());
     let (dir, file) = match (start.map(word), word(path)) {
         (Some(None), _) | (_, None) => (start.map(|_| "<DIR>".to_string()), "<PATH>".into()),
         (dir, Some(file)) => (dir.flatten(), file),
     };
     let dir = dir.map_or_else(String::new, |dir| format!(" --dir {dir}"));
-    format!("bitfort import --from dotenvx{flags} --env {env}{dir} {file}")
+    format!("bitfort import{flags} --env {env}{dir} {file}")
+}
+
+/// Warn about each relative `PATH` entry that holds the `program` a shell would run, which
+/// bitfort does not run ([`search_path::skipped`]), and return those entries.
+fn warn_skipped(program: &str) -> Vec<std::path::PathBuf> {
+    let skipped = search_path::skipped(program);
+    for dir in &skipped {
+        eprintln!(
+            "warning: PATH entry {} holds a {program} that bitfort does not run: it runs \
+             {program} only from absolute PATH entries",
+            dotenv::escaped(dir.as_os_str().as_encoded_bytes())
+        );
+    }
+    skipped
 }
 
 /// The pairs of a dotenv file, read directly.
@@ -623,21 +640,21 @@ fn read_dotenv(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
 /// makes a value it cannot decrypt fail the run with no output; without it dotenvx exits 1
 /// and still prints the ciphertext. `--overload` reads the file's value of a name that is also
 /// set in this environment. The values pass through a pipe, never a file (invariant 1).
-/// `confirm_key` asks whether the `.env.keys` that dotenvx would decrypt with is the user's.
+/// `retry` is the import command, for a hint. `confirm_key` asks whether the `.env.keys` that
+/// dotenvx would decrypt with is the user's.
 fn read_dotenvx(
     path: &Path,
+    retry: &str,
     confirm_key: impl FnOnce(&Path) -> Result<bool>,
 ) -> Result<Vec<(String, Zeroizing<String>)>> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     // The file by its real folder and its own name: the checks below and dotenvx all read that
-    // one. dotenvx reads `.env.keys` beside the path it is given, and from its working folder
-    // when a `DOTENV_PRIVATE_KEY*` variable is set, so it runs in that folder, and the only key
-    // file it can read is the one checked below. A symlinked file stops the import: dotenvx
-    // would follow it on its own (one through `/proc/self/cwd` follows the working folder of
-    // the process that opens it), and resolving it here would move the key file to wherever a
-    // cloned repository points it. A real path never starts with `-`, so dotenvx cannot read it
-    // as an option.
+    // one. dotenvx reads `.env.keys` beside the path it is given, the key file checked below. A
+    // symlinked file stops the import: dotenvx would follow it on its own (one through
+    // `/proc/self/cwd` follows the working folder of the process that opens it), and resolving
+    // it here would move the key file to wherever a cloned repository points it. A real path
+    // never starts with `-`, so dotenvx cannot read it as an option.
     let file =
         std::path::absolute(path).with_context(|| format!("cannot read {}", path.display()))?;
     let name = file
@@ -693,45 +710,122 @@ fn read_dotenvx(
     // manager can write one, and the repository decides what git ignores, so nothing in git
     // tells the two apart. The user says, with its path in front of them (`confirm_key`).
     let keys = dir.join(".env.keys");
-    if keys.is_file() && !confirm_key(&keys)? {
+    let has_keys = keys.is_file();
+    if has_keys && !confirm_key(&keys)? {
         bail!(
             "the import stops: {} is not confirmed as your key file",
             dotenv::escaped(keys.as_os_str().as_encoded_bytes())
         );
     }
 
-    let mut command = Command::new("dotenvx");
+    // A dotenvx in a relative PATH entry is one the repository chose ([`search_path`]).
+    let skipped = warn_skipped("dotenvx");
+    // dotenvx 1.30 to 1.72 run a program or module from their working folder as they read a file
+    // (`node_modules/.bin/dotenvx-pro`, `dotenvx-ops`, `dotenvx-vlt` or `dotenvx-armor`, or the
+    // module `@dotenvx/dotenvx-pro`), and with a `DOTENV_PRIVATE_KEY*` variable set, dotenvx also
+    // reads `.env.keys` there. So dotenvx runs in an empty folder made for it, never in the
+    // repository, and reads the file by its absolute path.
+    let empty = EmptyFolder::new()?;
+    let dotenvx = || {
+        let mut command = search_path::command("dotenvx");
+        command.current_dir(&empty.0);
+        // dotenvx is another program, and needs none of the identity variables (invariant 6).
+        for key in keystore::IDENTITY_VARS {
+            command.env_remove(key);
+        }
+        // With a convention set, dotenvx 2.x also reads `.env.local` and the like from its
+        // working folder, files that no check here read.
+        command
+            .env_remove("DOTENV_CONVENTION")
+            .env_remove("DOTENV_CONFIG_CONVENTION");
+        // dotenvx 2.x reads an `op://` value from the user's 1Password (`op read`) and a `bw://`
+        // one from Bitwarden (`bw get`), so a value the repository wrote would put one of the
+        // user's secrets in the vault; with these set it leaves them as text, and they are
+        // refused below. It also finds a private key by the public key the file names, in the
+        // user's OS keychain, 1Password, Bitwarden or dotenvx Armor, and dotenvx 1.56 to 1.72 in
+        // dotenvx Ops, through a `dotenvx-ops`, `dotenvx-vlt` or `dotenvx-armor` program. Such a
+        // key serves every folder, and a public key is public, so a repository could ship a file
+        // encrypted to it with a `$(...)` in a value, which runs as dotenvx decrypts it. These
+        // turn every store off: only the key file asked about above, or a `DOTENV_PRIVATE_KEY*`
+        // variable the user sets, decrypts. A version without a store ignores its variable.
+        for off in [
+            "DOTENVX_NO_1PASSWORD",
+            "DOTENVX_NO_BITWARDEN",
+            "DOTENVX_NO_NATIVE",
+            "DOTENVX_NO_ARMOR",
+            "DOTENVX_NO_OPS",
+            "DOTENVX_NO_VLT",
+            "DOTENVX_OPS_OFF",
+        ] {
+            command.env(off, "true");
+        }
+        command
+    };
+
+    // dotenvx before 1.55.0 puts the `-f` path into a shell command line, where a folder name
+    // runs a command, and 1.55 asks a `dotenvx-ops` on `PATH` for the key, which no variable
+    // turns off.
+    let probe = dotenvx()
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return anyhow!(e).context("cannot run dotenvx");
+            }
+            // A project's own dotenvx, in `node_modules/.bin` say, runs from that folder's full
+            // path: the user then chose it, not the repository.
+            let (why, hint) = match skipped
+                .iter()
+                .find_map(|dir| dotenv::shell_word(dir.as_os_str()))
+            {
+                Some(dir) => (
+                    "is only in a relative PATH entry, which bitfort does not run programs from",
+                    format!("PATH=\"$PWD\"/{dir}:\"$PATH\" {retry}"),
+                ),
+                None => (
+                    "is not on PATH",
+                    "npm install --global @dotenvx/dotenvx".to_string(),
+                ),
+            };
+            Failure::hinted(
+                format!("`--from dotenvx` runs dotenvx to decrypt the file, and dotenvx {why}"),
+                hint,
+            )
+        })?;
+    let version = String::from_utf8_lossy(&probe.stdout);
+    if !probe.status.success() || !dotenvx_is_supported(version.trim()) {
+        return Err(Failure::hinted(
+            format!(
+                "`--from dotenvx` needs dotenvx 1.56.0 or later, and this dotenvx reports `{}`: \
+                 an older one can run a command that the repository chose",
+                dotenv::escaped(version.trim().as_bytes())
+            ),
+            "npm install --global @dotenvx/dotenvx@latest",
+        ));
+    }
+
     // `-f` names the file in dotenvx 1.x (`--env-file`) and 2.x (`--file`) alike. dotenvx
     // keeps the terminal, so its own errors and any question it asks reach the user.
-    command
+    let output = dotenvx()
         .args(["get", "--format", "json", "--strict", "--overload", "-f"])
         .arg(&file)
-        .current_dir(dir)
         .stdin(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    // dotenvx is another program, and needs none of the identity variables (invariant 6).
-    for key in keystore::IDENTITY_VARS {
-        command.env_remove(key);
-    }
-    // With a convention set, dotenvx 2.x also reads `.env.local` and the like from its working
-    // folder, files that no check here read.
-    command
-        .env_remove("DOTENV_CONVENTION")
-        .env_remove("DOTENV_CONFIG_CONVENTION");
-    let output = command.output().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            Failure::hinted(
-                "`--from dotenvx` runs dotenvx to decrypt the file, and dotenvx is not on PATH",
-                "npm install --global @dotenvx/dotenvx",
-            )
-        } else {
-            anyhow!(e).context("cannot run dotenvx")
-        }
-    })?;
+        .stderr(Stdio::inherit())
+        .output()
+        .context("cannot run dotenvx")?;
     let stdout = Zeroizing::new(output.stdout);
     if !output.status.success() {
+        let stores = if has_keys {
+            ""
+        } else {
+            ". dotenvx may not take a private key from your OS keychain, 1Password, Bitwarden, \
+             dotenvx Armor or dotenvx Ops here: set it as DOTENV_PRIVATE_KEY with the ending of \
+             the file's DOTENV_PUBLIC_KEY name (DOTENV_PRIVATE_KEY_PRODUCTION, say)"
+        };
         bail!(
-            "dotenvx could not read {} ({}); its message is above",
+            "dotenvx could not read {} ({}); its message is above{stores}",
             path.display(),
             output.status
         );
@@ -751,10 +845,68 @@ fn read_dotenvx(
         if value.starts_with(dotenv::DOTENVX_CIPHERTEXT) {
             bail!("dotenvx printed {key} still encrypted; check that its private key is set");
         }
+        if let Some(prefix) = SECRET_REFERENCES
+            .iter()
+            .find(|prefix| value.starts_with(*prefix))
+        {
+            bail!(
+                "{key} in {} holds a reference that dotenvx reads from a password manager \
+                 (`{prefix}`); bitfort imports no such value. Remove it, import, then add {key} \
+                 with `bitfort set {key}`",
+                path.display()
+            );
+        }
         pairs.push((key, value));
     }
     Ok(pairs)
 }
+
+/// Whether `version`, as `dotenvx --version` prints it, reads as 1.56.0 or later.
+fn dotenvx_is_supported(version: &str) -> bool {
+    let mut parts = version.split('.').map(str::parse::<u64>);
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= (1, 56)
+    )
+}
+
+/// An empty folder made for one process to run in, removed with what it holds when dropped.
+struct EmptyFolder(std::path::PathBuf);
+
+impl EmptyFolder {
+    /// A new folder in the temp folder that only this user can open. A name is used only when
+    /// it is new, so the folder is never one that something else made or links to.
+    fn new() -> Result<Self> {
+        let temp = std::env::temp_dir();
+        for n in 0..100 {
+            let path = temp.join(format!("bitfort-{}-{n}", std::process::id()));
+            let mut folder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+            match folder.create(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                made => {
+                    made.with_context(|| format!("cannot make a folder in {}", temp.display()))?;
+                    return Ok(Self(path));
+                }
+            }
+        }
+        bail!(
+            "cannot make a folder in {}: every name is taken",
+            temp.display()
+        )
+    }
+}
+
+impl Drop for EmptyFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The prefixes of the values that dotenvx 2.x reads from a password manager: 1Password, then
+/// Bitwarden.
+const SECRET_REFERENCES: [&str; 2] = ["op://", "bw://"];
 
 /// Stop when the `.env.keys` in `dir`, a real path, which dotenvx decrypts with, came with a
 /// repository.
@@ -2271,7 +2423,10 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     // checks - so a new state cannot be added here and forgotten. It was forgotten: this ran
     // as a chain of `matches!` arms, `Unreadable` had no arm, and a deleted vault printed its
     // failure line and then "all set".
-    let (committed, cleanup) = (plaintext.committed_step(), plaintext.cleanup_step(env));
+    let (committed, cleanup) = (
+        plaintext.committed_step(),
+        plaintext.cleanup_step(env, start),
+    );
     let next_step = if roster.is_err() {
         "roster does not verify - run `bitfort verify` and confirm the anchor matches the value published out-of-band"
     } else {
@@ -2372,6 +2527,9 @@ struct Plaintext {
 /// One plaintext `.env*` file and what it holds.
 struct PlaintextFile {
     name: std::ffi::OsString,
+    /// The file as a command typed in the current folder names it: by its name from the project
+    /// root, and by its full path from anywhere else, where its name is another file.
+    typed: std::path::PathBuf,
     /// Whether git tracks the file, so that its content is in history.
     tracked: bool,
     /// Whether it is a template, such as `.env.example`, which lists its keys on purpose.
@@ -2411,6 +2569,9 @@ impl Plaintext {
             return Ok(Self::default());
         }
         let ignore = project.load_scan_ignore()?;
+        let at_root = std::env::current_dir()
+            .and_then(std::fs::canonicalize)
+            .is_ok_and(|dir| dir == project.root());
         let mut matcher = scan::Matcher::default();
         let (mut checked, mut not_checked) = (Vec::new(), Vec::new());
         for name in project.environments_on_disk()? {
@@ -2442,8 +2603,14 @@ impl Plaintext {
                         Ok(content) => (matcher.check_dotenv(&content), None),
                         Err(e) => (scan::DotenvCheck::default(), Some(e.to_string())),
                     };
+                let name = file.path.file_name().unwrap_or_default().to_os_string();
                 PlaintextFile {
-                    name: file.path.file_name().unwrap_or_default().to_os_string(),
+                    typed: if at_root {
+                        name.clone().into()
+                    } else {
+                        file.path
+                    },
+                    name,
                     tracked: file.tracked,
                     template: file.template,
                     found,
@@ -2522,7 +2689,7 @@ impl Plaintext {
             .iter()
             .find(|f| f.tracked && !f.found.values.is_empty())
             .or_else(|| self.files.iter().find(|f| f.tracked && !f.template))?;
-        let remove = match dotenv::shell_word(&file.name) {
+        let remove = match dotenv::shell_word(file.typed.as_os_str()) {
             Some(word) => format!("run `git rm --cached {word}`"),
             None => "remove it from git with `git rm --cached`".to_string(),
         };
@@ -2540,8 +2707,8 @@ impl Plaintext {
 
     /// The next step for the files once nothing more urgent is left: import the keys a file
     /// has that the vaults lack, then delete a file that holds vault values. Importing comes
-    /// first, so that deleting the file does not lose a key.
-    fn cleanup_step(&self, env: &str) -> Option<String> {
+    /// first, so that deleting the file does not lose a key. `start` is the `--dir` of `status`.
+    fn cleanup_step(&self, env: &str, start: Option<&Path>) -> Option<String> {
         if let Some(file) = self.files.iter().find(|f| f.new_keys().is_some()) {
             // A file dotenvx encrypted holds ciphertext, which only `--from dotenvx` reads.
             let from = if file.found.dotenvx {
@@ -2549,17 +2716,14 @@ impl Plaintext {
             } else {
                 ""
             };
-            let import = match dotenv::shell_word(&file.name) {
-                Some(word) => format!("import them: `bitfort import{from} {word} --env {env}`"),
-                None => format!("rename it and import them with `bitfort import{from}`"),
-            };
+            let import = import_command(&file.typed, start, env, from);
             // `import` refuses the whole file for one name a vault refuses.
             let first = match file.found.refused.first() {
                 Some(key) => format!("remove `{key}` from it, which a vault refuses, then "),
                 None => String::new(),
             };
             return Some(format!(
-                "`{}` has keys the vaults lack - {first}{import}",
+                "`{}` has keys the vaults lack - {first}import them: `{import}`",
                 file.shown()
             ));
         }
@@ -3376,7 +3540,7 @@ fn discover(start: Option<&Path>) -> Result<bitfort_core::Project> {
         Some(d) => d.to_path_buf(),
         None => std::env::current_dir().context("cannot determine current directory")?,
     };
-    bitfort_core::Project::discover(&start).map_err(|e| {
+    let project = bitfort_core::Project::discover(&start).map_err(|e| {
         // `bitfort init` fixes a missing project, not an unresolvable `--dir`; withhold the
         // hint when the start path itself doesn't exist so we don't suggest the wrong fix.
         if start.exists() {
@@ -3384,7 +3548,10 @@ fn discover(start: Option<&Path>) -> Result<bitfort_core::Project> {
         } else {
             e.into()
         }
-    })
+    })?;
+    // Every command that opens a project asks git about it.
+    warn_skipped("git");
+    Ok(project)
 }
 
 /// Load the key for a read path, adding a hint about the headless path when none is configured
@@ -3650,6 +3817,43 @@ fn warn_oversized(vault: &Vault) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// dotenvx 1.56.0 is the first that runs no command the repository chose: before it, a folder
+    /// name or a key from dotenvx Ops can. A version that does not read as one is refused.
+    #[test]
+    fn dotenvx_from_1_56_is_supported() {
+        for version in ["1.56.0", "1.75.1", "2.0.0", "2.38.2", "3.0.0-rc1", "10.0"] {
+            assert!(dotenvx_is_supported(version), "{version}");
+        }
+        for version in [
+            "1.55.1",
+            "1.54.1",
+            "1.9.0",
+            "0.99.0",
+            "1",
+            "",
+            "v2.38.2",
+            "dotenvx 2.38.2",
+        ] {
+            assert!(!dotenvx_is_supported(version), "{version}");
+        }
+    }
+
+    /// The folder is new, empty and private, and it goes with what it holds.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_folder_is_private_and_removed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (first, second) = (EmptyFolder::new().unwrap(), EmptyFolder::new().unwrap());
+        assert_ne!(first.0, second.0);
+        let path = first.0.clone();
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::write(path.join("left"), "").unwrap();
+        drop(first);
+        assert!(!path.exists());
+    }
 
     /// A tracked entry with nothing on disk is not the key file; one that cannot be looked up
     /// for another reason could be, so the check stops instead of passing it.

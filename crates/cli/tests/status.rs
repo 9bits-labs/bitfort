@@ -818,6 +818,70 @@ fn status_suggests_an_import_that_works_from_where_it_runs() {
         .stdout(predicate::str::contains("SUB_KEY").not());
 }
 
+/// Regression: a relative PATH entry such as `node_modules/.bin` made every command run the
+/// repository's `git`, which answers the anti-rollback questions (reproduced on 0.2.1). That
+/// `git` does not run, and a warning names the entry, once. An empty entry is the current
+/// folder, so it is relative too. No warning comes from an entry behind an absolute one that
+/// holds git, which a shell would not run either, or from a command that opens no project.
+#[test]
+fn a_git_in_a_relative_path_entry_does_not_run() {
+    let f = init_git_project();
+    let bin = f.dir.path().join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\nexit 1\n";
+    fake_program(&bin, "git", script);
+    fake_program(f.dir.path(), "git", script);
+    std::fs::create_dir(f.dir.path().join("empty")).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    for (entry, path) in [
+        (
+            "node_modules/.bin",
+            format!("empty:node_modules/.bin:{path}"),
+        ),
+        (".", format!("empty::{path}")),
+    ] {
+        let out = bf(f.dir.path(), &f.id)
+            .env("PATH", &path)
+            .arg("status")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "enforced against committed history",
+            ))
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let warning = format!("warning: PATH entry {entry} holds a git that bitfort does not run");
+        assert_eq!(stderr.matches(&warning).count(), 1, "{stderr}");
+        // Only an entry that holds a git is named.
+        assert_eq!(stderr.matches("warning: PATH entry").count(), 1, "{stderr}");
+        bf(f.dir.path(), &f.id)
+            .env("PATH", &path)
+            .args(["completions", "zsh"])
+            .assert()
+            .success()
+            .stderr("");
+    }
+    bf(f.dir.path(), &f.id)
+        .env("PATH", format!("{path}:node_modules/.bin:"))
+        .arg("status")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("warning: PATH entry").not());
+    let elsewhere = tempfile::tempdir().unwrap();
+    fake_program(elsewhere.path(), "git", script);
+    bf(elsewhere.path(), &f.id)
+        .env("PATH", format!(":{path}"))
+        .arg("list")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no .bitfort/ found"))
+        .stderr(predicate::str::contains("warning").not());
+    assert!(!elsewhere.path().join("ran").exists());
+    assert!(!bin.join("ran").exists());
+    assert!(!f.dir.path().join("ran").exists());
+}
+
 /// A file that cannot be read is a line of the readout, not an error: a cloned repository can
 /// commit a link to a file only root reads, and the error printed its name unescaped.
 #[cfg(unix)]

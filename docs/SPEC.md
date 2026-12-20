@@ -241,7 +241,10 @@ version; a shallow clone carries no predecessors at all; and any git failure rea
 history". Reading the chain from a file makes verification **total** - it works in a shallow
 clone, in an exported tarball, and with no `git` binary on `PATH`. Git keeps exactly one job, the
 anti-rollback witness, because that check needs an append-only record nothing in the working tree
-can provide.
+can provide. So the `git` that answers must not be the repository's: bitfort runs `git` (and
+`import --from dotenvx` runs `dotenvx`) only from an absolute `PATH` entry, and gives it a `PATH`
+without the relative entries. A relative entry, such as `node_modules/.bin`, `.` or an empty one,
+is a folder of whatever repository the command runs in; one that holds the program gets a warning.
 
 **Validity rules:**
 - A roster is **structurally valid** if at least one signature verifies (over the signing bytes)

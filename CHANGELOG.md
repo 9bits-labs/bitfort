@@ -11,6 +11,11 @@ into that version's GitHub release notes.
   with `--dir`, it left `--dir` out. It now names the file by its full path from anywhere but
   the project root, and keeps `--dir`. The `git rm --cached` command it suggests for a committed
   `.env` file names the file the same way.
+- bitfort runs `git`, and `import --from dotenvx` runs `dotenvx`, only from a directory that
+  `PATH` gives by its full path, and warns about a relative entry that holds the one a shell would
+  run. With a relative entry such as `node_modules/.bin` on `PATH`, every command ran the
+  repository's `git`, which answers the rollback checks, and `import --from dotenvx` ran the
+  repository's `dotenvx` and stored what it printed.
 
 ## 0.2.1 - 2026-12-20
 

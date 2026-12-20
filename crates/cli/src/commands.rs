@@ -17,8 +17,8 @@ use bitfort_core::project::{
 };
 use bitfort_core::vault::{Drift, VALUE_SIZE_WARN};
 use bitfort_core::{
-    clock, config, dotenv, keystore, scan, wordlist, Config, DecryptionKey, Identity, Invite,
-    Member, Role, Roster, Vault,
+    clock, config, dotenv, keystore, scan, search_path, wordlist, Config, DecryptionKey, Identity,
+    Invite, Member, Role, Roster, Vault,
 };
 
 use crate::ui::{outln, Failure, Level, Ui, WRITE_FAILED};
@@ -46,6 +46,7 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
 
     // The same refusal, before anything is written or asked: the commit offer below needs the
     // repository, and a `.git` git will not read would otherwise send it to `git init`.
+    warn_skipped("git");
     bitfort_core::git::repo_root(&root)?;
 
     if ui.interactive() {
@@ -485,11 +486,13 @@ pub fn import(
     let identity = load_identity()?;
     let mut vault = open_vault(project, env, &identity, &verified, Use::Rewrite)?;
 
+    // The command this import suggests for a file that dotenvx encrypted.
+    let retry = import_command(path, start, env, " --from dotenvx");
     let mut pairs = match from {
         ImportFrom::Dotenv => read_dotenv(path)?,
         // A cloned repository names the folders, so the question shows them escaped
         // (`dotenv::escaped`): one could rewrite or reorder the line the user reads.
-        ImportFrom::Dotenvx => read_dotenvx(path, |keys| {
+        ImportFrom::Dotenvx => read_dotenvx(path, &retry, |keys| {
             ui.confirm(
                 &format!(
                     "dotenvx will decrypt {} with {}, and run any `$(...)` in its values. Is that \
@@ -517,7 +520,7 @@ pub fn import(
                 "{key} in {} is encrypted by dotenvx; a plain import would store the ciphertext",
                 path.display()
             ),
-            import_command(path, start, env, " --from dotenvx"),
+            retry,
         ));
     }
     // dotenvx's own keys, which its files carry beside the secrets: the public one is no
@@ -596,6 +599,20 @@ fn import_command(path: &Path, start: Option<&Path>, env: &str, flags: &str) -> 
     format!("bitfort import{flags} --env {env}{dir} {file}")
 }
 
+/// Warn about each relative `PATH` entry that holds the `program` a shell would run, which
+/// bitfort does not run ([`search_path::skipped`]), and return those entries.
+fn warn_skipped(program: &str) -> Vec<std::path::PathBuf> {
+    let skipped = search_path::skipped(program);
+    for dir in &skipped {
+        eprintln!(
+            "warning: PATH entry {} holds a {program} that bitfort does not run: it runs \
+             {program} only from absolute PATH entries",
+            dotenv::escaped(dir.as_os_str().as_encoded_bytes())
+        );
+    }
+    skipped
+}
+
 /// The pairs of a dotenv file, read directly.
 fn read_dotenv(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
     let contents = Zeroizing::new(
@@ -621,12 +638,14 @@ fn read_dotenv(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
 /// makes a value it cannot decrypt fail the run with no output; without it dotenvx exits 1
 /// and still prints the ciphertext. `--overload` reads the file's value of a name that is also
 /// set in this environment. The values pass through a pipe, never a file (invariant 1).
-/// `confirm_key` asks whether the `.env.keys` that dotenvx would decrypt with is the user's.
+/// `retry` is the import command, for a hint. `confirm_key` asks whether the `.env.keys` that
+/// dotenvx would decrypt with is the user's.
 fn read_dotenvx(
     path: &Path,
+    retry: &str,
     confirm_key: impl FnOnce(&Path) -> Result<bool>,
 ) -> Result<Vec<(String, Zeroizing<String>)>> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     // The file by its real folder and its own name: the checks below and dotenvx all read that
     // one. dotenvx reads `.env.keys` beside the path it is given, and from its working folder
@@ -698,7 +717,9 @@ fn read_dotenvx(
         );
     }
 
-    let mut command = Command::new("dotenvx");
+    // A dotenvx in a relative PATH entry is one the repository chose ([`search_path`]).
+    let skipped = warn_skipped("dotenvx");
+    let mut command = search_path::command("dotenvx");
     // `-f` names the file in dotenvx 1.x (`--env-file`) and 2.x (`--file`) alike. dotenvx
     // keeps the terminal, so its own errors and any question it asks reach the user.
     command
@@ -718,9 +739,24 @@ fn read_dotenvx(
         .env_remove("DOTENV_CONFIG_CONVENTION");
     let output = command.output().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
+            // A project's own dotenvx, in `node_modules/.bin` say, runs from that folder's full
+            // path: the user then chose it, not the repository.
+            let skipped = skipped
+                .iter()
+                .find_map(|dir| dotenv::shell_word(dir.as_os_str()));
+            let (why, hint) = match skipped {
+                Some(dir) => (
+                    "is only in a relative PATH entry, which bitfort does not run programs from",
+                    format!("PATH=\"$PWD\"/{dir}:\"$PATH\" {retry}"),
+                ),
+                None => (
+                    "is not on PATH",
+                    "npm install --global @dotenvx/dotenvx".to_string(),
+                ),
+            };
             Failure::hinted(
-                "`--from dotenvx` runs dotenvx to decrypt the file, and dotenvx is not on PATH",
-                "npm install --global @dotenvx/dotenvx",
+                format!("`--from dotenvx` runs dotenvx to decrypt the file, and dotenvx {why}"),
+                hint,
             )
         } else {
             anyhow!(e).context("cannot run dotenvx")
@@ -3360,7 +3396,7 @@ fn discover(start: Option<&Path>) -> Result<bitfort_core::Project> {
         Some(d) => d.to_path_buf(),
         None => std::env::current_dir().context("cannot determine current directory")?,
     };
-    bitfort_core::Project::discover(&start).map_err(|e| {
+    let project = bitfort_core::Project::discover(&start).map_err(|e| {
         // `bitfort init` fixes a missing project, not an unresolvable `--dir`; withhold the
         // hint when the start path itself doesn't exist so we don't suggest the wrong fix.
         if start.exists() {
@@ -3368,7 +3404,10 @@ fn discover(start: Option<&Path>) -> Result<bitfort_core::Project> {
         } else {
             e.into()
         }
-    })
+    })?;
+    // Every command that opens a project asks git about it.
+    warn_skipped("git");
+    Ok(project)
 }
 
 /// Load the key for a read path, adding a hint about the headless path when none is configured

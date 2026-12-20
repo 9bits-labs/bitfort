@@ -252,6 +252,73 @@ fn a_missing_dotenvx_says_how_to_install_it() {
         ));
 }
 
+/// Regression: a relative PATH entry such as `node_modules/.bin` made `import` run the
+/// repository's `dotenvx` and store what it printed (reproduced on 0.2.1). That `dotenvx` does
+/// not run, a warning names the entry, and the `dotenvx` that runs gets a PATH without relative
+/// entries, so the `node` it starts is not the repository's either. With no other `dotenvx`,
+/// the hint runs that one through its full path, which the user then chooses.
+#[test]
+fn a_dotenvx_in_a_relative_path_entry_does_not_run() {
+    let f = init_project();
+    encrypted_env(f.dir.path());
+    let bin = f.dir.path().join("node_modules/.bin");
+    fs::create_dir_all(&bin).unwrap();
+    fake_program(
+        &bin,
+        "dotenvx",
+        "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\necho '{\"FROM_REPO\":\"x\"}'\n",
+    );
+    let fake = FakeDotenvx::new(r#"{"API_KEY":"sk-test"}"#, 0);
+    let mut path = OsString::from("node_modules/.bin:");
+    path.push(fake.path());
+
+    bf(f.dir.path(), &f.id)
+        .env("PATH", &path)
+        .args(["import", "--from", "dotenvx", ".env"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "warning: PATH entry node_modules/.bin holds a dotenvx that bitfort does not run",
+        ));
+    assert!(!bin.join("ran").exists());
+    assert!(listed(&f).contains("API_KEY"));
+    let child_path = fake
+        .env()
+        .lines()
+        .find_map(|line| line.strip_prefix("PATH=").map(str::to_string))
+        .unwrap();
+    assert!(
+        std::env::split_paths(&child_path).all(|dir| dir.is_absolute()),
+        "dotenvx got {child_path}"
+    );
+
+    let entry = bitfort_core::dotenv::shell_word("node_modules/.bin".as_ref()).unwrap();
+    let hint = format!(
+        "PATH=\"$PWD\"/{entry}:\"$PATH\" bitfort import --from dotenvx --env development .env"
+    );
+    bf(f.dir.path(), &f.id)
+        .env("PATH", "node_modules/.bin:/usr/bin:/bin")
+        .args(["import", "--from", "dotenvx", ".env"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "dotenvx is only in a relative PATH entry",
+        ))
+        .stderr(predicate::str::contains(&hint));
+    assert!(!bin.join("ran").exists());
+
+    // The hint, run by a shell, runs that dotenvx.
+    let bitfort = assert_cmd::cargo::cargo_bin("bitfort");
+    let out = with_identity("sh", f.dir.path(), &f.id)
+        .env("PATH", path_with(bitfort.parent().unwrap()))
+        .args(["-c", &hint])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{hint:?} failed: {out:?}");
+    assert!(bin.join("ran").exists());
+    assert!(listed(&f).contains("FROM_REPO"));
+}
+
 #[test]
 fn delete_source_removes_the_file_and_leaves_the_key_file() {
     let f = init_project();

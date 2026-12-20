@@ -166,8 +166,13 @@ key, `import` replaces its value with the value from the file, and does not ask 
 quoted values.
 
 `--from dotenvx` imports a file that dotenvx encrypted. `import` runs `dotenvx get` on the file, in its folder,
-so dotenvx must be on your `PATH`, in a directory given by its full path, and must find the
-file's private key, as `dotenvx run` does.
+so dotenvx must be on your `PATH`, in a directory given by its full path. dotenvx must find the
+file's private key in the `.env.keys` beside the file, or in a `DOTENV_PRIVATE_KEY` variable that
+you set, such as `DOTENV_PRIVATE_KEY_PRODUCTION` for `.env.production`. `import` does not let
+dotenvx take the key from your OS keychain, 1Password, Bitwarden, dotenvx Armor or dotenvx Ops: a
+file that a repository encrypted to your public key would then decrypt, and run any `$(...)` in
+it, with no question. dotenvx 1.56 to 1.69 also ran a `dotenvx-ops` program from the
+repository's `node_modules/.bin` to reach dotenvx Ops.
 It stores the values that `dotenvx run` gives your app: decrypted, with each `${VAR}` filled
 in. dotenvx 2.x also reads a value that starts with `op://` from 1Password, and one that starts
 with `bw://` from Bitwarden. `import` turns that off and stops on such a value, so that a file

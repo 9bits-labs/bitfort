@@ -710,7 +710,8 @@ fn read_dotenvx(
     // manager can write one, and the repository decides what git ignores, so nothing in git
     // tells the two apart. The user says, with its path in front of them (`confirm_key`).
     let keys = dir.join(".env.keys");
-    if keys.is_file() && !confirm_key(&keys)? {
+    let has_keys = keys.is_file();
+    if has_keys && !confirm_key(&keys)? {
         bail!(
             "the import stops: {} is not confirmed as your key file",
             dotenv::escaped(keys.as_os_str().as_encoded_bytes())
@@ -739,9 +740,23 @@ fn read_dotenvx(
         .env_remove("DOTENV_CONFIG_CONVENTION");
     // dotenvx 2.x reads an `op://` value from the user's 1Password (`op read`) and a `bw://` one
     // from Bitwarden (`bw get`), so a value the repository wrote would put one of the user's
-    // secrets in the vault. dotenvx leaves them as text with these set, and they are refused
-    // below. dotenvx 1.x reads neither, and ignores the variables.
-    for off in ["DOTENVX_NO_1PASSWORD", "DOTENVX_NO_BITWARDEN"] {
+    // secrets in the vault; with these set it leaves them as text, and they are refused below.
+    // It also finds a private key by the public key the file names, in the user's OS keychain,
+    // 1Password, Bitwarden or dotenvx Armor, and dotenvx 1.56 to 1.69 in dotenvx Ops, through a
+    // `node_modules/.bin/dotenvx-ops` or `dotenvx-vlt` in its working folder, the repository.
+    // Such a key serves every folder, and a public key is public, so a repository could ship a
+    // file encrypted to it with a `$(...)` in a value, which runs as dotenvx decrypts it. These
+    // turn every store off: only the key file asked about above, or a `DOTENV_PRIVATE_KEY*`
+    // variable the user sets, decrypts. A version without a store ignores its variable.
+    for off in [
+        "DOTENVX_NO_1PASSWORD",
+        "DOTENVX_NO_BITWARDEN",
+        "DOTENVX_NO_NATIVE",
+        "DOTENVX_NO_ARMOR",
+        "DOTENVX_NO_OPS",
+        "DOTENVX_NO_VLT",
+        "DOTENVX_OPS_OFF",
+    ] {
         command.env(off, "true");
     }
     let output = command.output().map_err(|e| {
@@ -771,8 +786,15 @@ fn read_dotenvx(
     })?;
     let stdout = Zeroizing::new(output.stdout);
     if !output.status.success() {
+        let stores = if has_keys {
+            ""
+        } else {
+            ". dotenvx may not take a private key from your OS keychain, 1Password, Bitwarden, \
+             dotenvx Armor or dotenvx Ops here: set it as DOTENV_PRIVATE_KEY with the ending of \
+             the file's DOTENV_PUBLIC_KEY name (DOTENV_PRIVATE_KEY_PRODUCTION, say)"
+        };
         bail!(
-            "dotenvx could not read {} ({}); its message is above",
+            "dotenvx could not read {} ({}); its message is above{stores}",
             path.display(),
             output.status
         );

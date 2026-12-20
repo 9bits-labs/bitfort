@@ -350,6 +350,60 @@ fn a_password_manager_reference_stops_the_import() {
     assert!(!listed(&f).contains("PLAIN"));
 }
 
+/// Regression: dotenvx 2.x takes a private key from the user's OS keychain, 1Password,
+/// Bitwarden or dotenvx Armor by the public key a file names. With no `.env.keys`, `import`
+/// asked nothing, and a `$(...)` in a value that a repository encrypted to the user's public key
+/// ran (reproduced with dotenvx 2.38.2 and a stand-in `op`). dotenvx 1.56 to 1.69 ran the
+/// repository's `node_modules/.bin/dotenvx-ops` or `dotenvx-vlt`, its dotenvx Ops key store
+/// (reproduced with 1.56.0, 1.64.0 and 1.69.0). Every store is off, whatever the environment
+/// says, and the error says how to give the key.
+#[test]
+fn dotenvx_takes_no_key_from_a_key_store() {
+    let f = init_project();
+    encrypted_env(f.dir.path());
+    let fake = FakeDotenvx::new("", 1);
+
+    import_from_dotenvx(&f, &fake, &[])
+        .env("DOTENVX_NO_NATIVE", "false")
+        .env("DOTENVX_NO_ARMOR", "false")
+        .env("DOTENVX_NO_OPS", "false")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "dotenvx may not take a private key from your OS keychain",
+        ))
+        .stderr(predicate::str::contains(
+            "set it as DOTENV_PRIVATE_KEY with the ending",
+        ));
+    let env = fake.env();
+    for off in [
+        "DOTENVX_NO_NATIVE=true",
+        "DOTENVX_NO_ARMOR=true",
+        "DOTENVX_NO_OPS=true",
+        "DOTENVX_NO_VLT=true",
+        "DOTENVX_OPS_OFF=true",
+        "DOTENVX_NO_1PASSWORD=true",
+        "DOTENVX_NO_BITWARDEN=true",
+    ] {
+        assert!(
+            env.lines().any(|line| line == off),
+            "dotenvx did not get {off}"
+        );
+    }
+
+    // With a key file beside the file, dotenvx failed with that key, and a store is not why.
+    fs::write(
+        f.dir.path().join(".env.keys"),
+        "DOTENV_PRIVATE_KEY=\"ab\"\n",
+    )
+    .unwrap();
+    import_from_dotenvx(&f, &fake, &["--yes"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("dotenvx could not read .env"))
+        .stderr(predicate::str::contains("OS keychain").not());
+}
+
 #[test]
 fn delete_source_removes_the_file_and_leaves_the_key_file() {
     let f = init_project();

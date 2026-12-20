@@ -19,6 +19,13 @@ into that version's GitHub release notes.
 - `import --from dotenvx` stops on a value that starts with `op://` or `bw://`. dotenvx 2.x read
   such a value from your 1Password or Bitwarden, so a file from a repository could copy one of
   your secrets into the vault.
+- `import --from dotenvx` no longer lets dotenvx take a private key from your OS keychain,
+  1Password, Bitwarden, dotenvx Armor or dotenvx Ops. dotenvx found such a key by the public key
+  in the file, so a file from a repository, encrypted to your public key, decrypted with no
+  question and ran any `$(...)` in its values. dotenvx 1.56 to 1.69 also ran a `dotenvx-ops`
+  program from the repository's `node_modules/.bin`. Give the key in the `.env.keys` beside the
+  file, or as the `DOTENV_PRIVATE_KEY` variable for the file, such as
+  `DOTENV_PRIVATE_KEY_PRODUCTION`.
 
 ## 0.2.1 - 2026-12-20
 

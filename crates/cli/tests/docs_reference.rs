@@ -11,7 +11,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use common::{command_paths, help_for};
+use common::{command_paths, help_for, NOT_INSTALL_PINS};
 
 fn reference_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -110,18 +110,71 @@ fn reference_names_every_long_flag() {
     );
 }
 
-/// The README's install steps pin the release this build is, so a version PR cannot leave them
-/// on an older tag (they stayed on `v0.1.0-rc.3` through rc.4 and rc.5). The whole first word of
-/// the line is compared, so `TAG=v0.1.0` does not match `TAG=v0.1.0-rc.5`.
+/// The install pins in `text`: the `v<version>` word of a line that starts with `TAG=v`, or with
+/// `TAG:`, white space and `v`, after any indent. `scripts/set-version.sh` sets the same lines.
+fn install_pins(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            let rest = match line.strip_prefix("TAG=") {
+                Some(rest) => rest,
+                None => line
+                    .strip_prefix("TAG:")?
+                    .strip_prefix(char::is_whitespace)?
+                    .trim_start(),
+            };
+            let pin = rest.split(char::is_whitespace).next()?;
+            pin.starts_with('v').then_some(pin)
+        })
+        .collect()
+}
+
+/// The files whose install steps must hold a pin. A pin written in another form is not one, so
+/// this list is what fails the test when an edit reshapes a pin.
+const PINNED_FILES: [&str; 1] = ["README.md"];
+
+/// The install steps in the README and in the docs pages pin the release this build is, so a
+/// version PR cannot leave one on an older tag (the README stayed on `v0.1.0-rc.3` through rc.4
+/// and rc.5). The whole word is compared, so `v0.1.0` does not match `v0.1.0-rc.5`.
 #[test]
-fn the_readme_installs_this_version() {
-    let readme = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
-    let readme = std::fs::read_to_string(readme).expect("failed to read README.md");
-    let want = format!("TAG=v{}", env!("CARGO_PKG_VERSION"));
+fn install_pins_name_this_version() {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let want = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let mut files = vec![repo.join("README.md")];
+    for entry in std::fs::read_dir(repo.join("docs")).expect("failed to read docs/") {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "mdx") {
+            files.push(path);
+        }
+    }
+
+    let mut wrong = Vec::new();
+    for file in &files {
+        let text = std::fs::read_to_string(file).expect("failed to read a pinned file");
+        let pins = install_pins(&text);
+        let name = file.strip_prefix(&repo).unwrap().display().to_string();
+        if PINNED_FILES.contains(&name.as_str()) {
+            assert!(!pins.is_empty(), "{name} must pin {want}");
+        }
+        wrong.extend(
+            pins.into_iter()
+                .filter(|pin| *pin != want)
+                .map(|pin| format!("{name}: {pin}")),
+        );
+    }
     assert!(
-        readme
-            .lines()
-            .any(|line| line.split_whitespace().next() == Some(want.as_str())),
-        "README.md must pin {want}"
+        wrong.is_empty(),
+        "these install pins are not {want}, the workspace version: {wrong:?}\n\
+         run scripts/set-version.sh {}",
+        env!("CARGO_PKG_VERSION")
     );
+}
+
+#[test]
+fn install_pins_are_the_tag_lines_only() {
+    let text = format!(
+        "TAG=v0.2.1   # the release you want\n          TAG: v0.2.1\nTAG=v0.1.0-rc.5\n\
+         {NOT_INSTALL_PINS}"
+    );
+    assert_eq!(install_pins(&text), ["v0.2.1", "v0.2.1", "v0.1.0-rc.5"]);
 }

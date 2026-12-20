@@ -3373,6 +3373,26 @@ mod tests {
     }
 
     #[test]
+    fn the_keyless_replay_check_tells_no_vault_from_one_it_cannot_read() {
+        // Found by mutation testing for 0.2.1. A missing `vault.enc` repeats nothing, and one that
+        // cannot be read is an error, which `status` and `verify` report.
+        let (dir, project, _alice) = init_project();
+        let root = dir.path();
+        git_init(root);
+        git_commit_all(root, "v1");
+        let verified = project.verify_roster_for_vault("development").unwrap();
+        let vault = project.vault_path("development");
+
+        std::fs::remove_file(&vault).unwrap();
+        let replaced = project.vault_file_replaced_by("development", &verified);
+        assert!(matches!(replaced, Ok(None)), "{replaced:?}");
+
+        std::fs::create_dir(&vault).unwrap();
+        let replaced = project.vault_file_replaced_by("development", &verified);
+        assert!(replaced.is_err(), "{replaced:?}");
+    }
+
+    #[test]
     fn a_config_larger_than_the_limit_is_refused() {
         // Found in review: a copy's `config.toml` committed as a link to an endless file
         // (`/proc/self/pagemap`) or a large one made every command read all of it. Every config
@@ -3384,6 +3404,17 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let err = project.load_config().unwrap_err();
         assert!(err.to_string().contains("larger than"), "{err}");
+    }
+
+    #[test]
+    fn a_text_of_exactly_the_limit_is_read() {
+        // Found by mutation testing for 0.2.1: no test showed that a file of the limit, 64 KiB,
+        // is still read.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SCAN_IGNORE_FILE);
+        let text = format!("#{}\n", "x".repeat(64 * 1024 - 2));
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(read_small_text(&path).unwrap(), text);
     }
 
     #[test]
@@ -4805,6 +4836,23 @@ mod tests {
         assert!(project.is_dotenv_gitignored());
         std::fs::remove_file(project.root().join(".gitignore")).unwrap();
         assert!(!project.is_dotenv_gitignored());
+    }
+
+    #[test]
+    fn a_gitignore_that_cannot_be_examined_is_not_rewritten() {
+        // Found by mutation testing for 0.2.1. Only a missing `.gitignore` may start from empty:
+        // one that is a folder, or one whose path cannot be examined, is an error, and `init`
+        // refuses to rewrite it.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".gitignore")).unwrap();
+        let err = at(dir.path()).ensure_dotenv_gitignored().unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        // A project root that is a file: the path below it cannot be examined.
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let err = at(&file).ensure_dotenv_gitignored().unwrap_err();
+        assert!(err.to_string().contains("Refusing to rewrite it"), "{err}");
     }
 
     #[test]

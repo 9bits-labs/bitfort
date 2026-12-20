@@ -839,11 +839,11 @@ pub fn commits_between(
         .collect())
 }
 
-/// Whether a commit in the history of `new` and not in that of `old` changed `rel_path` against
-/// a parent in that range, as `git rev-list --full-history` lists such commits.
-pub fn changed_since(repo_dir: &Path, new: &str, old: &str, rel_path: &str) -> Result<bool> {
-    let pathspec = format!("./{rel_path}");
-    let args = [
+/// Whether a commit in the history of `new` and not in that of `old` changed one of `rel_paths`
+/// against a parent in that range, as `git rev-list --full-history` lists such commits.
+pub fn changed_since(repo_dir: &Path, new: &str, old: &str, rel_paths: &[Vec<u8>]) -> Result<bool> {
+    let mut cmd = path_command(repo_dir);
+    cmd.args([
         "rev-list",
         "-n",
         "1",
@@ -852,9 +852,9 @@ pub fn changed_since(repo_dir: &Path, new: &str, old: &str, rel_path: &str) -> R
         "--not",
         old,
         "--",
-        &pathspec,
-    ];
-    Ok(!git_checked(repo_dir, &args, "git rev-list")?.is_empty())
+    ])
+    .args(rel_paths.iter().map(|rel| literal(rel)));
+    Ok(!checked(&mut cmd, "git rev-list")?.is_empty())
 }
 
 /// The content of each blob in `ids`, in order. Every id comes from a committed tree, so a
@@ -877,22 +877,25 @@ pub fn read_blobs(repo_dir: &Path, ids: &[String]) -> Result<Vec<Vec<u8>>> {
 }
 
 /// What a commit's tree holds at a path.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Held<I> {
-    /// No file that is a version: nothing at the path, a folder, a symbolic link, a submodule,
-    /// or a file the caller could not identify as any version. A vault that git stored
-    /// converted is such a file, and so is text that is no vault: whoever committed it
-    /// replaced the version before it, and none of them can be restored.
+    /// No file: nothing at the path, or a submodule, whose content is another repository's.
     Absent,
+    /// Something that is no version: a folder, a symbolic link, or a file the caller could not
+    /// identify as any version. A vault that git stored converted is such a file, and so is
+    /// text that is no vault: whoever committed it replaced the version before it, and none of
+    /// them can be restored.
+    Other,
     /// A file the caller identified as this version.
     Version(I),
 }
 
-/// One commit in a file's history: the commit, its parents among the commits listed, and what
-/// its tree holds at the path.
+/// One commit in the history of a file that can be at several paths: the commit, its parents
+/// among the commits listed, and what its tree holds at each of the paths, in their order.
 pub struct Revision<I> {
     pub commit: String,
     pub parents: Vec<String>,
-    pub held: Held<I>,
+    pub held: Vec<Held<I>>,
 }
 
 /// The first 12 characters of a commit id, for a message.
@@ -964,34 +967,42 @@ pub fn ignores_case(repo_dir: &Path) -> Result<bool> {
     Ok(out.trim_ascii() == b"true")
 }
 
-/// The history of `rel_path` in that of each of `from` (HEAD's commit, and the other side of a
-/// merge in progress), children before their parents, each commit's parents rewritten to the nearest
-/// ones listed. `rel_path` is the path as git spells it. `identify` names the version a file
-/// holds, as [`replaced_by`] reads it; only that name is kept for each commit, never the file.
-/// The caller has already established [`RepoState::Full`], so a failure is surfaced, and a blob
-/// the tree names that this clone cannot read is an error, for the reason [`committed_blobs`]
-/// gives. Plumbing only, for the same reason.
+/// The history of a file at `rel_paths` in that of each of `from` (HEAD's commit, and the other
+/// side of a merge in progress): every commit that changed what one of the paths holds, children
+/// before their parents, each commit's parents rewritten to the nearest ones listed. Each path is
+/// as git spells it. A project folder can move, so the file's history can be at several paths,
+/// and a commit that changed none of them holds what its parent holds at each. `identify` names
+/// the version a file holds, as [`replaced_by`] reads it; only that name is kept for each commit,
+/// never the file. The caller has already established [`RepoState::Full`], so a failure is
+/// surfaced, and a blob the tree names that this clone cannot read is an error, for the reason
+/// [`committed_files`] gives. Plumbing only, for the same reason.
 ///
-/// `--simplify-merges` lists a merge only where it changed the path. Without it every merge in
+/// What a commit holds at each path is read from its tree, and each file by its id, never by
+/// path, as [`committed_files`] reads them: a commit chooses its paths, and git cannot be asked
+/// about one with a newline in it by name. Each file is read once, however many commits hold it.
+///
+/// `--simplify-merges` lists a merge only where it changed a path. Without it every merge in
 /// HEAD's history is listed, and the listing grows with the history rather than with the file.
-pub fn path_history<I>(
+pub fn path_history<I: Clone>(
     repo_dir: &Path,
-    rel_path: &str,
+    rel_paths: &[Vec<u8>],
     from: &[String],
     identify: impl Fn(&[u8]) -> Option<I>,
 ) -> Result<Vec<Revision<I>>> {
-    let pathspec = format!("./{rel_path}");
-    let mut args = vec![
+    let pathspecs: Vec<std::ffi::OsString> = rel_paths.iter().map(|rel| literal(rel)).collect();
+    let mut cmd = path_command(repo_dir);
+    cmd.args([
         "rev-list",
         "--full-history",
         "--simplify-merges",
         "--topo-order",
         "--parents",
         "--format=%T",
-    ];
-    args.extend(from.iter().map(String::as_str));
-    args.extend(["--", &pathspec]);
-    let listing = git_checked(repo_dir, &args, "git rev-list")?;
+    ])
+    .args(from)
+    .arg("--")
+    .args(&pathspecs);
+    let listing = checked(&mut cmd, "git rev-list")?;
     let listing = std::str::from_utf8(&listing)
         .map_err(|_| Error::Git("git rev-list wrote something other than commit ids".into()))?;
     // Two lines per commit: `commit <id> <parents>`, then its tree.
@@ -1008,41 +1019,132 @@ pub fn path_history<I>(
         history.push(Revision {
             commit: ids.next().ok_or_else(malformed)?,
             parents: ids.collect(),
-            held: Held::Absent,
+            held: Vec::new(),
         });
         trees.push(lines.next().ok_or_else(malformed)?);
     }
-    let specs: Vec<String> = history
+    if history.is_empty() {
+        return Ok(history);
+    }
+
+    // What each tree holds at each path, a file as its blob id: one `git diff-tree` for every
+    // tree, each compared with the empty tree, which lists what it holds.
+    let mut in_trees: std::collections::HashMap<&str, Vec<Held<String>>> = trees
         .iter()
-        .map(|revision| format!("{}:{rel_path}", revision.commit))
+        .map(|tree| (*tree, rel_paths.iter().map(|_| Held::Absent).collect()))
         .collect();
-    let mut found = Vec::with_capacity(history.len());
-    let mut slots = history.iter_mut();
-    cat_file_each(repo_dir, &specs, |blob| {
-        found.push(blob.is_some());
-        if let (Some(revision), Some(blob)) = (slots.next(), blob) {
-            if let Some(version) = identify(&blob) {
-                revision.held = Held::Version(version);
+    let empty = empty_tree_like(repo_dir, trees[0])?;
+    let input: String = in_trees
+        .keys()
+        .map(|tree| format!("{empty} {tree}\n"))
+        .collect();
+    let mut cmd = path_command(repo_dir);
+    cmd.args([
+        "diff-tree",
+        "--stdin",
+        "-r",
+        "--no-renames",
+        "--no-abbrev",
+        "-z",
+        "--raw",
+        "--",
+    ])
+    .args(&pathspecs);
+    let out = checked_with_input(&mut cmd, input.into_bytes(), "git diff-tree")?;
+    // `-z` output: a header line `<empty> <tree>`, ended by a newline, for every pair, then
+    // `<meta>\0<path>\0` for each record of that pair. The headers of pairs with no record run
+    // straight into the next header, so the header a record belongs to is the last line before
+    // it.
+    let malformed = || Error::Git("git diff-tree wrote a record this build cannot read".into());
+    let mut tokens = out.split(|&b| b == 0);
+    let mut tree_held = None;
+    while let (Some(first), Some(path)) = (tokens.next(), tokens.next()) {
+        let meta = match first.iter().rposition(|&b| b == b'\n') {
+            Some(newline) => {
+                let header = std::str::from_utf8(&first[..newline]).map_err(|_| malformed())?;
+                let tree = header.rsplit(' ').next().unwrap_or_default();
+                tree_held = Some(in_trees.get_mut(tree).ok_or_else(malformed)?);
+                &first[newline + 1..]
+            }
+            None => first,
+        };
+        let held = tree_held.as_mut().ok_or_else(malformed)?;
+        // `:<old mode> <new mode> <old id> <new id> <status>`; a submodule is mode 160000.
+        let meta = std::str::from_utf8(meta).map_err(|_| malformed())?;
+        let [_, mode, _, id, _] = meta.split(' ').collect::<Vec<_>>()[..] else {
+            return Err(malformed());
+        };
+        for (at, rel) in rel_paths.iter().enumerate() {
+            if path == rel.as_slice() {
+                // A file, or a symbolic link, read as the caller reads any file. A submodule
+                // holds another repository's files, so none.
+                if mode != "160000" {
+                    held[at] = Held::Version(id.to_string());
+                }
+            } else if path.starts_with(rel) && path.get(rel.len()) == Some(&b'/') {
+                // A file in a folder at the path.
+                held[at] = Held::Other;
             }
         }
+    }
+
+    let ids: Vec<String> = in_trees
+        .values()
+        .flatten()
+        .filter_map(|held| match held {
+            Held::Version(id) => Some(id.clone()),
+            Held::Absent | Held::Other => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut identified = Vec::with_capacity(ids.len());
+    cat_file_each(repo_dir, &ids, |blob| {
+        let blob = blob.ok_or_else(|| {
+            Error::Git(
+                "a vault committed in this history is not available in this clone; fetch it (a \
+                 partial clone needs its remote) or clone the repository in full"
+                    .into(),
+            )
+        })?;
+        identified.push(identify(&blob));
         Ok(())
     })?;
-    // Only a file git could not read is checked against the tree: one it read and could not
-    // identify is held, and is no version.
-    let absent: Vec<(&str, &str)> = history
-        .iter()
-        .zip(trees)
-        .zip(found)
-        .filter(|((_, _), found)| !found)
-        .map(|((revision, tree), _)| (revision.commit.as_str(), tree))
-        .collect();
-    if let Some(commit) = absent_but_named(repo_dir, rel_path, &absent)? {
-        return Err(Error::Git(format!(
-            "{rel_path} committed at {commit} is not available in this clone; fetch it (a \
-             partial clone needs its remote) or clone the repository in full"
-        )));
+    let versions: std::collections::HashMap<&str, Option<I>> =
+        ids.iter().map(String::as_str).zip(identified).collect();
+    for (revision, tree) in history.iter_mut().zip(&trees) {
+        revision.held = in_trees[tree]
+            .iter()
+            .map(|held| match held {
+                Held::Absent => Held::Absent,
+                Held::Other => Held::Other,
+                Held::Version(id) => versions
+                    .get(id.as_str())
+                    .cloned()
+                    .flatten()
+                    .map_or(Held::Other, Held::Version),
+            })
+            .collect();
     }
     Ok(history)
+}
+
+/// [`git_command`] for a command given [`literal`] pathspecs of paths as git spells them. On macOS
+/// git composes the Unicode of its arguments (`core.precomposeunicode`), so a path that a tree
+/// holds decomposed, as a commit made on another system can, matched nothing and its history was
+/// not read.
+fn path_command(repo_dir: &Path) -> Command {
+    let mut cmd = git_command(repo_dir);
+    cmd.args(["-c", "core.precomposeunicode=false"]);
+    cmd
+}
+
+/// A pathspec that matches `rel_path`, relative to the root of the work tree, and nothing else:
+/// a path can hold characters a pathspec reads as a pattern, or begin with `:`.
+fn literal(rel_path: &[u8]) -> std::ffi::OsString {
+    let mut spec = std::ffi::OsString::from(":(top,literal)");
+    spec.push(path_from_bytes(rel_path));
+    spec
 }
 
 /// The id of the empty tree. It depends on the repository's hash function, so git computes it.
@@ -1055,74 +1157,29 @@ fn empty_tree(repo_dir: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&id).trim().to_string())
 }
 
-/// The first of `commits` (each with its tree) whose tree holds a blob (or symlink) at
-/// `rel_path`, in one `git diff-tree` for all of them: each tree is compared with the empty
-/// tree, which lists what it holds. Reads trees only, so it works where the blob is not
-/// available. Used for the commits whose file `cat-file` reported missing, which also happens
-/// when the tree names a blob that is absent from the clone.
-fn absent_but_named(
-    repo_dir: &Path,
-    rel_path: &str,
-    commits: &[(&str, &str)],
-) -> Result<Option<String>> {
-    if commits.is_empty() {
-        return Ok(None);
+/// [`empty_tree`] for a repository whose ids are as long as `id`, with no git process for the two
+/// hash functions git has: git knows the empty tree whether or not the repository stores it.
+fn empty_tree_like(repo_dir: &Path, id: &str) -> Result<String> {
+    match id.len() {
+        40 => Ok("4b825dc642cb6eb9a060e54bf8d69288fbee4904".into()),
+        64 => Ok("6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321".into()),
+        _ => empty_tree(repo_dir),
     }
-    let empty = empty_tree(repo_dir)?;
-    let mut by_tree: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-    for (commit, tree) in commits {
-        by_tree.entry(tree).or_insert(commit);
-    }
-    let input: String = by_tree
-        .keys()
-        .map(|tree| format!("{empty} {tree}\n"))
-        .collect();
-    let pathspec = format!("./{rel_path}");
-    let mut cmd = git_command(repo_dir);
-    cmd.args([
-        "diff-tree",
-        "--stdin",
-        "-r",
-        "--no-renames",
-        "--no-abbrev",
-        "-z",
-        "--raw",
-        "--",
-        &pathspec,
-    ]);
-    let out = checked_with_input(&mut cmd, input.into_bytes(), "git diff-tree")?;
-    // `-z` output: a header line `<empty> <tree>`, ended by a newline, for every pair, then
-    // `<meta>\0<path>\0` for each record of that pair. The headers of pairs with no record run
-    // straight into the next header, so the header a record belongs to is the last line before
-    // it.
-    let mut tokens = out.split(|&b| b == 0);
-    let mut tree = String::new();
-    while let (Some(first), Some(path)) = (tokens.next(), tokens.next()) {
-        let meta = match first.iter().rposition(|&b| b == b'\n') {
-            Some(newline) => {
-                let header = String::from_utf8_lossy(&first[..newline]);
-                tree = header.rsplit(' ').next().unwrap_or_default().to_string();
-                &first[newline + 1..]
-            }
-            None => first,
-        };
-        // `:<old mode> <new mode> <old id> <new id> <status>`; a submodule is mode 160000.
-        let mode = String::from_utf8_lossy(meta);
-        if path == rel_path.as_bytes() && mode.split(' ').nth(1) != Some("160000") {
-            return Ok(by_tree.get(tree.as_str()).map(|commit| commit.to_string()));
-        }
-    }
-    Ok(None)
 }
 
 /// What replaced the version a file repeats: the commit to name, and whether it holds a version
 /// to restore.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Replacement {
-    /// The commit holds a version that would pass the check itself: the one to restore.
+    /// The commit holds, at the file's own path, a version that would pass the check itself:
+    /// the one to restore.
     Newer(String),
-    /// The commit removed the file (a deletion, or a rename), and no later version would pass
-    /// the check, so there is none to restore.
+    /// The commit holds such a version only at `from`, another path the file was committed at:
+    /// the folder moved since, or the file there is a copy, and the version is to be restored from
+    /// there.
+    Moved { commit: String, from: Vec<u8> },
+    /// The commit removed the file (a deletion, or a rename), and no later version would pass the
+    /// check, so there is none to restore.
     Removed(String),
     /// The commit holds another version, but that one and every later one is put back again
     /// later, so none would pass the check and there is none to restore.
@@ -1133,18 +1190,18 @@ pub enum Replacement {
 struct Graph<'a, I> {
     history: &'a [Revision<I>],
     revisions: std::collections::HashMap<&'a str, &'a Revision<I>>,
-    /// How many commits hold each version.
+    /// How many commits hold each version, at any of the paths.
     holders: std::collections::HashMap<&'a I, usize>,
 }
 
-/// The commits that come after one that holds a version, children first, and which of them
-/// replaced it.
+/// The commits that come after one that holds a version at a path, children first, and which of
+/// them replaced it, at that path or at the one the file moved to.
 struct After<'a, I> {
     commits: Vec<&'a Revision<I>>,
-    /// The first commit, children first, that replaced the version by holding a version no
-    /// ancestor of it held.
+    /// The first commit, children first, that replaced the version by holding where the file is
+    /// a version no ancestor of it held where the file was in it ([`Graph::ancestor_holds`]).
     fresh: Option<&'a str>,
-    /// The first commit, children first, that holds no file.
+    /// The first commit, children first, that holds no version where the file is.
     removed: Option<&'a str>,
 }
 
@@ -1152,8 +1209,13 @@ impl<'a, I: Eq + std::hash::Hash> Graph<'a, I> {
     fn new(history: &'a [Revision<I>]) -> Self {
         let mut holders = std::collections::HashMap::new();
         for revision in history {
-            if let Held::Version(version) = &revision.held {
-                *holders.entry(version).or_default() += 1;
+            let mut held = std::collections::HashSet::new();
+            for kept in &revision.held {
+                if let Held::Version(version) = kept {
+                    if held.insert(version) {
+                        *holders.entry(version).or_default() += 1;
+                    }
+                }
             }
         }
         Self {
@@ -1166,62 +1228,125 @@ impl<'a, I: Eq + std::hash::Hash> Graph<'a, I> {
         }
     }
 
-    fn holds(&self, commit: &str, version: &I) -> bool {
-        matches!(
-            self.revisions.get(commit),
-            Some(Revision { held: Held::Version(v), .. }) if v == version
-        )
+    fn holds(&self, commit: &str, path: usize, version: &I) -> bool {
+        self.revisions
+            .get(commit)
+            .is_some_and(|revision| holds_at(revision, path, version))
     }
 
-    /// Whether an ancestor of `commit` (not the commit itself) holds `version`. A version held
-    /// by one commit only cannot be held by an ancestor of that commit.
-    fn ancestor_holds(&self, commit: &str, version: &I) -> bool {
+    /// Whether an ancestor of `commit` (not the commit itself) holds `version` where the file
+    /// that `commit` holds at `path` was in it: at `path`, or where a move took it from. A copy
+    /// in another folder is another file: a version it held earlier does not make the one here
+    /// a version put back. A version held by one commit only cannot be held by an ancestor.
+    fn ancestor_holds(&self, commit: &str, path: usize, version: &I) -> bool {
         if self.holders.get(version).copied().unwrap_or(0) < 2 {
             return false;
         }
-        let mut stack: Vec<&str> = self
-            .revisions
-            .get(commit)
-            .map(|revision| revision.parents.iter().map(String::as_str).collect())
-            .unwrap_or_default();
+        let mut stack = vec![(commit, path)];
         let mut seen = std::collections::HashSet::new();
-        while let Some(next) = stack.pop() {
-            if let (true, Some(revision)) = (seen.insert(next), self.revisions.get(next)) {
-                if self.holds(next, version) {
-                    return true;
+        while let Some((child, at)) = stack.pop() {
+            let Some(revision) = self.revisions.get(child) else {
+                continue;
+            };
+            // Where the file was in the parents: at `at`, or where this commit moved a file a
+            // parent held to `at`.
+            let from: Vec<usize> = (0..revision.held.len())
+                .filter(|&from| {
+                    from == at
+                        || (revision.parents.iter().any(|parent| {
+                            self.revisions.get(parent.as_str()).is_some_and(|held| {
+                                matches!(held.held.get(from), Some(Held::Version(_)))
+                            })
+                        }) && self.moved_to(revision, from).contains(&at))
+                })
+                .collect();
+            for parent in &revision.parents {
+                for &from in &from {
+                    if seen.insert((parent.as_str(), from)) {
+                        if self.holds(parent, from, version) {
+                            return true;
+                        }
+                        stack.push((parent.as_str(), from));
+                    }
                 }
-                stack.extend(revision.parents.iter().map(String::as_str));
             }
         }
         false
     }
 
-    /// The commits after one that holds `version`. Parents are read first, so each commit
-    /// knows whether it comes after one that holds it.
-    fn after(&self, version: &I) -> After<'a, I> {
-        let mut after = std::collections::HashSet::new();
+    /// Where the file that a parent of `revision` holds at `path` is in `revision`: the paths it
+    /// moved to, when `revision` holds no file at `path` and holds at another path a version
+    /// that a parent of it held at `path`, or did not hold at that other path (the removal of
+    /// one of two copies, or a rename of the folder the file is in), else `path`.
+    fn moved_to(&self, revision: &Revision<I>, path: usize) -> Vec<usize> {
+        let to: Vec<usize> = match revision.held.get(path) {
+            Some(Held::Absent) => revision
+                .held
+                .iter()
+                .enumerate()
+                .filter(|&(to, kept)| {
+                    to != path
+                        && matches!(kept, Held::Version(version)
+                        if revision.parents.iter().any(|parent| {
+                            self.holds(parent, path, version) || !self.holds(parent, to, version)
+                        }))
+                })
+                .map(|(to, _)| to)
+                .collect(),
+            _ => Vec::new(),
+        };
+        if to.is_empty() {
+            vec![path]
+        } else {
+            to
+        }
+    }
+
+    /// The commits after one that holds `version` at `path`, each judged where the file is in
+    /// it: at `path`, or where a move took it. Parents are read first, so each commit knows
+    /// whether it comes after one that holds the version, and where.
+    fn after(&self, path: usize, version: &I) -> After<'a, I> {
+        let mut lines: std::collections::HashMap<&str, std::collections::BTreeSet<usize>> =
+            std::collections::HashMap::new();
         let mut commits = Vec::new();
         for revision in self.history.iter().rev() {
-            let follows = revision
-                .parents
-                .iter()
-                .any(|parent| self.holds(parent, version) || after.contains(parent.as_str()));
-            if follows {
-                after.insert(revision.commit.as_str());
+            let mut from = Vec::new();
+            for parent in &revision.parents {
+                if self.holds(parent, path, version) {
+                    from.push(path);
+                }
+                from.extend(lines.get(parent.as_str()).into_iter().flatten());
+            }
+            let at: std::collections::BTreeSet<usize> = from
+                .into_iter()
+                .flat_map(|from| self.moved_to(revision, from))
+                .collect();
+            if !at.is_empty() {
+                lines.insert(revision.commit.as_str(), at);
                 commits.push(revision);
             }
         }
         commits.reverse();
+        // What the commit holds where the file is in it.
+        let held = |revision: &'a Revision<I>| {
+            lines[revision.commit.as_str()]
+                .iter()
+                .map(move |&path| (path, &revision.held[path]))
+        };
         let fresh = commits
             .iter()
             .find(|revision| {
-                matches!(&revision.held, Held::Version(v)
-                    if v != version && !self.ancestor_holds(&revision.commit, v))
+                held(revision).any(|(path, kept)| {
+                    matches!(kept, Held::Version(v)
+                        if v != version && !self.ancestor_holds(&revision.commit, path, v))
+                })
             })
             .map(|revision| revision.commit.as_str());
         let removed = commits
             .iter()
-            .find(|revision| matches!(revision.held, Held::Absent))
+            .find(|revision| {
+                held(revision).any(|(_, kept)| matches!(kept, Held::Absent | Held::Other))
+            })
             .map(|revision| revision.commit.as_str());
         After {
             commits,
@@ -1229,19 +1354,50 @@ impl<'a, I: Eq + std::hash::Hash> Graph<'a, I> {
             removed,
         }
     }
+
+    /// Whether no commit replaced `version` at any path.
+    fn passes(&self, version: &I) -> bool {
+        let paths = self
+            .history
+            .first()
+            .map_or(0, |revision| revision.held.len());
+        (0..paths).all(|path| {
+            let later = self.after(path, version);
+            later.fresh.is_none() && later.removed.is_none()
+        })
+    }
+}
+
+fn holds_at<I: Eq>(revision: &Revision<I>, path: usize, version: &I) -> bool {
+    matches!(revision.held.get(path), Some(Held::Version(v)) if v == version)
 }
 
 /// When `current` repeats a version that a later commit in `history` replaced - an older file
 /// put back - what to tell the user: the commit nearest HEAD that holds a version which would
-/// itself pass this check, to restore, else the commit that removed the file. `None` when
+/// itself pass this check, to restore, at the file's own path (the first of `paths`, the paths
+/// `history` was read at) or else at another, else the commit that removed the file. `None` when
 /// `current` is new, or the newest version committed.
 ///
-/// A commit replaced `current` when it descends from a commit that holds it, and either holds
-/// no version ([`Held::Absent`]) or holds a version that no ancestor of it held. A version put
-/// back replaces nothing, so restoring the one it undid is not itself a repeat; a version
-/// written fresh always counts. A commit that holds no version always counts, whether it holds
-/// no file, a file that is no vault, or a vault stored converted: a merge from before the file
-/// existed holds none either, and a converted copy is a way to hide the version before it.
+/// A commit replaced `current` at a path when it descends from a commit that holds it there,
+/// and either holds no version there ([`Held::Absent`], [`Held::Other`]) or holds there a
+/// version that no ancestor of it held where the file was in that ancestor: at that path, or
+/// where a move took the file from. A version put back replaces nothing, so restoring the one it
+/// undid is not itself a repeat; a version written fresh always counts. A copy in another folder
+/// is another file: a version it held earlier does not make one here a version put back, or a
+/// copy of a rotated vault committed before the rotation would hide it. A commit that holds no version always counts, whether it holds no file, a file that is
+/// no vault, or a vault stored converted: a merge from before the file existed holds none either,
+/// and a converted copy is a way to hide the version before it.
+///
+/// The file is read at every path it was committed at, and a replacement at any of them counts:
+/// a version replaced in the folder the project was in is not new again in the folder it moved
+/// to, so an older file put back in the commit that moves the folder is seen. A commit that
+/// holds no file at a path, and holds at another path a version that a parent of it held at the
+/// first or did not hold at the second, moved the folder (a rename, or the removal of one of two
+/// copies): the file's history goes on at the new path, and the commit is judged there, as a
+/// change in place would be. Moved as it was, or with an older version put back, it
+/// replaced nothing, so the version it undid can be restored; with a version written fresh, it
+/// replaced the one before. What the old path holds after it belongs to whatever is put there
+/// next.
 ///
 /// The commit to restore is chosen apart from the decision. A merge commit that keeps one
 /// side's file holds a version an ancestor held, so it replaced nothing, yet it is the file
@@ -1251,25 +1407,56 @@ impl<'a, I: Eq + std::hash::Hash> Graph<'a, I> {
 /// The commit graph decides, not the order commits are listed in: commit dates are the
 /// committer's to choose, and following first parents misses a change on the other side of a
 /// merge whose first parent kept the old file.
-pub fn replaced_by<I: Eq + std::hash::Hash>(
-    history: &[Revision<I>],
+pub fn replaced_by<'a, I: Eq + std::hash::Hash>(
+    history: &'a [Revision<I>],
+    paths: &[Vec<u8>],
     current: &I,
 ) -> Option<Replacement> {
     let graph = Graph::new(history);
-    let after = graph.after(current);
-    if after.fresh.is_none() && after.removed.is_none() {
-        return None;
-    }
-    let passes = |version: &I| {
-        let later = graph.after(version);
-        later.fresh.is_none() && later.removed.is_none()
-    };
-    let restore = after
-        .commits
+    let afters: Vec<After<I>> = (0..paths.len())
+        .map(|path| graph.after(path, current))
+        .collect();
+    let replaced = afters
         .iter()
-        .find(|revision| matches!(&revision.held, Held::Version(v) if v != current && passes(v)));
-    match (restore, after.removed, after.fresh) {
-        (Some(revision), _, _) => Some(Replacement::Newer(revision.commit.clone())),
+        .find(|after| after.fresh.is_some() || after.removed.is_some())?;
+    // A commit after `current` at any path can hold the version to restore, at any path: the
+    // one that moved the folder and wrote a new version is after it only at the old path, and
+    // the version the move undid is held only there. The nearest HEAD is the first in the
+    // listing, and the file's own path the first of each commit's.
+    let later: std::collections::HashSet<&str> = afters
+        .iter()
+        .flat_map(|after| {
+            after
+                .commits
+                .iter()
+                .map(|revision| revision.commit.as_str())
+        })
+        .collect();
+    // A version can be held by many of these commits, and is judged once.
+    let mut judged = std::collections::HashMap::new();
+    let mut passes = |version: &'a I| {
+        *judged
+            .entry(version)
+            .or_insert_with(|| graph.passes(version))
+    };
+    let restore = history
+        .iter()
+        .filter(|revision| later.contains(revision.commit.as_str()))
+        .find_map(|revision| {
+            let at = revision
+                .held
+                .iter()
+                .position(|kept| matches!(kept, Held::Version(v) if v != current && passes(v)))?;
+            Some(match at {
+                0 => Replacement::Newer(revision.commit.clone()),
+                at => Replacement::Moved {
+                    commit: revision.commit.clone(),
+                    from: paths[at].clone(),
+                },
+            })
+        });
+    match (restore, replaced.removed, replaced.fresh) {
+        (Some(restore), _, _) => Some(restore),
         (None, Some(commit), _) => Some(Replacement::Removed(commit.to_string())),
         // Every version after `current` is itself replaced and nothing removed the file.
         (None, None, Some(commit)) => Some(Replacement::Replaced(commit.to_string())),
@@ -2139,9 +2326,7 @@ mod tests {
 
     /// [`replaced_by`] for the file as the work tree holds it, each file its own version.
     fn replaced(dir: &Path) -> Option<Replacement> {
-        let history =
-            path_history(dir, VAULT, &["HEAD".to_string()], |b| Some(b.to_vec())).unwrap();
-        replaced_by(&history, &fs::read(dir.join(VAULT)).unwrap())
+        replaced_at(dir, &[VAULT])
     }
 
     #[test]
@@ -2163,13 +2348,14 @@ mod tests {
         run_git(dir.path(), &["commit", "-q", "-m", "delete"]);
         let deletion = rev(dir.path(), "HEAD");
 
-        let listed: Vec<String> = path_history(dir.path(), VAULT, &["HEAD".to_string()], |b| {
-            Some(b.to_vec())
-        })
-        .unwrap()
-        .into_iter()
-        .map(|revision| revision.commit)
-        .collect();
+        let listed: Vec<String> =
+            path_history(dir.path(), &[VAULT.into()], &["HEAD".to_string()], |b| {
+                Some(b.to_vec())
+            })
+            .unwrap()
+            .into_iter()
+            .map(|revision| revision.commit)
+            .collect();
         assert_eq!(listed, vec![deletion, first]);
     }
 
@@ -2190,7 +2376,7 @@ mod tests {
             let from: Vec<String> = std::iter::once("HEAD".to_string())
                 .chain(tips.iter().cloned())
                 .collect();
-            path_history(dir.path(), VAULT, &from, |b| Some(b.to_vec()))
+            path_history(dir.path(), &[VAULT.into()], &from, |b| Some(b.to_vec()))
                 .unwrap()
                 .into_iter()
                 .map(|revision| revision.commit)
@@ -2220,12 +2406,15 @@ mod tests {
             ],
         );
         run_git(dir.path(), &["commit", "-q", "-m", "gitlink"]);
-        let history = path_history(dir.path(), VAULT, &["HEAD".to_string()], |b| {
+        let history = path_history(dir.path(), &[VAULT.into()], &["HEAD".to_string()], |b| {
             Some(b.to_vec())
         })
         .unwrap();
         assert_eq!(history.len(), 3);
-        assert!(matches!(history[0].held, Held::Absent) && matches!(history[1].held, Held::Absent));
+        assert!(
+            matches!(history[0].held[..], [Held::Absent])
+                && matches!(history[1].held[..], [Held::Absent])
+        );
 
         let blob = rev(dir.path(), &format!("HEAD~2:{VAULT}"));
         let object = dir
@@ -2234,12 +2423,93 @@ mod tests {
             .join(&blob[..2])
             .join(&blob[2..]);
         fs::remove_file(object).unwrap();
-        let err = path_history(dir.path(), VAULT, &["HEAD".to_string()], |b| {
+        let err = path_history(dir.path(), &[VAULT.into()], &["HEAD".to_string()], |b| {
             Some(b.to_vec())
         })
         .err()
         .unwrap();
         assert!(err.to_string().contains("not available"), "{err}");
+    }
+
+    /// Regression: a vault at a path with a newline in it was not read, since git cannot be
+    /// asked about such a path by name, so an older vault put back after it was not seen. A
+    /// commit chooses its paths, and the tree holds any bytes: a path that is not UTF-8 is read
+    /// too, as are a folder and a symbolic link at the path, which hold no version. So is a name
+    /// stored decomposed, which git on macOS composed in the pathspec, matching nothing.
+    #[test]
+    fn path_history_reads_what_a_tree_holds_at_any_path() {
+        let dir = tempfile::tempdir().unwrap();
+        init_at(dir.path());
+        let paths: Vec<Vec<u8>> = vec![
+            b"a\nb/vault.enc".to_vec(),
+            b"c\xff/vault.enc".to_vec(),
+            b"folder/vault.enc".to_vec(),
+            b"link/vault.enc".to_vec(),
+            b"gone/vault.enc".to_vec(),
+            "cafe\u{301}/vault.enc".into(),
+        ];
+        // Written to the index, not the disk, which can refuse a name that is not UTF-8.
+        let blob = |content: &str| {
+            let mut cmd = git_command(dir.path());
+            cmd.args(["hash-object", "-w", "--stdin"]);
+            let id = checked_with_input(&mut cmd, content.into(), "git hash-object").unwrap();
+            String::from_utf8(id).unwrap().trim().to_string()
+        };
+        let entries = [
+            ("100644", blob("x"), &paths[0][..]),
+            ("100644", blob("y"), &paths[1]),
+            ("100644", blob("z"), b"folder/vault.enc/inside"),
+            ("120000", blob("x"), &paths[3]),
+            ("100644", blob("w"), &paths[5]),
+        ];
+        let mut input = Vec::new();
+        for (mode, id, path) in entries {
+            input.extend_from_slice(format!("{mode} {id}\t").as_bytes());
+            input.extend_from_slice(path);
+            input.push(0);
+        }
+        let mut cmd = git_command(dir.path());
+        cmd.args(["update-index", "--add", "-z", "--index-info"]);
+        checked_with_input(&mut cmd, input, "git update-index").unwrap();
+        run_git(dir.path(), &["commit", "-q", "-m", "paths"]);
+
+        let history = path_history(dir.path(), &paths, &["HEAD".to_string()], |b| {
+            Some(b.to_vec())
+        })
+        .unwrap();
+        assert_eq!(history.len(), 1);
+        assert!(
+            matches!(
+                &history[0].held[..],
+                [Held::Version(x), Held::Version(y), Held::Other, Held::Version(link), Held::Absent, Held::Version(w)]
+                    if x == b"x" && y == b"y" && link == b"x" && w == b"w"
+            ),
+            "{:?}",
+            history[0].held
+        );
+    }
+
+    /// The empty tree's id is known for both hash functions git has, and a history is read
+    /// against it in a repository of either.
+    #[test]
+    fn path_history_reads_a_repository_of_either_hash_function() {
+        for format in ["sha1", "sha256"] {
+            let dir = tempfile::tempdir().unwrap();
+            run_git(dir.path(), &["init", "-q", "--object-format", format]);
+            run_git(dir.path(), &["config", "user.email", "t@example.com"]);
+            run_git(dir.path(), &["config", "user.name", "test"]);
+            let computed = empty_tree(dir.path()).unwrap();
+            assert_eq!(empty_tree_like(dir.path(), &computed).unwrap(), computed);
+            commit_file(dir.path(), VAULT, "x");
+            let history = path_history(dir.path(), &[VAULT.into()], &["HEAD".to_string()], |b| {
+                Some(b.to_vec())
+            })
+            .unwrap();
+            assert!(
+                matches!(&history[..], [revision] if matches!(&revision.held[..], [Held::Version(x)] if x == b"x")),
+                "{format}"
+            );
+        }
     }
 
     #[test]
@@ -2479,17 +2749,229 @@ mod tests {
         commit_file(dir.path(), VAULT, "x");
         commit_file(dir.path(), VAULT, "y");
         let garbage = commit_file(dir.path(), VAULT, "garbage");
-        let history = path_history(dir.path(), VAULT, &["HEAD".to_string()], |b| {
+        let history = path_history(dir.path(), &[VAULT.into()], &["HEAD".to_string()], |b| {
             (b != b"garbage").then(|| b.to_vec())
         })
         .unwrap();
 
         for version in [b"x", b"y"] {
             assert_eq!(
-                replaced_by(&history, &version.to_vec()),
+                replaced_by(&history, &[VAULT.into()], &version.to_vec()),
                 Some(Replacement::Removed(garbage.clone()))
             );
         }
+    }
+
+    /// Found in security review: a version counted as put back when an ancestor held it at any
+    /// read path, so a copy of the rotated vault committed in a decoy folder before the rotation
+    /// was merged (a squash merge, say) made the rotation replace nothing, and the leaked
+    /// version put back after it passed. Only where the file was in an ancestor counts. The
+    /// decoy's removal of its copy of the rotated version replaced that copy, so that version
+    /// is no longer one that passes, and none is named to restore.
+    #[test]
+    fn replaced_by_counts_a_version_a_decoy_held_before_it_as_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        init_at(dir.path());
+        commit_file(dir.path(), MOVED_FROM, "x");
+        commit_file(dir.path(), MOVED_TO, "y");
+        run_git(dir.path(), &["rm", "-q", MOVED_TO]);
+        run_git(dir.path(), &["commit", "-q", "-m", "remove the decoy"]);
+        let rotation = commit_file(dir.path(), MOVED_FROM, "y");
+        fs::write(dir.path().join(MOVED_FROM), "x").unwrap();
+        assert_eq!(
+            replaced_at(dir.path(), &[MOVED_FROM]),
+            Some(Replacement::Newer(rotation.clone()))
+        );
+        assert_eq!(
+            replaced_at(dir.path(), &[MOVED_FROM, MOVED_TO]),
+            Some(Replacement::Replaced(rotation))
+        );
+    }
+
+    /// The vault of a project that was in `app/` before it moved to `web/`.
+    const MOVED_FROM: &str = "app/vault.enc";
+    const MOVED_TO: &str = "web/vault.enc";
+
+    /// [`replaced_by`] for the file at the first of `paths` as the work tree holds it, its
+    /// history read at every one of `paths`.
+    fn replaced_at(dir: &Path, paths: &[&str]) -> Option<Replacement> {
+        let current = fs::read(dir.join(paths[0])).unwrap();
+        let paths: Vec<Vec<u8>> = paths.iter().map(|path| path.as_bytes().to_vec()).collect();
+        let history =
+            path_history(dir, &paths, &["HEAD".to_string()], |b| Some(b.to_vec())).unwrap();
+        replaced_by(&history, &paths, &current)
+    }
+
+    /// The commit `commit` holds the version to restore in `app/`.
+    fn moved_from(commit: String) -> Replacement {
+        Replacement::Moved {
+            commit,
+            from: MOVED_FROM.into(),
+        }
+    }
+
+    /// Move `app/` to `web/` in one commit, the file at `web/` then holding `content`, or what
+    /// it held in `app/`. Returns the commit.
+    fn move_app_to_web(dir: &Path, content: Option<&str>) -> String {
+        run_git(dir, &["mv", "app", "web"]);
+        if let Some(content) = content {
+            fs::write(dir.join(MOVED_TO), content).unwrap();
+            run_git(dir, &["add", MOVED_TO]);
+        }
+        run_git(dir, &["commit", "-q", "-m", "move app to web"]);
+        rev(dir, "HEAD")
+    }
+
+    #[test]
+    fn replaced_by_sees_an_older_file_put_back_in_the_commit_that_moves_it() {
+        // Regression: the history was read at the file's own path only, and in `web/` it starts
+        // with the move, so the older file put back there in the same commit passed.
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        init_at(dir);
+        commit_file(dir, MOVED_FROM, "x");
+        let change = commit_file(dir, MOVED_FROM, "y");
+        move_app_to_web(dir, Some("x"));
+
+        assert_eq!(replaced_at(dir, &[MOVED_TO]), None);
+        assert_eq!(
+            replaced_at(dir, &[MOVED_TO, MOVED_FROM]),
+            Some(moved_from(change))
+        );
+    }
+
+    #[test]
+    fn replaced_by_passes_a_file_moved_as_it_was() {
+        // A rename of the folder replaces nothing. What `app/` holds after it is another file:
+        // a project made there later does not replace the one that moved.
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        init_at(dir);
+        commit_file(dir, MOVED_FROM, "x");
+        commit_file(dir, MOVED_FROM, "y");
+        move_app_to_web(dir, None);
+        assert_eq!(replaced_at(dir, &[MOVED_TO, MOVED_FROM]), None);
+
+        commit_file(dir, MOVED_FROM, "another project");
+        assert_eq!(replaced_at(dir, &[MOVED_TO, MOVED_FROM]), None);
+    }
+
+    #[test]
+    fn replaced_by_passes_a_move_merged_from_a_branch() {
+        // The merge holds no file in `app/` and the moved one in `web/`, which its first
+        // parent does not: it moved the file too.
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        init_at(dir);
+        commit_file(dir, MOVED_FROM, "x");
+        commit_file(dir, MOVED_FROM, "y");
+        run_git(dir, &["checkout", "-q", "-b", "move"]);
+        move_app_to_web(dir, None);
+        run_git(dir, &["checkout", "-q", "main"]);
+        commit_file(dir, "other", "other");
+        run_git(dir, &["merge", "-q", "--no-edit", "move"]);
+
+        assert_eq!(replaced_at(dir, &[MOVED_TO, MOVED_FROM]), None);
+    }
+
+    #[test]
+    fn replaced_by_follows_the_file_to_the_folder_it_moved_to() {
+        // The move put an older version back, so it replaced nothing: the version it undid can
+        // be restored. A version written fresh at the new path replaces that one, as it would
+        // in place; the file's history goes on there.
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        init_at(dir);
+        commit_file(dir, MOVED_FROM, "x");
+        let change = commit_file(dir, MOVED_FROM, "y");
+        move_app_to_web(dir, Some("x"));
+        assert_eq!(
+            replaced_at(dir, &[MOVED_TO, MOVED_FROM]),
+            Some(moved_from(change))
+        );
+
+        fs::write(dir.join(MOVED_TO), "y").unwrap();
+        assert_eq!(replaced_at(dir, &[MOVED_TO, MOVED_FROM]), None);
+
+        let fresh = commit_file(dir, MOVED_TO, "z");
+        fs::write(dir.join(MOVED_TO), "y").unwrap();
+        assert_eq!(
+            replaced_at(dir, &[MOVED_TO, MOVED_FROM]),
+            Some(Replacement::Newer(fresh))
+        );
+    }
+
+    #[test]
+    fn replaced_by_passes_the_copy_kept_when_the_original_is_removed() {
+        // Two copies are refused while git tracks both, and removing either one is the repair.
+        // Removing the original moves the file to the copy: it is not a deletion of the version
+        // they both hold. A copy that holds an older version stays refused.
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        init_at(dir);
+        commit_file(dir, MOVED_FROM, "x");
+        commit_file(dir, MOVED_FROM, "y");
+        commit_file(dir, MOVED_TO, "y");
+        run_git(dir, &["rm", "-q", MOVED_FROM]);
+        run_git(dir, &["commit", "-q", "-m", "remove the original"]);
+        assert_eq!(replaced_at(dir, &[MOVED_TO, MOVED_FROM]), None);
+
+        fs::write(dir.join(MOVED_TO), "x").unwrap();
+        assert!(replaced_at(dir, &[MOVED_TO, MOVED_FROM]).is_some());
+    }
+
+    #[test]
+    fn replaced_by_counts_a_move_that_changes_the_version() {
+        // A commit that moves the folder and writes a new version replaced the one before it,
+        // as a change in place does, so that one put back after it is refused.
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        init_at(dir);
+        commit_file(dir, MOVED_FROM, "x");
+        let moved = move_app_to_web(dir, Some("y"));
+        assert_eq!(replaced_at(dir, &[MOVED_TO, MOVED_FROM]), None);
+
+        commit_file(dir, MOVED_TO, "x");
+        assert_eq!(
+            replaced_at(dir, &[MOVED_TO, MOVED_FROM]),
+            Some(Replacement::Newer(moved))
+        );
+    }
+
+    #[test]
+    fn replaced_by_refuses_the_copy_left_behind_and_passes_the_one_that_changed() {
+        // A copy of the folder holds the version of the moment it was made. Once the original
+        // changes, the copy repeats a replaced version, and the original does not.
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        init_at(dir);
+        commit_file(dir, MOVED_FROM, "x");
+        commit_file(dir, MOVED_TO, "x");
+        let change = commit_file(dir, MOVED_FROM, "y");
+
+        assert_eq!(replaced_at(dir, &[MOVED_FROM, MOVED_TO]), None);
+        assert_eq!(
+            replaced_at(dir, &[MOVED_TO, MOVED_FROM]),
+            Some(moved_from(change))
+        );
+    }
+
+    #[test]
+    fn replaced_by_passes_the_version_restored_after_one_from_before_a_move() {
+        // The older file put back after a move is refused; the repair is the version it undid,
+        // which then passes. The older file was held only in `app/`, so it counts as put back,
+        // not as a new version, only because a version the file held before it moved is not new.
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        init_at(dir);
+        commit_file(dir, MOVED_FROM, "x");
+        commit_file(dir, MOVED_FROM, "y");
+        move_app_to_web(dir, None);
+        commit_file(dir, MOVED_TO, "x");
+        assert!(replaced_at(dir, &[MOVED_TO, MOVED_FROM]).is_some());
+
+        commit_file(dir, MOVED_TO, "y");
+        assert_eq!(replaced_at(dir, &[MOVED_TO, MOVED_FROM]), None);
     }
 
     #[test]

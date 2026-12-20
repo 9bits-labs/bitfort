@@ -50,8 +50,11 @@ struct Saved {
     /// The content of each roster or chain blob read so far, base64, by blob id. An id names its
     /// content, so the kept bytes are the blob.
     blobs: BTreeMap<String, String>,
-    /// The history of each vault read so far.
-    vaults: Vec<Vault>,
+    /// The history of each vault read so far, at the paths it was last read at. Not `vaults`,
+    /// which kept one path each up to 0.2.1: a build reads only the listings it wrote, and
+    /// keeps the walk of the signed files from either.
+    #[serde(default)]
+    vault_listings: Vec<Vault>,
 }
 
 impl Saved {
@@ -62,7 +65,7 @@ impl Saved {
             grafts: grafts.to_string(),
             signed: None,
             blobs: BTreeMap::new(),
-            vaults: Vec::new(),
+            vault_listings: Vec::new(),
         }
     }
 }
@@ -78,14 +81,17 @@ struct Signed {
     written: Vec<(String, String, String)>,
 }
 
-/// One vault's history, as [`git::path_history`] lists it from `head`.
+/// One vault's history, as [`git::path_history`] lists it from `head` at `paths`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Vault {
-    path: String,
+    /// Each path as the bytes git spells it with.
+    paths: Vec<Vec<u8>>,
     head: String,
-    /// Each revision: commit, parents, and the version it holds (hex), or none.
-    revisions: Vec<(String, Vec<String>, Option<String>)>,
+    revisions: Vec<KeptRevision>,
 }
+
+/// A revision as it is kept: commit, parents, and what it holds at each path, a version in hex.
+type KeptRevision = (String, Vec<String>, Vec<Held<String>>);
 
 /// Where one repository keeps what its walks found, and the inputs besides the tips that decide
 /// what a walk finds.
@@ -304,39 +310,39 @@ impl Histories {
             .collect()
     }
 
-    /// [`git::path_history`] of `rel_path` from `head` (HEAD's commit), each file read as a vault
+    /// [`git::path_history`] at `rel_paths` from `head` (HEAD's commit), each file read as a vault
     /// version. Walked from that commit, not from HEAD, so the listing kept under it is its own
     /// whatever HEAD names by the time the walk ends. Read again from the record while HEAD stays,
     /// and also when HEAD moved on to a commit whose history holds the old one and git lists no
-    /// commit between them as changing the file: each such commit then holds the old HEAD's file,
-    /// so a listing from the new HEAD differs at most by commits holding that file, which change
+    /// commit between them as changing a path: each such commit then holds the old HEAD's files,
+    /// so a listing from the new HEAD differs at most by commits holding those files, which change
     /// no answer [`git::replaced_by`] gives.
     pub(crate) fn vault_history(
         &self,
         repo_dir: &Path,
         head: &str,
-        rel_path: &str,
+        rel_paths: &[Vec<u8>],
     ) -> Result<Vec<Revision<[u8; 32]>>> {
         let kept = self.with(repo_dir, |kept| {
             kept.saved
-                .vaults
+                .vault_listings
                 .iter()
-                .find(|vault| vault.path == rel_path)
+                .find(|vault| vault.paths == rel_paths)
                 .cloned()
         });
-        // A failure to tell whether the file changed is read as a change: the history is read
+        // A failure to tell whether a file changed is read as a change: the history is read
         // again.
         let reusable = kept.filter(|kept| {
             kept.head == head
-                || unchanged_since(repo_dir, &kept.head, head, rel_path).unwrap_or(false)
+                || unchanged_since(repo_dir, &kept.head, head, rel_paths).unwrap_or(false)
         });
         if let Some(kept) = reusable {
             if let Some(history) = decode_revisions(&kept.revisions) {
                 if kept.head != head {
                     // Only the entry read: another thread may have kept one for another HEAD since.
                     self.with(repo_dir, |record| {
-                        for vault in &mut record.saved.vaults {
-                            if vault.path == rel_path && vault.head == kept.head {
+                        for vault in &mut record.saved.vault_listings {
+                            if vault.paths == rel_paths && vault.head == kept.head {
                                 vault.head = head.to_string();
                                 record.changed = true;
                             }
@@ -348,30 +354,51 @@ impl Histories {
         }
         let history = git::path_history(
             repo_dir,
-            rel_path,
+            rel_paths,
             &[head.to_string()],
             crate::vault::version,
         )?;
         let vault = Vault {
-            path: rel_path.to_string(),
+            paths: rel_paths.to_vec(),
             head: head.to_string(),
             revisions: history
                 .iter()
                 .map(|revision| {
-                    let version = match &revision.held {
-                        Held::Version(version) => Some(hex::encode(version)),
-                        Held::Absent => None,
-                    };
-                    (revision.commit.clone(), revision.parents.clone(), version)
+                    let held = revision
+                        .held
+                        .iter()
+                        .map(|held| match held {
+                            Held::Absent => Held::Absent,
+                            Held::Other => Held::Other,
+                            Held::Version(version) => Held::Version(hex::encode(version)),
+                        })
+                        .collect();
+                    (revision.commit.clone(), revision.parents.clone(), held)
                 })
                 .collect(),
         };
+        // One listing per vault, named by its own path: one read at fewer paths is out of date.
         self.with(repo_dir, |kept| {
-            kept.saved.vaults.retain(|other| other.path != rel_path);
-            kept.saved.vaults.push(vault);
+            kept.saved
+                .vault_listings
+                .retain(|other| other.paths.first() != rel_paths.first());
+            kept.saved.vault_listings.push(vault);
             kept.changed = true;
         });
         Ok(history)
+    }
+
+    /// The paths the history of the vault at `rel_path` was last read at, `rel_path` first:
+    /// those of a project that moved, which a read can start from before the roster's walk has
+    /// found them again.
+    pub(crate) fn vault_paths(&self, repo_dir: &Path, rel_path: &[u8]) -> Option<Vec<Vec<u8>>> {
+        self.with(repo_dir, |kept| {
+            kept.saved
+                .vault_listings
+                .iter()
+                .find(|vault| vault.paths.first().map(Vec::as_slice) == Some(rel_path))
+                .map(|vault| vault.paths.clone())
+        })
     }
 }
 
@@ -427,28 +454,34 @@ fn decode_written(written: &[(String, String, String)]) -> Option<Vec<Written>> 
         .collect()
 }
 
-/// Whether HEAD moved from `old` to `new` with nothing at `rel_path` changing on the way: `old` is
-/// in the history of `new`, and git lists no commit that `new` reaches and `old` does not as
-/// changing the file. Each commit on the way from `old` has a parent that git compares it with
+/// Whether HEAD moved from `old` to `new` with nothing at `rel_paths` changing on the way: `old`
+/// is in the history of `new`, and git lists no commit that `new` reaches and `old` does not as
+/// changing a path. Each commit on the way from `old` has a parent that git compares it with
 /// (`old` itself, or a commit on the way), so a commit there that holds another file is listed,
 /// a merge that takes the file from a side branch included.
-fn unchanged_since(repo_dir: &Path, old: &str, new: &str, rel_path: &str) -> Result<bool> {
+fn unchanged_since(repo_dir: &Path, old: &str, new: &str, rel_paths: &[Vec<u8>]) -> Result<bool> {
     Ok(
         git::all_in_history(repo_dir, &[old.to_string()], &[new.to_string()])?
-            && !git::changed_since(repo_dir, new, old, rel_path)?,
+            && !git::changed_since(repo_dir, new, old, rel_paths)?,
     )
 }
 
-fn decode_revisions(
-    revisions: &[(String, Vec<String>, Option<String>)],
-) -> Option<Vec<Revision<[u8; 32]>>> {
+fn decode_revisions(revisions: &[KeptRevision]) -> Option<Vec<Revision<[u8; 32]>>> {
     revisions
         .iter()
-        .map(|(commit, parents, version)| {
-            let held = match version {
-                Some(version) => Held::Version(hex::decode(version).ok()?.try_into().ok()?),
-                None => Held::Absent,
-            };
+        .map(|(commit, parents, held)| {
+            let held = held
+                .iter()
+                .map(|held| {
+                    Some(match held {
+                        Held::Absent => Held::Absent,
+                        Held::Other => Held::Other,
+                        Held::Version(version) => {
+                            Held::Version(hex::decode(version).ok()?.try_into().ok()?)
+                        }
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
             Some(Revision {
                 commit: commit.clone(),
                 parents: parents.clone(),
@@ -622,7 +655,7 @@ mod tests {
 
     /// The listing [`git::path_history`] gives for HEAD, as a set, each file as its bytes.
     fn vault_listing(repo: &Path) -> BTreeSet<(String, Vec<String>, Option<Vec<u8>>)> {
-        git::path_history(repo, VAULT, &["HEAD".to_string()], |blob| {
+        git::path_history(repo, &[VAULT.into()], &["HEAD".to_string()], |blob| {
             Some(blob.to_vec())
         })
         .unwrap()
@@ -630,9 +663,9 @@ mod tests {
         .map(|revision| {
             let mut parents = revision.parents;
             parents.sort();
-            let held = match revision.held {
-                Held::Version(bytes) => Some(bytes),
-                Held::Absent => None,
+            let held = match revision.held.into_iter().next() {
+                Some(Held::Version(bytes)) => Some(bytes),
+                _ => None,
             };
             (revision.commit, parents, held)
         })
@@ -685,9 +718,10 @@ mod tests {
         }
 
         /// Wherever [`Histories::vault_history`] reuses a kept listing - HEAD moved on to a commit
-        /// whose history holds the old one, and git lists no commit between them as changing the
-        /// file - [`git::replaced_by`] answers the same for every version from it as from a new
-        /// listing. The two listings can differ, by commits that hold the old HEAD's file.
+        /// whose history holds the old one, and git lists no commit between them as changing a
+        /// path - [`git::replaced_by`] answers the same for every version from it as from a new
+        /// listing. The two listings can differ, by commits that hold the old HEAD's files. Read
+        /// at two paths, as for a project that moved: the vault's, and the copy's.
         #[test]
         fn a_vault_history_is_reused_only_where_it_answers_the_same(
             specs in histories(),
@@ -700,26 +734,29 @@ mod tests {
                 let history = run_git(repo, &["rev-list", new]);
                 let history: Vec<&str> = history.lines().collect();
                 let old = history[back % history.len()];
-                if !unchanged_since(repo, old, new, VAULT).unwrap() {
+                let paths: [Vec<u8>; 2] = [VAULT.into(), PATHS[2].into()];
+                if !unchanged_since(repo, old, new, &paths).unwrap() {
                     continue;
                 }
                 let listing = |head: &str| {
-                    git::path_history(repo, VAULT, &[head.to_string()], |b| Some(b.to_vec()))
+                    git::path_history(repo, &paths, &[head.to_string()], |b| Some(b.to_vec()))
                         .unwrap()
                 };
                 let (before, after) = (listing(old), listing(new));
                 let versions: BTreeSet<Vec<u8>> = before
                     .iter()
                     .chain(&after)
-                    .filter_map(|revision| match &revision.held {
+                    .flat_map(|revision| &revision.held)
+                    .filter_map(|held| match held {
                         Held::Version(version) => Some(version.clone()),
-                        Held::Absent => None,
+                        Held::Absent | Held::Other => None,
                     })
                     .chain([b"never committed".to_vec()])
                     .collect();
                 for version in versions {
                     let answer = |history: &[Revision<Vec<u8>>]| {
-                        git::replaced_by(history, &version).map(|r| std::mem::discriminant(&r))
+                        git::replaced_by(history, &paths, &version)
+                            .map(|r| std::mem::discriminant(&r))
                     };
                     prop_assert_eq!(answer(&before), answer(&after), "{} -> {}", old, new);
                 }
@@ -753,7 +790,7 @@ mod tests {
         point(repo, a, a);
         let before = vault_listing(repo);
         for merge in [&ids[3], &ids[5]] {
-            assert!(!unchanged_since(repo, a, merge, VAULT).unwrap());
+            assert!(!unchanged_since(repo, a, merge, &[VAULT.into()]).unwrap());
             point(repo, merge, merge);
             assert_ne!(vault_listing(repo), before);
         }
@@ -777,7 +814,11 @@ mod tests {
         let tips = git::history_tips(repo).unwrap();
         let histories = Histories::default();
         std::thread::scope(|scope| {
-            scope.spawn(|| histories.vault_history(repo, &ids[2], VAULT).unwrap());
+            scope.spawn(|| {
+                histories
+                    .vault_history(repo, &ids[2], &[VAULT.into()])
+                    .unwrap()
+            });
             histories
                 .signed_files(repo, &tips, PATTERN, |_| true)
                 .unwrap();
@@ -785,7 +826,21 @@ mod tests {
         histories.flush();
         let saved = Store::open(repo).unwrap().load();
         assert!(saved.signed.is_some());
-        assert_eq!(saved.vaults.len(), 1);
+        assert_eq!(saved.vault_listings.len(), 1);
+    }
+
+    /// A record that 0.2.1 wrote, whose `vaults` kept one path each, still serves its walk of
+    /// the signed files: only the vault listings are read again.
+    #[test]
+    fn a_record_from_0_2_1_keeps_its_walk() {
+        let record = format!(
+            r#"{{"format":1,"shallow":"","grafts":"","signed":null,"blobs":{{"id":"Yg=="}},
+               "vaults":[{{"path":"{VAULT}","head":"h","revisions":[["c",[],"00"]]}}]}}"#
+        );
+        let saved: Saved = serde_json::from_str(&record).unwrap();
+        assert_eq!(saved.format, FORMAT);
+        assert_eq!(saved.blobs.len(), 1);
+        assert!(saved.vault_listings.is_empty());
     }
 
     #[test]
@@ -810,11 +865,11 @@ mod tests {
                 .collect::<BTreeSet<_>>()
         };
         let kept = Histories::default()
-            .vault_history(repo, kept_under, VAULT)
+            .vault_history(repo, kept_under, &[VAULT.into()])
             .unwrap();
         let own = git::path_history(
             repo,
-            VAULT,
+            &[VAULT.into()],
             std::slice::from_ref(kept_under),
             crate::vault::version,
         )

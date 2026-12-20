@@ -3,7 +3,7 @@
 //! "verify the signed roster before re-encrypting" invariant lives, so no front end
 //! can re-derive it differently.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -124,12 +124,26 @@ pub struct Verified {
     pub roster: Roster,
     pub chain: Chain,
     pub guard: RollbackGuard,
-    /// The vault's path relative to the git root as the index spells it, found while the case
-    /// spelling was checked. `None` outside a repository or where nothing is tracked yet.
-    pub(crate) vault_rel: Option<String>,
-    /// The commit HEAD named when the roster was verified, `None` where the repository has no
-    /// commits or there is none. The vault's history is read from it.
-    pub(crate) head: Option<String>,
+    /// The vault's path relative to the git root, for reading its history (see
+    /// [`Project::history_rel`]). `None` outside a repository.
+    pub(crate) own_vault: Option<String>,
+    /// Where git can witness the vault's history: the repository that holds the project first,
+    /// then each that holds it as a submodule, each where its history is full. None where there
+    /// is no such repository or it has no commits.
+    pub(crate) vault_histories: Vec<VaultHistory>,
+}
+
+/// A repository whose history witnesses the vault's: the commit its HEAD named when the roster
+/// was verified, which the history is read from, and every path in it that the vault can have
+/// been committed at, as git spells each: the vault's own path first in the repository that holds
+/// the project, then the `vault.enc` beside each `keys.json` of this environment and project that
+/// history holds. A project folder can be moved, or replaced by a submodule, and a version
+/// replaced in the folder it was in is not new again in the one it is in now.
+#[derive(Debug, Clone)]
+pub(crate) struct VaultHistory {
+    repo: PathBuf,
+    head: String,
+    paths: Vec<Vec<u8>>,
 }
 
 /// The `.bitfort` directory name, found by walking up from the working directory.
@@ -476,6 +490,33 @@ fn relativize_under_root(root: &Path, target: &Path) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+/// What replaced `version` in the first of `listings` that shows a replacement, each the history
+/// of one of `histories`, in their order. Only the repository that holds the project, the first,
+/// names a version to restore: a commit of another repository cannot be read here, so it is
+/// named as the one that replaced this version.
+fn first_replacement(
+    histories: &[VaultHistory],
+    listings: &[Vec<git::Revision<[u8; 32]>>],
+    version: &[u8; 32],
+) -> Option<git::Replacement> {
+    histories
+        .iter()
+        .zip(listings)
+        .enumerate()
+        .find_map(|(at, (history, listing))| {
+            git::replaced_by(listing, &history.paths, version).map(
+                |replacement| match replacement {
+                    git::Replacement::Newer(commit) | git::Replacement::Moved { commit, .. }
+                        if at > 0 =>
+                    {
+                        git::Replacement::Replaced(commit)
+                    }
+                    replacement => replacement,
+                },
+            )
+        })
+}
+
 /// `name` as a disk that ignores case compares it: ASCII lowercase, and the folds that reach
 /// ASCII on macOS (`ſ` and the Kelvin sign are `s` and `k`; `ß`, `ẞ` and the ligatures `ﬀ` to
 /// `ﬆ` are the letters they stand for). Any other character is kept, and cannot equal an ASCII
@@ -515,6 +556,16 @@ fn signed_name(path: &[u8]) -> Option<(String, &'static str)> {
         .into_iter()
         .find(|name| *name == file)?;
     Some((env, file))
+}
+
+/// A signed file committed in one of the repositories that [`Project::rollback_guard`] reads,
+/// read once by id.
+struct CommittedFile<'a> {
+    /// The repository that holds it, by its place in the list read.
+    repository: usize,
+    bytes: Vec<u8>,
+    /// Every path it was committed at.
+    paths: Vec<&'a [u8]>,
 }
 
 /// The most bytes of a `config.toml` or a `scan-ignore` that bitfort reads. `init` writes a
@@ -1265,11 +1316,10 @@ impl Project {
     /// the file `vault` was decrypted from, so the file is judged as it was read.
     pub fn vault_replaced_by(
         &self,
-        env: &str,
         verified: &Verified,
         vault: &Vault,
     ) -> Result<Option<git::Replacement>> {
-        self.version_replaced_by(env, verified, || Ok(vault.version()))
+        self.version_replaced_by(verified, || Ok(vault.version()))
     }
 
     /// [`Self::vault_replaced_by`] for the environment's `vault.enc` as it is on disk, with no
@@ -1282,7 +1332,7 @@ impl Project {
         env: &str,
         verified: &Verified,
     ) -> Result<Option<git::Replacement>> {
-        self.version_replaced_by(env, verified, || {
+        self.version_replaced_by(verified, || {
             let path = self.vault_path(env);
             match std::fs::read(&path) {
                 Ok(armored) => Ok(crate::vault::version(&armored)),
@@ -1293,37 +1343,53 @@ impl Project {
     }
 
     /// The commit that replaced the vault version `version` gives (`None` for no vault) in the
-    /// history of the commit HEAD named when the roster was verified (see
-    /// [`Self::vault_replaced_by`]). `version` runs only where git can witness one. A repository
-    /// with no commits has no history, so nothing in it was replaced.
+    /// history of the commit HEAD named when the roster was verified, at every path the vault
+    /// was committed at, in the repository that holds the project and in each that holds it as a
+    /// submodule (see [`Self::vault_replaced_by`], [`VaultHistory`]). `version` runs only where git
+    /// can witness one. A repository with no commits has no history, so nothing in it was
+    /// replaced. See [`first_replacement`] for which commit is named.
     fn version_replaced_by(
         &self,
-        env: &str,
         verified: &Verified,
         version: impl FnOnce() -> Result<Option<[u8; 32]>>,
     ) -> Result<Option<git::Replacement>> {
-        let Some(head) = verified
-            .head
-            .as_deref()
-            .filter(|_| verified.guard.can_witness_replays())
-        else {
+        if verified.vault_histories.is_empty() || !verified.guard.can_witness_replays() {
             return Ok(None);
-        };
+        }
         let Some(version) = version()? else {
             return Ok(None);
         };
-        let root = self
-            .git_root()?
-            .ok_or_else(|| Error::Git("git reported a work tree but no root".into()))?;
-        let rel = self.history_rel(&root, env, verified.vault_rel.as_deref())?;
-        let history = self.histories.vault_history(&root, head, &rel);
+        let read = |history: &VaultHistory| {
+            self.histories
+                .vault_history(&history.repo, &history.head, &history.paths)
+        };
+        // A superproject's history is a walk of its own, read beside the one of the repository
+        // that holds the project.
+        let listings: Result<Vec<_>> = std::thread::scope(|scope| {
+            let others: Vec<_> = verified.vault_histories[1..]
+                .iter()
+                .map(|history| scope.spawn(move || read(history)))
+                .collect();
+            std::iter::once(read(&verified.vault_histories[0]))
+                .chain(others.into_iter().map(|other| {
+                    other
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                }))
+                .collect()
+        });
         self.histories.flush();
-        Ok(git::replaced_by(&history?, &version))
+        Ok(first_replacement(
+            &verified.vault_histories,
+            &listings?,
+            &version,
+        ))
     }
 
-    /// The path of this environment's `vault.enc` relative to the git root, as git spells it,
-    /// or `None` where nothing is tracked. [`Self::verify_roster`] finds it once and keeps it
-    /// on [`Verified`], and the history is read at it.
+    /// The path of this environment's `vault.enc` relative to the git root, for reading its
+    /// history: as the index spells it, else as built from the project path, which is as good
+    /// where nothing is tracked. [`Self::verify_roster`] finds it once and keeps it on
+    /// [`Verified`].
     ///
     /// History is read at git's spelling, not the one built from the project path: on macOS a
     /// folder name can be stored decomposed, which git composes in its arguments but not in
@@ -1337,13 +1403,10 @@ impl Project {
     /// renames the file, or a folder above it, by case leaves the index with the other
     /// spelling, so every later commit records the vault at a path the history lookup, which
     /// asks for the exact one, does not read.
-    fn tracked_vault_rel(&self, env: &str, root: Option<&Path>) -> Result<Option<String>> {
-        let Some(root) = root else {
-            return Ok(None);
-        };
+    fn history_rel(&self, env: &str, root: &Path) -> Result<String> {
         let lexical = relativize_under_root(root, &self.vault_path(env))?;
         if let Some(exact) = tracked_as(root, "literal", &lexical)? {
-            return Ok(Some(exact));
+            return Ok(exact);
         }
         if let Some(other) = tracked_as(root, "icase,literal", &lexical)? {
             if git::ignores_case(root)? {
@@ -1355,16 +1418,7 @@ impl Project {
                 )));
             }
         }
-        Ok(None)
-    }
-
-    /// The vault's path relative to the git root for reading its history: as the index spells
-    /// it, else as built from the project path, which is as good where nothing is tracked.
-    fn history_rel(&self, root: &Path, env: &str, vault_rel: Option<&str>) -> Result<String> {
-        match vault_rel {
-            Some(rel) => Ok(rel.to_string()),
-            None => relativize_under_root(root, &self.vault_path(env)),
-        }
+        Ok(lexical)
     }
 
     /// The three inputs of an in-progress merge of this environment's vault, read from git's
@@ -1392,10 +1446,9 @@ impl Project {
         key: &impl AsRef<DecryptionKey>,
         verified: &Verified,
     ) -> Result<VaultConflict> {
-        let Some(root) = self.git_root()? else {
+        let (Some(root), Some(rel)) = (self.git_root()?, verified.own_vault.clone()) else {
             return Ok(VaultConflict::NoRepository);
         };
-        let rel = self.history_rel(&root, env, verified.vault_rel.as_deref())?;
         let [base, ours, theirs] = git::unmerged_stages(&root, &rel)?;
 
         // Two versions is the only shape that can be merged. Everything else is reported as
@@ -1426,12 +1479,23 @@ impl Project {
         // file on disk gets. History is that of HEAD and of the other commit being merged,
         // which holds the change that replaced a side that came from a branch that never saw it.
         let (ours_replaced_by, theirs_replaced_by) = if verified.guard.can_witness_replays() {
-            let mut from: Vec<String> = verified.head.iter().cloned().collect();
-            from.extend(git::in_progress_heads(&root)?);
-            let history = git::path_history(&root, &rel, &from, crate::vault::version)?;
+            let in_progress = git::in_progress_heads(&root)?;
+            let listings = verified
+                .vault_histories
+                .iter()
+                .enumerate()
+                .map(|(at, history)| {
+                    let mut from = vec![history.head.clone()];
+                    if at == 0 {
+                        from.extend(in_progress.iter().cloned());
+                    }
+                    git::path_history(&history.repo, &history.paths, &from, crate::vault::version)
+                })
+                .collect::<Result<Vec<_>>>()?;
             let replaced = |side: &Vault| {
-                side.version()
-                    .and_then(|version| git::replaced_by(&history, &version))
+                side.version().and_then(|version| {
+                    first_replacement(&verified.vault_histories, &listings, &version)
+                })
             };
             (replaced(&ours), replaced(&theirs))
         } else {
@@ -1787,64 +1851,81 @@ impl Project {
     ///
     /// `own` is the state of the repository that holds the project ([`Self::repo_state`]), and
     /// `outers` are the repositories that hold `root` as a submodule
-    /// ([`git::superproject_roots`]).
+    /// ([`git::superproject_roots`]). `root` comes with the vault's path in it, as git spells it.
+    ///
+    /// The same walk finds where the vault's history is ([`VaultHistory`]): the folder of every
+    /// committed roster of this project and environment is one the vault was in, and each full
+    /// history read is returned with the `vault.enc` paths of those folders.
     fn rollback_guard(
         &self,
         env: &str,
         current: &Roster,
         config: &Config,
-        root: Option<&Path>,
+        root: Option<(&Path, &str)>,
         own: &git::RepoState,
         outers: &[PathBuf],
-    ) -> Result<RollbackGuard> {
+    ) -> Result<(RollbackGuard, Vec<VaultHistory>)> {
         let tips = match own {
-            git::RepoState::Outside => return Ok(RollbackGuard::NoRepository),
+            git::RepoState::Outside => return Ok((RollbackGuard::NoRepository, Vec::new())),
             // What the repository lacks is the commit: `status` said to run `git init` in one.
-            git::RepoState::NoCommits => return Ok(RollbackGuard::Uncommitted),
+            git::RepoState::NoCommits => return Ok((RollbackGuard::Uncommitted, Vec::new())),
             git::RepoState::Full { tips, .. } | git::RepoState::Shallow { tips, .. } => tips,
         };
         // Confirmed inside a repo, so a missing root is anomalous: an error, never a pass, which
         // would silently open a rollback hole.
-        let root = root
-            .ok_or_else(|| Error::Git("git reported a work tree but no root".into()))?
-            .to_path_buf();
+        let (root, own_vault) =
+            root.ok_or_else(|| Error::Git("git reported a work tree but no root".into()))?;
+        let root = root.to_path_buf();
         // Every committed `keys.json` of this environment, at any path, in this repository and in
         // every one that holds it as a submodule: a commit chooses the path, and a copy of
         // `.bitfort/` elsewhere, or the project folder replaced by a link or a submodule, starts
         // a history of its own. The project and environment filters below keep other projects
         // out. A shallow repository is read too: what its history holds is real, so a downgrade
         // it shows is one.
-        let mut shallow = matches!(own, git::RepoState::Shallow { .. });
         let mut repositories = vec![(root.clone(), tips.all())];
+        // The HEAD of each repository whose history is full, which the vault's history is read
+        // from; `None` for one whose history is cut.
+        let full_head = |state: &git::RepoState, tips: &git::Tips| {
+            matches!(state, git::RepoState::Full { .. }).then(|| tips.head.clone())
+        };
+        let mut heads = vec![full_head(own, tips)];
         for outer in outers {
-            match git::repo_state(outer)? {
-                // No history that could have held the project.
-                git::RepoState::Outside | git::RepoState::NoCommits => {}
-                git::RepoState::Full { tips, .. } => repositories.push((outer.clone(), tips.all())),
-                git::RepoState::Shallow { tips, .. } => {
-                    shallow = true;
-                    repositories.push((outer.clone(), tips.all()));
-                }
+            let state = git::repo_state(outer)?;
+            // None for a folder with no history that could have held the project.
+            if let Some(tips) = state.tips() {
+                repositories.push((outer.clone(), tips.all()));
+                heads.push(full_head(&state, tips));
             }
         }
         let files = self.committed_signed_files(&repositories)?;
-        // This environment's committed `file`s, read by id from the repository that holds each.
-        let committed = |file: &str| -> Result<Vec<Vec<u8>>> {
-            let mut blobs = Vec::new();
-            for (repository, _) in &repositories {
-                let mut seen = HashSet::new();
-                let ids: Vec<String> = files
-                    .iter()
-                    .filter(|(held_in, path, _)| {
-                        held_in == repository && signed_name(path) == Some((fold_name(env), file))
-                    })
-                    .map(|(_, _, id)| id.clone())
-                    .filter(|id| seen.insert(id.clone()))
-                    .collect();
-                blobs.extend(self.histories.blobs(repository, &ids)?);
-            }
-            Ok(blobs)
-        };
+        let folded_env = fold_name(env);
+        // This environment's committed `file`s, each read once by id from the repository that
+        // holds it.
+        let committed =
+            |file: &str| -> Result<Vec<CommittedFile>> {
+                let mut found = Vec::new();
+                for (at, (repository, _)) in repositories.iter().enumerate() {
+                    let mut paths: BTreeMap<&str, Vec<&[u8]>> = BTreeMap::new();
+                    for (held_in, path, id) in &files {
+                        if held_in == repository
+                            && signed_name(path)
+                                .is_some_and(|(env, name)| env == folded_env && name == file)
+                        {
+                            paths.entry(id).or_default().push(path);
+                        }
+                    }
+                    let ids: Vec<String> = paths.keys().map(|id| id.to_string()).collect();
+                    let blobs = self.histories.blobs(repository, &ids)?;
+                    found.extend(paths.into_values().zip(blobs).map(|(paths, bytes)| {
+                        CommittedFile {
+                            repository: at,
+                            bytes,
+                            paths,
+                        }
+                    }));
+                }
+                Ok(found)
+            };
 
         let authorized: HashSet<String> = current
             .maintainers()
@@ -1853,16 +1934,24 @@ impl Project {
         let mut highest = 0u64;
         // A committed roster newer than `current` that no maintainer of `current` signed.
         let mut newer_unsigned = false;
-        for blob in committed(ROSTER_FILE)? {
-            let Ok(roster) = Roster::from_json(&blob) else {
+        // In each repository, the `vault.enc` path of every folder that held a roster of this
+        // project and environment.
+        let mut vaults = vec![BTreeSet::new(); repositories.len()];
+        for file in committed(ROSTER_FILE)? {
+            let Ok(roster) = Roster::from_json(&file.bytes) else {
                 continue;
             };
+            if roster.project_id != current.project_id || roster.env != current.env {
+                continue;
+            }
+            // `signed_name` found the folders above the file, so its path has a `/`.
+            for path in &file.paths {
+                let folder = path.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
+                vaults[file.repository].insert([&path[..folder], VAULT_FILE.as_bytes()].concat());
+            }
             // One at or below `highest` cannot change the result, so its signature is not
             // checked.
-            if roster.project_id != current.project_id
-                || roster.env != current.env
-                || roster.roster_version <= highest
-            {
+            if roster.roster_version <= highest {
                 continue;
             }
             if roster.is_signed_by_any(&authorized)? {
@@ -1877,8 +1966,8 @@ impl Project {
         // longer chain carries.
         if newer_unsigned && highest <= current.roster_version {
             let digest = current.digest()?;
-            let superseded = committed(CHAIN_FILE)?.iter().any(|blob| {
-                let Ok(chain) = Chain::from_json(blob) else {
+            let superseded = committed(CHAIN_FILE)?.iter().any(|file| {
+                let Ok(chain) = Chain::from_json(&file.bytes) else {
                     return false;
                 };
                 let (Some(at), Some(next)) = (
@@ -1900,16 +1989,38 @@ impl Project {
         // is not enforced. This is decided after every repository is read, so a shallow submodule
         // in place of the project folder (`shallow = true` in `.gitmodules`) cannot hide the
         // history above it that refuses the downgrade.
-        if shallow && highest <= current.roster_version {
-            return Ok(RollbackGuard::ShallowRepository);
+        if heads.contains(&None) && highest <= current.roster_version {
+            return Ok((RollbackGuard::ShallowRepository, Vec::new()));
         }
+        // The vault's own path first, in the repository that holds the project; a repository
+        // whose history is cut is not read for the vault.
+        let vault_histories = repositories
+            .into_iter()
+            .zip(heads)
+            .zip(vaults)
+            .enumerate()
+            .filter_map(|(at, (((repo, _), head), mut found))| {
+                // The others in one order whatever order the walk found them in, which names the
+                // listing kept for them.
+                let own = (at == 0).then(|| own_vault.as_bytes().to_vec());
+                if let Some(own) = &own {
+                    found.remove(own);
+                }
+                let paths: Vec<Vec<u8>> = own.into_iter().chain(found).collect();
+                (!paths.is_empty()).then_some(VaultHistory {
+                    repo,
+                    head: head?,
+                    paths,
+                })
+            })
+            .collect();
         // Every roster starts at v1, so nothing counted iff `highest` is still 0 - and a
         // ceiling of 0 accepts every version, which is the check being off rather than the
         // check passing. Report that instead of claiming enforcement (invariant 3).
         if highest == 0 {
-            return Ok(RollbackGuard::Uncommitted);
+            return Ok((RollbackGuard::Uncommitted, vault_histories));
         }
-        Ok(RollbackGuard::Enforced { highest })
+        Ok((RollbackGuard::Enforced { highest }, vault_histories))
     }
 
     /// Every index entry below a `.bitfort` folder, in any ASCII case and under any folder of
@@ -2363,29 +2474,42 @@ impl Project {
             }
             None => Vec::new(),
         };
-        let vault_rel = self.tracked_vault_rel(env, root.as_deref())?;
+        let own_vault = root
+            .as_deref()
+            .map(|root| self.history_rel(env, root))
+            .transpose()?;
         let roster = self.load_roster(env)?;
         let chain = self.load_chain(env)?;
 
         let own = self.repo_state()?;
-        let head = own.tips().map(|tips| tips.head.clone());
-        // Only a full history serves the replay check. A failure here is left for that check to
-        // report.
-        let vault_walk = match (with_vault, &own, &root, &head) {
-            (true, git::RepoState::Full { .. }, Some(root), Some(head)) => Some((
+        // Only a full history serves the replay check. The vault's history is read while the
+        // roster's walk runs, at the paths it was last read at, which the walk finds again: those
+        // of a project that moved are read after the walk only the first time. A failure here
+        // is left for that check to report.
+        let vault_walk = match (with_vault, &own, &root, &own_vault) {
+            (true, git::RepoState::Full { tips, .. }, Some(root), Some(rel)) => Some((
                 root,
-                head,
-                self.history_rel(root, env, vault_rel.as_deref())?,
+                &tips.head,
+                self.histories
+                    .vault_paths(root, rel.as_bytes())
+                    .unwrap_or_else(|| vec![rel.as_bytes().to_vec()]),
             )),
             _ => None,
         };
-        let guard = std::thread::scope(|scope| {
-            if let Some((root, head, rel)) = &vault_walk {
+        let (guard, vault_histories) = std::thread::scope(|scope| {
+            if let Some((root, head, paths)) = &vault_walk {
                 scope.spawn(move || {
-                    let _ = self.histories.vault_history(root, head, rel);
+                    let _ = self.histories.vault_history(root, head, paths);
                 });
             }
-            self.rollback_guard(env, &roster, &config, root.as_deref(), &own, &outers)
+            self.rollback_guard(
+                env,
+                &roster,
+                &config,
+                root.as_deref().zip(own_vault.as_deref()),
+                &own,
+                &outers,
+            )
         })?;
         chain.verify(
             &roster,
@@ -2398,8 +2522,8 @@ impl Project {
             roster,
             chain,
             guard,
-            vault_rel,
-            head,
+            own_vault,
+            vault_histories,
         })
     }
 }
@@ -5265,6 +5389,7 @@ mod tests {
 
         git_init(dir.path());
         git_commit_all(dir.path(), "init");
+        let verified = project.verify_roster("development").unwrap();
         assert!(matches!(
             project.load_vault_conflict("development", &id, &verified),
             Ok(VaultConflict::None)
@@ -5613,8 +5738,8 @@ mod tests {
             roster: now,
             chain: Chain::new(),
             guard: RollbackGuard::NoRepository,
-            vault_rel: None,
-            head: None,
+            own_vault: None,
+            vault_histories: Vec::new(),
         };
         let base = merge_base(
             Some(armored.into_bytes()),

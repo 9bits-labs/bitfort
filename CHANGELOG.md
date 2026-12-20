@@ -4,6 +4,14 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## Unreleased
+
+- The import command that `status` suggests now works from where `status` ran. From a subfolder
+  it named the root `.env` by its name alone, so the command imported the subfolder's `.env`;
+  with `--dir`, it left `--dir` out. It now names the file by its full path from anywhere but
+  the project root, and keeps `--dir`. The `git rm --cached` command it suggests for a committed
+  `.env` file names the file the same way.
+
 ## 0.2.1 - 2026-12-20
 
 Fixes for problems found in 0.2.0. If your CI runs `verify --strict` without an identity, it now

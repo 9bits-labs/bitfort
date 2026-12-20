@@ -498,7 +498,7 @@ pub fn import(
                     dotenv::escaped(keys.as_os_str().as_encoded_bytes())
                 ),
                 yes,
-                &dotenvx_import_command(path, start, env, " --yes"),
+                &import_command(path, start, env, " --from dotenvx --yes"),
             )
         })?,
     };
@@ -517,7 +517,7 @@ pub fn import(
                 "{key} in {} is encrypted by dotenvx; a plain import would store the ciphertext",
                 path.display()
             ),
-            dotenvx_import_command(path, start, env, ""),
+            import_command(path, start, env, " --from dotenvx"),
         ));
     }
     // dotenvx's own keys, which its files carry beside the secrets: the public one is no
@@ -581,19 +581,19 @@ pub fn import(
     Ok(())
 }
 
-/// The `bitfort import --from dotenvx` command for `path`, with this import's environment, its
-/// `--dir` and `flags`. Where a name has no shell word ([`dotenv::shell_word`]), placeholders
-/// take the place of both. The file comes last, so a placeholder ends the command, where a paste
-/// of it is a syntax error and runs nothing; elsewhere the shell reads `<PATH>` as two
-/// redirections.
-fn dotenvx_import_command(path: &Path, start: Option<&Path>, env: &str, flags: &str) -> String {
+/// The `bitfort import` command for `path`, with `flags`, and the environment and `--dir`
+/// (`start`) of the command that suggests it. Where a name has no shell word
+/// ([`dotenv::shell_word`]), placeholders take the place of both. The file comes last, so a
+/// placeholder ends the command, where a paste of it is a syntax error and runs nothing;
+/// elsewhere the shell reads `<PATH>` as two redirections.
+fn import_command(path: &Path, start: Option<&Path>, env: &str, flags: &str) -> String {
     let word = |name: &Path| dotenv::shell_word(name.as_os_str());
     let (dir, file) = match (start.map(word), word(path)) {
         (Some(None), _) | (_, None) => (start.map(|_| "<DIR>".to_string()), "<PATH>".into()),
         (dir, Some(file)) => (dir.flatten(), file),
     };
     let dir = dir.map_or_else(String::new, |dir| format!(" --dir {dir}"));
-    format!("bitfort import --from dotenvx{flags} --env {env}{dir} {file}")
+    format!("bitfort import{flags} --env {env}{dir} {file}")
 }
 
 /// The pairs of a dotenv file, read directly.
@@ -2267,7 +2267,10 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     // checks - so a new state cannot be added here and forgotten. It was forgotten: this ran
     // as a chain of `matches!` arms, `Unreadable` had no arm, and a deleted vault printed its
     // failure line and then "all set".
-    let (committed, cleanup) = (plaintext.committed_step(), plaintext.cleanup_step(env));
+    let (committed, cleanup) = (
+        plaintext.committed_step(),
+        plaintext.cleanup_step(env, start),
+    );
     let next_step = if roster.is_err() {
         "roster does not verify - run `bitfort verify` and confirm the anchor matches the value published out-of-band"
     } else {
@@ -2357,6 +2360,9 @@ struct Plaintext {
 /// One plaintext `.env*` file and what it holds.
 struct PlaintextFile {
     name: std::ffi::OsString,
+    /// The file as a command typed in the current folder names it: by its name from the project
+    /// root, and by its full path from anywhere else, where its name is another file.
+    typed: std::path::PathBuf,
     /// Whether git tracks the file, so that its content is in history.
     tracked: bool,
     /// Whether it is a template, such as `.env.example`, which lists its keys on purpose.
@@ -2396,6 +2402,9 @@ impl Plaintext {
             return Ok(Self::default());
         }
         let ignore = project.load_scan_ignore()?;
+        let at_root = std::env::current_dir()
+            .and_then(std::fs::canonicalize)
+            .is_ok_and(|dir| dir == project.root());
         let mut matcher = scan::Matcher::default();
         let (mut checked, mut not_checked) = (Vec::new(), Vec::new());
         for name in project.environments_on_disk()? {
@@ -2426,8 +2435,14 @@ impl Plaintext {
                     Ok(content) => (matcher.check_dotenv(&content), None),
                     Err(e) => (scan::DotenvCheck::default(), Some(e.to_string())),
                 };
+                let name = file.path.file_name().unwrap_or_default().to_os_string();
                 PlaintextFile {
-                    name: file.path.file_name().unwrap_or_default().to_os_string(),
+                    typed: if at_root {
+                        name.clone().into()
+                    } else {
+                        file.path
+                    },
+                    name,
                     tracked: file.tracked,
                     template: file.template,
                     found,
@@ -2499,7 +2514,7 @@ impl Plaintext {
             .files
             .iter()
             .find(|f| f.tracked && !f.found.values.is_empty())?;
-        let remove = match dotenv::shell_word(&file.name) {
+        let remove = match dotenv::shell_word(file.typed.as_os_str()) {
             Some(word) => format!("run `git rm --cached {word}`"),
             None => "remove it from git with `git rm --cached`".to_string(),
         };
@@ -2512,8 +2527,8 @@ impl Plaintext {
 
     /// The next step for the files once nothing more urgent is left: import the keys a file
     /// has that the vaults lack, then delete a file that holds vault values. Importing comes
-    /// first, so that deleting the file does not lose a key.
-    fn cleanup_step(&self, env: &str) -> Option<String> {
+    /// first, so that deleting the file does not lose a key. `start` is the `--dir` of `status`.
+    fn cleanup_step(&self, env: &str, start: Option<&Path>) -> Option<String> {
         if let Some(file) = self.files.iter().find(|f| f.new_keys().is_some()) {
             // A file dotenvx encrypted holds ciphertext, which only `--from dotenvx` reads.
             let from = if file.found.dotenvx {
@@ -2521,17 +2536,14 @@ impl Plaintext {
             } else {
                 ""
             };
-            let import = match dotenv::shell_word(&file.name) {
-                Some(word) => format!("import them: `bitfort import{from} {word} --env {env}`"),
-                None => format!("rename it and import them with `bitfort import{from}`"),
-            };
+            let import = import_command(&file.typed, start, env, from);
             // `import` refuses the whole file for one name a vault refuses.
             let first = match file.found.refused.first() {
                 Some(key) => format!("remove `{key}` from it, which a vault refuses, then "),
                 None => String::new(),
             };
             return Some(format!(
-                "`{}` has keys the vaults lack - {first}{import}",
+                "`{}` has keys the vaults lack - {first}import them: `{import}`",
                 file.shown()
             ));
         }

@@ -864,7 +864,7 @@ fn status_names_the_dotenvx_import_and_not_dotenvx_keys() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "bitfort import --from dotenvx .env",
+            "bitfort import --from dotenvx --env development .env",
         ))
         .stdout(predicate::str::contains("DOTENV_PUBLIC_KEY").not());
 

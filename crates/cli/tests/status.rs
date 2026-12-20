@@ -566,6 +566,28 @@ fn status_fails_a_tracked_dotenv_file_that_holds_a_vault_value() {
         .stdout(predicate::str::contains(
             "run `git rm --cached .env.production`",
         ));
+
+    // From a subfolder, the name alone is another file: the command names the full path, and
+    // git run there removes the root file from the index.
+    let sub = f.dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let file = f.dir.path().canonicalize().unwrap().join(".env.production");
+    let word = bitfort_core::dotenv::shell_word(file.as_os_str()).unwrap();
+    bf(&sub, &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "run `git rm --cached {word}`"
+        )));
+    let removed = git_command(&sub)
+        .args(["rm", "-q", "--cached"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(removed.success());
+    let tracked = git_command(f.dir.path()).arg("ls-files").output().unwrap();
+    assert!(!String::from_utf8_lossy(&tracked.stdout).contains(".env.production"));
 }
 
 /// A key the vaults lack is named, with `import` as the next step. A template such as
@@ -583,7 +605,7 @@ fn status_names_keys_to_import_but_not_from_a_template() {
             ".env has keys the vaults lack: NEW_KEY",
         ))
         .stdout(predicate::str::contains(
-            "import them: `bitfort import .env --env development`",
+            "import them: `bitfort import --env development .env`",
         ))
         .stdout(predicate::str::contains(
             ".env.example holds no vault value",
@@ -715,12 +737,12 @@ fn status_quotes_a_file_name_in_a_suggested_command() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "import them: `bitfort import '.env.$(touch pwned)' --env development`",
+            "import them: `bitfort import --env development '.env.$(touch pwned)'`",
         ));
 }
 
-/// A name with a control character cannot be pasted as a command, so the next step names no
-/// command with it.
+/// A name with a control character cannot be pasted as a command, so the command in the next
+/// step has a placeholder in its place.
 #[test]
 fn status_suggests_no_command_for_a_name_with_a_control_character() {
     let f = project_with_secret();
@@ -730,9 +752,70 @@ fn status_suggests_no_command_for_a_name_with_a_control_character() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "`.env.\\x07bell` has keys the vaults lack - rename it and import them with \
-             `bitfort import`",
+            "`.env.\\x07bell` has keys the vaults lack - import them: \
+             `bitfort import --env development <PATH>`",
         ));
+}
+
+/// Regression: from a subfolder, the next step named the root's `.env` by its name alone, and
+/// `bitfort import .env` run there imported the subfolder's `.env`. With `--dir`, it left the
+/// `--dir` out. The command now names the root file by its full path and keeps the `--dir`,
+/// and a shell runs it from where `status` ran.
+#[test]
+fn status_suggests_an_import_that_works_from_where_it_runs() {
+    let f = project_with_secret();
+    let sub = f.dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join(".env"), "SUB_KEY=s\n").unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let root = f.dir.path().canonicalize().unwrap();
+    let word = |path: &std::path::Path| bitfort_core::dotenv::shell_word(path.as_os_str()).unwrap();
+    let file = word(&root.join(".env"));
+    let bin = assert_cmd::cargo::cargo_bin("bitfort");
+    for (key, dir, dir_arg, command) in [
+        (
+            "FROM_SUB",
+            sub.as_path(),
+            None,
+            format!("bitfort import --env development {file}"),
+        ),
+        (
+            "FROM_ELSEWHERE",
+            elsewhere.path(),
+            Some(&root),
+            format!(
+                "bitfort import --env development --dir {} {file}",
+                word(&root)
+            ),
+        ),
+    ] {
+        // A key the vaults lack, so that `status` suggests an import.
+        std::fs::write(root.join(".env"), format!("{key}=r\n")).unwrap();
+        let mut status = bf(dir, &f.id);
+        if let Some(root) = dir_arg {
+            status.arg("--dir").arg(root);
+        }
+        status
+            .arg("status")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!(
+                "import them: `{command}`"
+            )));
+        let out = with_identity("sh", dir, &f.id)
+            .env("PATH", path_with(bin.parent().unwrap()))
+            .args(["-c", &command])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{command:?} failed: {out:?}");
+    }
+    bf(f.dir.path(), &f.id)
+        .arg("list")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("FROM_SUB"))
+        .stdout(predicate::str::contains("FROM_ELSEWHERE"))
+        .stdout(predicate::str::contains("SUB_KEY").not());
 }
 
 /// A file that cannot be read is a line of the readout, not an error: a cloned repository can
@@ -774,7 +857,7 @@ fn status_says_to_remove_a_refused_name_before_import() {
         ))
         .stdout(predicate::str::contains(
             "`.env` has keys the vaults lack - remove `PATH` from it, which a vault refuses, \
-             then import them: `bitfort import .env --env development`",
+             then import them: `bitfort import --env development .env`",
         ));
     bf(f.dir.path(), &f.id)
         .args(["import", ".env"])

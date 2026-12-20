@@ -2605,8 +2605,9 @@ enum VaultState {
     /// written before this member was added. Not [`VaultState::Locked`], which would call it
     /// healthy.
     NotAddressed(String),
-    /// Authentic and written for this roster, but it repeats a version that a later commit
-    /// replaced: an older file put back. Carries the [`Replacement`] that says which commit.
+    /// The file repeats a version that a later commit replaced: an older file put back. With a
+    /// key it is found after the file is authenticated, and without one from the encrypted file
+    /// alone. Carries the [`Replacement`] that says which commit.
     Replayed(Replacement),
     /// The file is missing or damaged - not a key problem.
     Unreadable(String),
@@ -2647,7 +2648,22 @@ impl VaultState {
                 let state = Self::open(project, env, verified, &key);
                 (Some(key), state)
             }
-            Err(state) => (None, state),
+            Err(state) => (
+                None,
+                state.or_replayed(project.vault_file_replaced_by(env, verified)),
+            ),
+        }
+    }
+
+    /// `self`, unless `replaced` names the commit that replaced the vault's version. Where the
+    /// vault was not opened, the check needs no key
+    /// ([`bitfort_core::Project::vault_file_replaced_by`]), so a gate with no identity, or with
+    /// one that holds no seat, still refuses an older vault put back.
+    fn or_replayed(self, replaced: bitfort_core::Result<Option<Replacement>>) -> Self {
+        match replaced {
+            Ok(Some(replacement)) => Self::Replayed(replacement),
+            Ok(None) => self,
+            Err(e) => Self::Unreadable(e.to_string()),
         }
     }
 
@@ -2680,11 +2696,10 @@ impl VaultState {
                     return Self::ProcessControl(key.clone());
                 }
                 match vault.drift(&verified.roster) {
-                    Drift::Current => match project.vault_replaced_by(env, verified, &vault) {
-                        Ok(None) => Self::Unlocked(Box::new(vault)),
-                        Ok(Some(replacement)) => Self::Replayed(replacement),
-                        Err(e) => Self::Unreadable(e.to_string()),
-                    },
+                    Drift::Current => {
+                        let replaced = project.vault_replaced_by(env, verified, &vault);
+                        Self::Unlocked(Box::new(vault)).or_replayed(replaced)
+                    }
                     drift => Self::Drifted(drift),
                 }
             }
@@ -2695,7 +2710,9 @@ impl VaultState {
             Err(bitfort_core::Error::NotAddressed(why)) => Self::NotAddressed(why),
             // Only a missing seat is benign. A missing or damaged file is a failure, and
             // reporting it as a key problem would blame the wrong thing.
-            Err(bitfort_core::Error::NotARecipient) => Self::Locked,
+            Err(bitfort_core::Error::NotARecipient) => {
+                Self::Locked.or_replayed(project.vault_file_replaced_by(env, verified))
+            }
             Err(e) => Self::Unreadable(e.to_string()),
         }
     }

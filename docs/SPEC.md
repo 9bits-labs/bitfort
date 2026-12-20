@@ -459,7 +459,9 @@ sibling file means a vault without one is not representable.
 - **An older vault under the same roster version** verifies: it is authentic and written for the
   current roster. Git is the witness for it, as it is for `keys.json` (§4.3): a `vault.enc` that
   repeats a version that a later commit in HEAD's history replaced is refused by every read
-  and write, and `verify` and `status` report it. Only a commit that holds a version none of its
+  and write, and `verify` and `status` report it, with or without an identity: the version is
+  the hash of the age file inside the armor, which needs no key to read, so a CI gate with no
+  identity, or one with no seat, sees it too. Only a commit that holds a version none of its
   ancestors held counts as replacing a version, so a commit that put an older file back replaces
   nothing, and restoring the version it undid reads again. A `set` never writes the same version
   twice (each encryption is fresh), so ordinary use never repeats a version; a `git revert` of a

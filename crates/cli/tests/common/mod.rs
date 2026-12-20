@@ -71,6 +71,29 @@ pub fn bf(dir: &Path, id: &Identity) -> Command {
     Command::from_std(raw_bf(dir, id))
 }
 
+/// `bitfort <args>` in `dir` with the identity variables set but empty and the keychain denied
+/// (`sandbox-exec`), so no identity loads and the owner's keychain item is never read.
+#[cfg(target_os = "macos")]
+pub fn without_identity(dir: &Path, args: &[&str]) -> assert_cmd::assert::Assert {
+    let home = std::env::var("HOME").unwrap();
+    let profile = format!(
+        r#"(version 1)(allow default)
+(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd")
+  (global-name "com.apple.securityd.xpc") (global-name "com.apple.secd"))
+(deny file-read* file-write* (subpath "{home}/Library/Keychains"))"#
+    );
+    Command::new("sandbox-exec")
+        .arg("-p")
+        .arg(&profile)
+        .arg(assert_cmd::cargo::cargo_bin("bitfort"))
+        .args(args)
+        .current_dir(dir)
+        .env("BITFORT_IDENTITY", "")
+        .env("BITFORT_SIGN_IDENTITY", "")
+        .env_remove("BITFORT_IDENTITY_FILE")
+        .assert()
+}
+
 /// The same command as [`bf`], as a plain [`std::process::Command`].
 ///
 /// [`bf`] returns an `assert_cmd::Command`, which runs the child to completion, so a test

@@ -1143,20 +1143,53 @@ impl Project {
         verified: &Verified,
         vault: &Vault,
     ) -> Result<Option<git::Replacement>> {
-        let Some(version) = vault
-            .version()
+        self.version_replaced_by(env, verified, || Ok(vault.version()))
+    }
+
+    /// [`Self::vault_replaced_by`] for the environment's `vault.enc` as it is on disk, with no
+    /// key: the version is the hash of the age file inside the armor, which needs no key to
+    /// read, so `verify` and `status` without an identity, a CI gate's usual state, still see
+    /// an older file put back. The file is not authenticated here. A file that is not a vault,
+    /// or no file, repeats nothing.
+    pub fn vault_file_replaced_by(
+        &self,
+        env: &str,
+        verified: &Verified,
+    ) -> Result<Option<git::Replacement>> {
+        self.version_replaced_by(env, verified, || {
+            let path = self.vault_path(env);
+            match std::fs::read(&path) {
+                Ok(armored) => Ok(crate::vault::version(&armored)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(Error::file("read", &path, e)),
+            }
+        })
+    }
+
+    /// The commit that replaced the vault version `version` gives (`None` for no vault) in the
+    /// history of the commit HEAD named when the roster was verified (see
+    /// [`Self::vault_replaced_by`]). `version` runs only where git can witness one. A repository
+    /// with no commits has no history, so nothing in it was replaced.
+    fn version_replaced_by(
+        &self,
+        env: &str,
+        verified: &Verified,
+        version: impl FnOnce() -> Result<Option<[u8; 32]>>,
+    ) -> Result<Option<git::Replacement>> {
+        let Some(head) = verified
+            .head
+            .as_deref()
             .filter(|_| verified.guard.can_witness_replays())
         else {
+            return Ok(None);
+        };
+        let Some(version) = version()? else {
             return Ok(None);
         };
         let root = self
             .git_root()?
             .ok_or_else(|| Error::Git("git reported a work tree but no root".into()))?;
         let rel = self.history_rel(&root, env, verified.vault_rel.as_deref())?;
-        // A repository with no commits has no history, so nothing in it was replaced.
-        let Some(head) = verified.head.as_deref() else {
-            return Ok(None);
-        };
         let history = self.histories.vault_history(&root, head, &rel);
         self.histories.flush();
         Ok(git::replaced_by(&history?, &version))

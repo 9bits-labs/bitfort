@@ -6,6 +6,10 @@ into that version's GitHub release notes.
 
 ## Unreleased
 
+- `verify --strict` and `status` now see an older `vault.enc` put back with no identity, or with
+  one that holds no seat, as a CI gate usually runs. 0.2.0 checked it only for a vault it could
+  open, so `verify --strict` passed and `status` said all set. The check reads the encrypted file
+  and the Git history and needs no key.
 - In a repository with no commits yet, `status` says to commit `.bitfort`. It said "not a git
   repository" and to run `git init`.
 - The `safe.directory` caution starts on its own line. It ran into the path at the end of git's

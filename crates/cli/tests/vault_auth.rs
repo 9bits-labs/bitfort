@@ -600,6 +600,40 @@ fn a_committed_link_to_stdin_leaves_the_input_of_run_alone() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "the input\n");
 }
 
+/// Found with the released 0.2.0: the replay check ran only on a vault it could decrypt, so
+/// `verify --strict` with no identity, a CI gate's usual state, or with one the vault is not
+/// addressed to, passed an older vault put back, and `status` said all was set. The version is
+/// the hash of the age file and needs no key.
+#[test]
+fn a_vault_put_back_is_refused_without_a_key_that_opens_it() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let leaked = commit_leaked_then_changed(dir, &f.id);
+    fs::write(vault_path(dir, ENV), &leaked).unwrap();
+    git_commit_all(dir, "put the leaked vault back");
+    let refused = |verify: assert_cmd::assert::Assert, status: assert_cmd::assert::Assert| {
+        verify
+            .failure()
+            .stderr(predicate::str::contains("repeats an older version"));
+        status
+            .success()
+            .stdout(predicate::str::contains("repeats an older version"))
+            .stdout(predicate::str::contains("all set").not());
+    };
+
+    let stranger = Identity::generate().unwrap();
+    refused(
+        bf(dir, &stranger).args(["verify", "--strict"]).assert(),
+        bf(dir, &stranger).arg("status").assert(),
+    );
+    // No identity at all, with the keychain denied so that no identity loads from it.
+    #[cfg(target_os = "macos")]
+    refused(
+        without_identity(dir, &["verify", "--strict"]),
+        without_identity(dir, &["status"]),
+    );
+}
+
 #[test]
 fn resolve_refuses_a_side_that_repeats_an_older_version() {
     // `resolve` re-signs the merge at the current version, so a side that repeats an older

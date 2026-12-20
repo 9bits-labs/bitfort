@@ -396,25 +396,7 @@ fn status_names_a_failing_identity_source() {
 #[test]
 fn an_unreachable_keyring_is_not_reported_as_no_identity() {
     let f = init_git_project();
-    let home = std::env::var("HOME").unwrap();
-    let profile = format!(
-        r#"(version 1)(allow default)
-(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd")
-  (global-name "com.apple.securityd.xpc") (global-name "com.apple.secd"))
-(deny file-read* file-write* (subpath "{home}/Library/Keychains"))"#
-    );
-    let run = |args: &[&str]| {
-        assert_cmd::Command::new("sandbox-exec")
-            .arg("-p")
-            .arg(&profile)
-            .arg(assert_cmd::cargo::cargo_bin("bitfort"))
-            .args(args)
-            .current_dir(f.dir.path())
-            .env("BITFORT_IDENTITY", "")
-            .env("BITFORT_SIGN_IDENTITY", "")
-            .env_remove("BITFORT_IDENTITY_FILE")
-            .assert()
-    };
+    let run = |args: &[&str]| without_identity(f.dir.path(), args);
     let empty = "these are empty: BITFORT_IDENTITY, BITFORT_SIGN_IDENTITY)";
     run(&["status"])
         .success()

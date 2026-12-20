@@ -15,6 +15,12 @@ into that version's GitHub release notes.
 - Every command refuses a `keys.json`, `chain.json` or `vault.enc` that is a symbolic link. A
   commit that made one a link to a pipe or to `/dev/zero` made every command that read the file
   hang.
+- `scan`, `status` and `run --redact` refuse a `.bitfort/scan-ignore` that is a symbolic link or
+  not a regular file. `status` and `init` do not follow a root `.gitignore` that is a symbolic
+  link, as git does not. A commit that made either file a link to a pipe made those commands
+  hang, the pre-commit hook included. A `scan-ignore` linked to a file outside the repository
+  made every scan print that file's lines as the keys it skips, and `status` said that a linked
+  `.gitignore` ignored `.env`, which git did not.
 - The `safe.directory` caution starts on its own line. It ran into the path at the end of git's
   advice.
 

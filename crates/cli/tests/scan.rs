@@ -140,6 +140,36 @@ fn short_values_and_ignored_keys_are_not_matched() {
     assert!(text(&out).contains("not an environment variable name"));
 }
 
+/// Found in review for 0.2.1, older than it: the scan followed a `.bitfort/scan-ignore` committed
+/// as a link. A link to a pipe made it, and so every commit through the hook, wait forever; a link
+/// to a file outside the repository made it print that file's lines as the keys it skips. Git
+/// stores the link and not the list, so a link is refused before it is read.
+#[test]
+fn a_scan_ignore_that_is_a_link_is_refused_without_reading_it() {
+    let f = project_with_secret();
+    let outside = tempfile::tempdir().unwrap();
+    let pipe = outside.path().join("pipe");
+    mkfifo(&pipe);
+    let elsewhere = outside.path().join("elsewhere");
+    fs::write(&elsewhere, "KEPT_OUTSIDE_THE_REPOSITORY\n").unwrap();
+    let ignore = project(f.dir.path()).scan_ignore_path();
+    stage(f.dir.path(), "readme.txt", "nothing to see\n");
+
+    for target in [&pipe, &elsewhere] {
+        let _ = fs::remove_file(&ignore);
+        std::os::unix::fs::symlink(target, &ignore).unwrap();
+        let out = bf(f.dir.path(), &f.id)
+            .args(["scan", "--staged"])
+            .timeout(std::time::Duration::from_secs(30))
+            .assert()
+            .failure()
+            .get_output()
+            .clone();
+        assert!(text(&out).contains("is a symbolic link"), "{}", text(&out));
+        assert!(!text(&out).contains("KEPT_OUTSIDE"), "{}", text(&out));
+    }
+}
+
 #[test]
 fn every_environment_is_searched_unless_env_names_one() {
     let f = project_with_secret();

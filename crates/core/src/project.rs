@@ -510,28 +510,32 @@ fn signed_name(path: &[u8]) -> Option<(String, &'static str)> {
     Some((env, file))
 }
 
-/// The most bytes of a `config.toml` that bitfort reads. `init` writes a few hundred.
-const CONFIG_LIMIT: u64 = 64 * 1024;
+/// The most bytes of a `config.toml` or a `scan-ignore` that bitfort reads. `init` writes a
+/// config of a few hundred, and a list of names to skip is not much longer.
+const TEXT_LIMIT: u64 = 64 * 1024;
 
-/// The text of the `config.toml` at `path`, through a link. Anything but a regular file, and a
-/// file larger than [`CONFIG_LIMIT`], is an error before more is read: a FIFO would wait for a
-/// writer, a device such as `/dev/zero` or a file such as `/proc/self/pagemap` would not end,
-/// and a large file would slow every command.
-fn read_config_text(path: &Path) -> std::io::Result<String> {
+/// The text of the `config.toml` or `scan-ignore` at `path`, through a link (a `scan-ignore`
+/// that is one is refused before this reads it). Anything but a regular file, and a file larger than [`TEXT_LIMIT`], is an error before more is read: a FIFO
+/// would wait for a writer, a device such as `/dev/zero` or a file such as `/proc/self/pagemap`
+/// would not end, and a large file would slow every command. The size is checked before the
+/// text: the limit can fall inside a character.
+fn read_small_text(path: &Path) -> std::io::Result<String> {
     use std::io::Read as _;
-    if !std::fs::metadata(path)?.is_file() {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
         return Err(std::io::Error::other("it is not a regular file"));
     }
-    let mut text = String::new();
+    let mut bytes = Vec::with_capacity(meta.len().min(TEXT_LIMIT) as usize);
     std::fs::File::open(path)?
-        .take(CONFIG_LIMIT + 1)
-        .read_to_string(&mut text)?;
-    if text.len() as u64 > CONFIG_LIMIT {
+        .take(TEXT_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > TEXT_LIMIT {
         return Err(std::io::Error::other(format!(
-            "it is larger than {CONFIG_LIMIT} bytes"
+            "it is larger than {TEXT_LIMIT} bytes"
         )));
     }
-    Ok(text)
+    String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "it is not UTF-8 text"))
 }
 
 /// Whether a tracked path names a `config.toml` directly in a `.bitfort` folder, each name
@@ -729,17 +733,17 @@ impl Project {
     /// be committed (docs/SPEC.md §6). A protective invariant of project creation, so it
     /// travels with `init` for every front end rather than living in one binary. Idempotent.
     fn ensure_dotenv_gitignored(&self) -> Result<()> {
-        let path = self.root.join(".gitignore");
+        let path = self.gitignore_path();
         // Only a genuinely absent file may start from empty. Any other read failure - a
         // `.gitignore` that is not valid UTF-8, or one this process cannot read - used to
         // become "" through `unwrap_or_default`, and the rewrite below then replaced the
         // user's whole ignore list with a single `.env*` line.
-        let existing = match std::fs::read_to_string(&path) {
+        let existing = match self.read_gitignore() {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => {
                 return Err(Error::Project(format!(
-                    "cannot read {}: {e}. Refusing to rewrite it; add `.env*` by hand.",
+                    "cannot read {}: {e}. Refusing to rewrite it; make it a regular file that \
+                     holds the line `.env*`.",
                     path.display()
                 )))
             }
@@ -798,9 +802,29 @@ impl Project {
     /// counterpart to [`Self::ensure_dotenv_gitignored`], used by `status` reporting
     /// (invariant 1: a plaintext dotenv must stay uncommittable).
     pub fn is_dotenv_gitignored(&self) -> bool {
-        std::fs::read_to_string(self.root.join(".gitignore"))
-            .map(|c| Self::ignores_dotenv(&c))
-            .unwrap_or(false)
+        self.read_gitignore()
+            .is_ok_and(|text| Self::ignores_dotenv(&text))
+    }
+
+    fn gitignore_path(&self) -> PathBuf {
+        self.root.join(".gitignore")
+    }
+
+    /// The text of the repo-root `.gitignore`, empty when there is none, read as git reads it:
+    /// git does not follow a `.gitignore` that is a link, so its rules do not apply, and neither
+    /// does this. Anything but a regular file is an error before it is opened: a FIFO would wait
+    /// for a writer, and a device such as `/dev/zero` would never end.
+    fn read_gitignore(&self) -> std::io::Result<String> {
+        let path = self.gitignore_path();
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(e),
+            Ok(meta) if meta.is_symlink() => Err(std::io::Error::other(
+                "it is a symbolic link, which git does not follow",
+            )),
+            Ok(meta) if !meta.is_file() => Err(std::io::Error::other("it is not a regular file")),
+            Ok(_) => std::fs::read_to_string(&path),
+        }
     }
 
     fn ignores_dotenv(gitignore: &str) -> bool {
@@ -1071,7 +1095,7 @@ impl Project {
     /// Load and parse `config.toml`.
     pub fn load_config(&self) -> Result<Config> {
         let path = self.config_path();
-        let text = read_config_text(&path).map_err(|e| Error::file("read", &path, e))?;
+        let text = read_small_text(&path).map_err(|e| Error::file("read", &path, e))?;
         Config::from_toml(&text)
     }
 
@@ -1415,7 +1439,7 @@ impl Project {
     /// is left alone, and errs outside a git work tree.
     pub fn commit_init(&self, message: &str, agent_files: &[AgentFile]) -> Result<()> {
         let root = self.require_git_root("committing the project")?;
-        let mut rels = [self.bitfort_dir(), self.root.join(".gitignore")]
+        let mut rels = [self.bitfort_dir(), self.gitignore_path()]
             .iter()
             .map(|t| relativize_under_root(&root, t))
             .collect::<Result<Vec<_>>>()?;
@@ -1481,7 +1505,17 @@ impl Project {
     /// which may be a `.env` line pasted by mistake (invariant 6).
     pub fn load_scan_ignore(&self) -> Result<BTreeSet<String>> {
         let path = self.scan_ignore_path();
-        let text = match std::fs::read_to_string(&path) {
+        // Git stores a link, not the list, and a read follows a link anywhere: to a pipe, which
+        // made every scan wait forever, or to a file outside the repository, whose lines every
+        // scan printed as the keys it skips.
+        let read = if path.is_symlink() {
+            Err(std::io::Error::other(
+                "it is a symbolic link; put the file itself in its place",
+            ))
+        } else {
+            read_small_text(&path)
+        };
+        let text = match read {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
             Err(e) => return Err(Error::file("read", &path, e)),
@@ -2130,7 +2164,7 @@ impl Project {
     /// something to guess, so both refuse until one is removed. Every name that a disk which
     /// ignores case can open as `.bitfort/config.toml` counts ([`config_name`]). A link is
     /// followed only to a file in the work tree being read, and that file is read as
-    /// [`Self::load_config`] reads one ([`read_config_text`]), so a committed link cannot stall a
+    /// [`Self::load_config`] reads one ([`read_small_text`]), so a committed link cannot stall a
     /// command or take its input. A copy whose `config.toml` leads out of the work tree is not
     /// looked at.
     fn refuse_a_copy(
@@ -2160,7 +2194,7 @@ impl Project {
                 }
                 // One that `load_config` would refuse, or that names another project, is not this
                 // project.
-                let other = read_config_text(&target)
+                let other = read_small_text(&target)
                     .ok()
                     .and_then(|text| Config::from_toml(&text).ok());
                 if other.is_some_and(|other| other.project_id == config.project_id) {
@@ -3346,9 +3380,21 @@ mod tests {
         let (_dir, project, _alice) = init_project();
         let path = project.config_path();
         let mut text = std::fs::read_to_string(&path).unwrap();
-        text.push_str(&format!("# {}\n", "x".repeat(CONFIG_LIMIT as usize)));
+        text.push_str(&format!("# {}\n", "x".repeat(TEXT_LIMIT as usize)));
         std::fs::write(&path, text).unwrap();
         let err = project.load_config().unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+    }
+
+    #[test]
+    fn a_text_cut_inside_a_character_is_refused_for_its_size() {
+        // Found in review for 0.2.1: the limit fell inside `é`, and the error said the file was
+        // not UTF-8 text rather than that it was too large.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SCAN_IGNORE_FILE);
+        let text = format!("#{}é\n", "x".repeat(TEXT_LIMIT as usize - 1));
+        std::fs::write(&path, text).unwrap();
+        let err = read_small_text(&path).unwrap_err();
         assert!(err.to_string().contains("larger than"), "{err}");
     }
 
@@ -4759,6 +4805,24 @@ mod tests {
         assert!(project.is_dotenv_gitignored());
         std::fs::remove_file(project.root().join(".gitignore")).unwrap();
         assert!(!project.is_dotenv_gitignored());
+    }
+
+    #[test]
+    fn a_gitignore_that_is_a_link_is_not_followed() {
+        // Found in review for 0.2.1, older than it. Git does not follow a `.gitignore` that is a
+        // link, so `.env*` in the file it leads to ignores nothing, and `status` said it did.
+        // Committed as a link to a pipe, it made `status` and `init` wait forever. A link is
+        // refused before it is opened, whatever it leads to.
+        let (_dir, project, _id) = init_project();
+        let gitignore = project.gitignore_path();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("gitignore");
+        std::fs::rename(&gitignore, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &gitignore).unwrap();
+        assert!(!project.is_dotenv_gitignored());
+        let err = project.ensure_dotenv_gitignored().unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(gitignore.is_symlink(), "the link was replaced");
     }
 
     #[test]

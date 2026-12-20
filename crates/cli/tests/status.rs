@@ -417,6 +417,26 @@ fn an_unreachable_keyring_is_not_reported_as_no_identity() {
         .stderr(predicate::str::contains("keygen").not());
 }
 
+/// Found in review for 0.2.1, older than it: git does not follow a `.gitignore` that is a link,
+/// and `status` did. Committed as a link to a pipe, it made `status` wait forever.
+#[test]
+fn a_gitignore_that_links_to_a_pipe_is_not_followed() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let outside = tempfile::tempdir().unwrap();
+    let pipe = outside.path().join("pipe");
+    mkfifo(&pipe);
+    std::fs::remove_file(dir.join(".gitignore")).unwrap();
+    std::os::unix::fs::symlink(&pipe, dir.join(".gitignore")).unwrap();
+
+    bf(dir, &f.id)
+        .arg("status")
+        .timeout(std::time::Duration::from_secs(30))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("not gitignored"));
+}
+
 #[test]
 fn status_names_who_last_wrote_the_vault() {
     // The vault's signature lives inside the ciphertext, where no diff shows it. `status`

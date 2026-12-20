@@ -21,12 +21,11 @@ examine_globs = [
 # only tests, so each mutant runs the tests of the whole workspace.
 test_workspace = true
 
-# The default timeout is 5 times the baseline test run. With several jobs (`-j`), the tamper
-# matrix and the other e2e tests run slower than that, and the timeout cut off a mutant that a
-# core test fails. The multiple keeps the margin as the suite grows, and the floor covers a
-# fast baseline; a real hang still ends, as a timeout.
-timeout_multiplier = 12
-minimum_test_timeout = 120
+# Floor of the test timeout that a local run sets, 5 times its baseline test run. The baseline
+# tests only the packages that hold mutants, while each mutant tests the whole workspace, so
+# without the floor the timeout cut off mutants that a test catches. Keep it equal to
+# `TEST_TIMEOUT` in .github/workflows/mutants.yml, which CI passes as `--timeout`.
+minimum_test_timeout = 300
 
 # Mutants that no test can tell apart from the code, each with the reason. Names carry no line
 # numbers here, so an edit elsewhere in the file does not move them; check an entry again when

@@ -1,0 +1,231 @@
+---
+title: Cloud coding agents
+description: Give a cloud coding agent its own key for an environment of test credentials, and revoke it with one command.
+---
+
+A cloud coding agent works on the vendor's machines, not on yours. When it runs your tests or
+starts your application, it can need secrets.
+
+Treat each secret you give an agent as disclosed. The agent reads text that other people write,
+such as issues, code, dependencies and web pages, and that text can give it instructions. The
+agent also runs commands and pushes commits.
+
+## First, decide if the agent needs secrets
+
+Most agent work needs none: the agent edits code and runs tests that use fakes. Give an agent
+secrets only when its task must reach a real service, and then give it test credentials.
+
+## Give agents their own environment
+
+Keep the secrets for agents in an environment that holds test credentials only, such as
+`agents`. Do not add an agent to `production`, or to the `development` environment that your
+developers share: a value there is often a real key, and every developer and CI job uses it.
+
+```bash
+bitfort env add agents
+bitfort --env agents set STRIPE_KEY
+```
+
+`set` reads the value from the terminal without echo. Only the person who ran `bitfort init` can
+add an environment: the trust anchor pins that person's keys. See
+[Environments](/docs/environments).
+
+Then give each agent platform its own BitFort identity in that environment. The agent can open
+the `agents` vault and no other. It can read but not write, unless you allow it. One
+`bitfort member rm` removes it. It works as [CI and headless use](/docs/ci) describes: one
+variable, read on a machine with no keyring.
+
+## What the agent can do
+
+| | The agent |
+|---|---|
+| Read the secrets of `agents` | Yes. |
+| Read another environment | No. `bitfort run` stops with `this identity is not a recipient of this vault`. |
+| Change a secret in `agents` | No, by default: `set` stops with `this identity can read but not write`. With `--read-write`, yes, as any member can, and the vault it writes carries its signature. See [Review the agent's pull requests](#review-the-agents-pull-requests). |
+| Add or remove a member | No. Only a maintainer can. |
+| Add an environment | No. Only the person who ran `bitfort init` can. |
+
+Read-only is not a roster role. `member add --agent` destroys the agent's signing key and prints
+only `BITFORT_IDENTITY`, so the agent has no key to sign a vault with.
+
+## The steps
+
+These steps are the same on every platform. The platform decides where the values go and how
+the binary gets installed.
+
+1. On a trusted machine, add the agent to `agents`, then commit and push the roster.
+
+   ```bash
+   (umask 077; bitfort --env agents member add --agent copilot > ~/agent.key)
+   git add .bitfort
+   git commit -m "Add the copilot agent to the agents environment"
+   git push
+   ```
+
+   `member add --agent` refuses to print to a terminal without `--force`, so the key does not
+   land in your scrollback. Write the file outside the repository: `.gitignore` covers only
+   `.env*`.
+
+   The file holds one value, `BITFORT_IDENTITY`. Add `--read-write` only for an agent that must
+   change secrets; the file then holds `BITFORT_SIGN_IDENTITY` too.
+
+2. Put the value from `~/agent.key` where the agent's commands can read it, as
+   `BITFORT_IDENTITY`. For a `--read-write` agent, put `BITFORT_SIGN_IDENTITY` there too. Then
+   delete `~/agent.key`.
+
+3. Install `bitfort` in the platform's setup step, with the install step from the
+   [GitHub Actions recipe](/docs/ci#github-actions). If the platform limits network access
+   during setup, check that its allowlist lets the install step reach GitHub.
+
+4. Tell the agent to start each command that needs secrets with `bitfort --env agents run --`:
+
+   ```bash
+   bitfort --env agents run -- npm test
+   ```
+
+   The agent must name the environment. Without `--env`, `bitfort` uses the default environment
+   in `config.toml`, which is the one your developers use, and the agent is not a member there.
+   `bitfort run` removes `BITFORT_IDENTITY` and `BITFORT_SIGN_IDENTITY` from the command it
+   starts.
+
+If the platform clones only the latest commit, `bitfort run` prints
+`warning: shallow clone - rollback protection is not enforced here` and runs.
+
+## Where the values go
+
+> [!WARNING]
+> Some platforms have a secret type that commands cannot read: the command sees a placeholder,
+> and a proxy puts the real value into outgoing requests. BitFort needs the value itself, so
+> that type does not work. Use the type in this table.
+
+From each platform's documentation, read on 2026-12-05:
+
+| Platform | Where | Type |
+|---|---|---|
+| GitHub Copilot cloud agent | The repository's settings: **Secrets and variables**, then **Agents** | Secret |
+| Codex Cloud | The environment's **Environment variables** | Environment variable, not a network secret |
+| Claude Code on the web | The environment's **Environment variables** | Environment variable, not a network secret. Everyone who uses the environment can read it, so use an environment that only you use. |
+| Grok Build cloud agents (formerly Cursor) | The cloud agents dashboard | Runtime Secret |
+
+## Example: GitHub Copilot cloud agent
+
+Copilot runs each session in a cloud sandbox or on GitHub Actions. The setup steps file runs on
+GitHub Actions only. Assigning an issue to Copilot, or mentioning `@copilot` in a pull request,
+starts a session on GitHub Actions. Where a client offers the choice, the cloud sandbox is the
+default, and a session there does not install `bitfort`.
+
+1. Add the agent to `agents` as in step 1 above, with the name `copilot`.
+
+2. Store the value as an Agents secret. This needs admin access to the repository and `gh`
+   2.93.0 or later:
+
+   ```bash
+   gh secret set --app agents --env-file ~/agent.key
+   rm ~/agent.key
+   ```
+
+   `--env-file` reads the `KEY=VALUE` lines and skips the comments. Copilot passes Agents
+   secrets to the commands it runs as environment variables.
+
+3. Add `.github/workflows/copilot-setup-steps.yml` on the default branch. Copilot runs it only
+   from there.
+
+   ```yaml
+   name: Copilot setup steps
+
+   on:
+     workflow_dispatch:
+     push:
+       paths:
+         - .github/workflows/copilot-setup-steps.yml
+
+   jobs:
+     # Copilot runs this job only under this name.
+     copilot-setup-steps:
+       runs-on: ubuntu-latest
+       permissions:
+         contents: read
+       steps:
+         - name: Install bitfort
+           env:
+             GH_TOKEN: ${{ github.token }}
+             TAG: v0.2.1
+             ARCHIVE: bitfort-x86_64-unknown-linux-musl.tar.xz
+           run: |
+             cd "$RUNNER_TEMP"
+             gh release download "$TAG" -R 9bits-labs/bitfort -p "$ARCHIVE"
+             gh attestation verify "$ARCHIVE" --repo 9bits-labs/bitfort \
+               --signer-workflow 9bits-labs/bitfort/.github/workflows/release.yml \
+               --source-ref "refs/tags/$TAG"
+             tar -xJf "$ARCHIVE"
+             sudo install -m 0755 "${ARCHIVE%.tar.xz}/bitfort" /usr/local/bin/bitfort
+   ```
+
+   This is the install step of the GitHub Actions recipe. It copies the binary to
+   `/usr/local/bin`, which is on the `PATH` of every shell on the runner. The `push` trigger runs
+   the job when the file changes, so a failure shows in the **Actions** tab. If a setup step
+   fails, Copilot skips the steps after it and starts work without them.
+
+   Copilot clones the repository after the setup steps, so the file needs no checkout step. The
+   clone is shallow, and Copilot overrides any `fetch-depth`, so `bitfort run` prints the
+   shallow-clone warning in every session and runs without rollback protection. The warning's
+   advice to set `fetch-depth: 0` does not work on Copilot.
+
+4. Tell Copilot to use `bitfort run`, in the issue or in the repository's custom instructions:
+
+   ```text
+   Run commands that need secrets with `bitfort --env agents run --`, for example
+   `bitfort --env agents run -- npm test`.
+   ```
+
+5. Assign an issue to Copilot.
+
+## Review the agent's pull requests
+
+A read-only agent cannot sign a vault, so a vault with values that it chose fails `verify`. An
+agent added with `--read-write` can change a value in `agents`. In a pull request, that change
+shows only as new ciphertext in `.bitfort/environments/agents/vault.enc`, and `bitfort list`
+shows only the names. Before you merge a pull request that changes `.bitfort/`, check out its
+branch and run:
+
+```bash
+bitfort --env agents verify
+```
+
+The `vault:` line names the member that signed the vault, for example `signed by copilot`. A
+person's name there does not make the change safe. Every agent holds a decryption key, so it can
+decrypt an older `vault.enc` that a member signed and encrypt it again. No commit holds that new
+ciphertext, so `verify` passes it. Reject any change to `.bitfort/` that you did not ask for,
+whoever signed it.
+
+## Remove an agent
+
+```bash
+bitfort --env agents member rm copilot
+git add .bitfort
+git commit -m "Remove the copilot agent"
+git push
+```
+
+A clone of this commit stops with `this identity is not a recipient of this vault`. Then delete
+the agent's values from the platform.
+
+> [!WARNING]
+> A removal does not take back what the agent read. A checkout that was not updated still opens
+> the vault it holds, and the key opens every vault version in Git history from the time the
+> agent was a member. Change each value the agent could read at its source. See
+> [Rotation and revocation](/docs/rotation).
+
+## What the key does not protect
+
+- **The agent holds the key.** Any command the agent runs can read `BITFORT_IDENTITY`, and
+  `BITFORT_SIGN_IDENTITY` when you gave it one. The agent can write what it reads into a commit
+  or a pull request. A platform that hides secret values in its logs does not stop that. Treat every value
+  in the agent's environment as disclosed to the agent and to the services it talks to.
+- **A leaked key opens the history.** The key opens every version of the vault that was written
+  while the agent was a member, with the plain `age` tool and no BitFort. In a public
+  repository, anyone can download those versions. If the key leaks, remove the agent and change
+  every value that its environment held while it was a member.
+- **An agent on your own machine runs as you.** It uses your keyring, so it opens every
+  environment you can. Run it as another user, or in a container that holds only its own
+  identity. See [AI coding agents](/docs/threat-model#ai-coding-agents).

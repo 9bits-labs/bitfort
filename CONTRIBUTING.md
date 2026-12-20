@@ -73,6 +73,9 @@ run, because it does not drive the command you changed.
 - **The command reference.** A change to a command, a flag or its output updates
   [`docs/cli.mdx`](docs/cli.mdx). `cargo test` compares that page with the binary and fails
   when the two differ.
+- **The user pages.** A change to behavior updates the page in [`docs/`](docs) that describes
+  it. Write the pages as plain Markdown: `AGENTS.md` (User docs) has the rules, and `cargo test`
+  checks them.
 - **The format.** A change to the on-disk format or to the signed bytes updates
   [`docs/FORMAT.md`](docs/FORMAT.md). Regenerate its test vectors with
   `cargo test -p bitfort-core --lib format_vectors::print -- --ignored --nocapture`. Review

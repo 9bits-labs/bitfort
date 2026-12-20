@@ -1,0 +1,208 @@
+---
+title: Troubleshooting
+description: What the common errors mean and what to do about them.
+---
+
+Start with `bitfort status`. It reports the roster, the vault and the Git state on one screen,
+and names the next step.
+
+## The roster does not verify
+
+Every command that reads or writes the vault checks the signed roster first, and there is no mode
+that warns and continues.
+
+Run `bitfort verify` for the specific reason. The usual causes:
+
+- **`keys.json` was edited by hand.** The signature exists to catch a key added without a
+  maintainer signature. Undo the edit and use `bitfort member add`.
+- **A merge combined two roster changes.** `keys.json` holds Git conflict markers. See
+  [A membership change met another change](#a-membership-change-met-another-change).
+- **The anchor does not match.** Roster version 1 must be signed by the identity pinned in
+  `config.toml`. Compare `bitfort anchor` against the value your team published.
+
+## The vault is refused after a member change
+
+A message about a vault written for an earlier roster version means a roster change was written but
+the matching vault was not, usually because of a crash.
+
+```bash
+bitfort rotate
+```
+
+This re-encrypts and re-signs against the roster on disk. If the member who last wrote the
+vault is no longer on the roster, `rotate` warns before it adopts their contents.
+
+## The vault repeats an older version
+
+The checked-out `vault.enc` is one that a later commit replaced. Someone put the older file
+back, or a `git checkout` or `git revert` of `.bitfort` did. BitFort refuses it, because the
+newer vault may hold a credential that was changed since. The message names the commit that
+holds the newer vault, and the command that restores it:
+
+```bash
+git checkout <commit> -- .bitfort/environments/<env>/vault.enc
+```
+
+If you want the older values, re-sign them, then commit:
+
+```bash
+bitfort rotate
+```
+
+`rotate` warns that the vault repeats an older version. Check the values before you commit.
+
+## Rollback protection is not enforced in a shallow clone
+
+In a shallow clone BitFort can verify the roster chain, and it refuses an older roster that the
+commits in the clone show. It cannot see the full history, so it cannot rule out an older roster
+or an older vault. BitFort warns `shallow clone - rollback protection is not enforced here`, and
+`verify --strict` fails.
+
+In GitHub Actions:
+
+```yaml
+- uses: actions/checkout@v7
+  with:
+    fetch-depth: 0
+```
+
+## Git will not read the repository
+
+BitFort stops with `git will not read the repository at ...` and Git's own reason. A common
+reason is `detected dubious ownership`: the command runs as another user than the one that owns
+the checkout, for example as root in a container. BitFort needs Git to read the history for its
+rollback checks, so it does not go on without it.
+
+Add an exception for that checkout:
+
+```bash
+git config --global --add safe.directory <path>
+```
+
+Add it only for a repository that you or your CI created. Git runs commands that a repository's
+config names, so the exception lets the owner of that repository run commands as you. For CI,
+see [A job that runs as another user](/docs/ci#a-job-that-runs-as-another-user).
+
+## No keyring on this machine
+
+On a headless Linux box or in a container there is no Secret Service to hold your key. Supply
+the identity through the environment:
+
+```bash
+export BITFORT_IDENTITY='AGE-SECRET-KEY-...'
+export BITFORT_SIGN_IDENTITY='...'    # only to change secrets
+bitfort run -- ./build.sh
+```
+
+With `BITFORT_IDENTITY` alone the identity is read-only: `run`, `get`, `list`, `export`,
+`status` and `verify` work, and a command that writes stops with
+`this identity can read but not write`. `BITFORT_SIGN_IDENTITY` on its own fails with
+`BITFORT_IDENTITY must be set when BITFORT_SIGN_IDENTITY is set`.
+
+`BITFORT_IDENTITY_FILE` takes the path of a file holding the same values instead, for a mounted
+secret.
+That file must not be group-readable or world-readable. See [CI and headless use](/docs/ci).
+
+## A secret name is refused
+
+A name has to be a valid environment variable name everywhere it enters or leaves a vault.
+Rename it with letters, digits and underscores, not starting with a digit.
+
+## A variable is refused when running
+
+`run` and `export` refuse these names, because each one changes how a process runs: `PATH`,
+`NODE_OPTIONS`, `PYTHONPATH`, `PERL5LIB`, `LD_*`, `DYLD_*`, `GIT_*` and `BITFORT_*`.
+
+`bitfort list` and `bitfort status` still show such a name if a vault already holds one, so you
+can find it. Then remove it:
+
+```bash
+bitfort unset NODE_OPTIONS
+```
+
+Set that variable in your shell or your process manager instead.
+
+## An imported value is not what the file held
+
+Check it before deleting the source file:
+
+```bash
+bitfort get WINPATH
+```
+
+A double-quoted value is un-escaped on import, so `"C:\temp"` stores a tab character. Put the
+value in single quotes to import it literally, or fix it with `bitfort set`. See
+[Migrate from .env](/docs/migrate).
+
+## `export` prints nothing
+
+`export` does not print plain text to a terminal.
+Redirect it, pipe it, or pass `--force` to write to the terminal anyway.
+
+## A command will not ask a question
+
+A prompt appears only when both standard input and standard output are terminals. With input on
+a pipe, the piped bytes would answer every question in turn. Pass `-y` on `unset`, `member rm`
+and an overwriting `set` when you run them from a script.
+
+## Ctrl-C reaches the child twice
+
+On Unix `run` puts the child in its own process group and hands it the terminal, so a terminal
+signal is delivered once, by the kernel. Report a double delivery with your shell and platform.
+
+## A merge left conflict markers in `vault.enc`
+
+Every command that reads the vault says that it holds Git conflict markers, and `status` says
+the same. Run:
+
+```bash
+bitfort resolve
+```
+
+This merges the three sides from the Git index and writes one clean re-encrypted vault. A name
+changed on both sides needs `--ours` or `--theirs`.
+
+If `resolve` says that a side was written for an older roster, do not settle it here. See
+[A membership change met another change](#a-membership-change-met-another-change).
+
+## A membership change met another change
+
+One side added or removed a member while the other side changed the same environment, and a
+merge stopped on it. BitFort refuses two cases:
+
+- **Both sides changed the roster.** Git leaves conflict markers in `keys.json`. `verify` says
+  that the file holds them. `status` and the commands that read or change secrets or members also
+  say that two membership changes met, and print the steps below. A signed roster cannot be
+  merged line by line.
+- **One side of the vault was written for an older roster.** `resolve` names the side and the
+  roster versions, and says whether the commit is yours or the remote's. A vault opens for every
+  member of the roster it was written for, a member removed since included. If the commit is
+  yours, a merge keeps it as a parent, and a push sends that vault to the remote.
+
+Do not commit the merge. Do your change again on top of the remote's:
+
+1. Stop the merge, then pull with a rebase:
+
+   ```bash
+   git merge --abort && git pull --rebase
+   ```
+
+2. When the rebase stops on the environment folder, take the remote's side of it. In a rebase,
+   `HEAD` is the remote's side:
+
+   ```bash
+   git checkout HEAD -- .bitfort/environments/<env>
+   ```
+
+3. Repeat your own `bitfort set` or `bitfort member` commands.
+
+4. Continue the rebase:
+
+   ```bash
+   git add .bitfort/environments/<env>
+   git rebase --continue
+   ```
+
+The rebase replays your commits on top of the remote's, so a commit of yours that was written
+for the old roster does not reach the remote. BitFort prints these steps with the folder of your
+environment.

@@ -120,6 +120,20 @@ the snapshot changes in the same commit:
 file. A new command gets a row there (the test fails until it has one), and a new way to tamper
 with a signed file gets a `Tamper` entry.
 
+## User docs
+
+Every `docs/*.mdx` page is a user page for the binary; `cli.mdx` is the command reference. The
+website copies them from each release tag. **A change to behavior updates the page that
+describes it in the same PR**, so the pages at a tag describe that release.
+
+The website builds each page as MDX. Write plain Markdown: frontmatter with `title` and
+`description`, no `import` or `export` line, and no `<`, `{` or `}` outside code. A callout is a
+GitHub alert at the top level: a `> [!NOTE]` or `> [!WARNING]` line, then body lines that start
+with `>`. `crates/cli/tests/docs_reference.rs` fails on each of these rules. It also holds
+`cli.mdx` to the binary's commands and flags, and each `TAG` pin to the workspace version, which
+`scripts/set-version.sh` sets. A link to another page is a site path, such as `/docs/ci`; no
+test checks that.
+
 ## Security invariants (what the loop guards)
 
 Load-bearing. A change that breaks one is a regression even if tests pass. Details in `docs/SPEC.md`.

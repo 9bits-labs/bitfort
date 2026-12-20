@@ -59,7 +59,9 @@ and say so in the report. A new command that handles secrets gets a `watch` line
 **CI.** `.github/workflows/ci.yml` runs step 1 on Linux, and `cargo test` plus
 `check-heap-wipe.sh` on macOS, for each pull request and each push to `main`. Both jobs also run
 `check-keyring.sh`, the OS keyring path that every other test avoids; its header says where it
-is safe to run. `lint.yml` lints
+is safe to run. Two more ci.yml jobs gate nothing in the ruleset: `coverage report` (a table in
+the job summary and an HTML artifact, no threshold) and `e2e release` (e2e.rs against a release
+build). `lint.yml` lints
 the workflows. `mutants.yml` runs cargo-mutants on the lines each pull request changes, and on
 the whole scope each week; `.cargo/mutants.toml` sets the scope and says what to do with a
 missed mutant. `release.yml` builds the release archives (macOS and static-musl Linux, arm64 and
@@ -104,6 +106,8 @@ cargo run -p bitfort -- --version                # run the CLI without building 
 cargo build --release                            # optimized binary at target/release/bitfort
 ./scripts/check-cli-build.sh                     # dependency audit (see invariant 5)
 cargo mutants -j 4 --in-diff <(git diff "$(git merge-base main HEAD)")  # lines you changed
+cargo llvm-cov --workspace                       # coverage table, as the `coverage report` job
+cargo test --release -p bitfort --test e2e       # e2e.rs against a release build
 cargo +nightly fuzz run vault fuzz/corpus/vault fuzz/seeds/vault -- -max_total_time=300  # fuzz/README.md
 ```
 

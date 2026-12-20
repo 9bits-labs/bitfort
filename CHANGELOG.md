@@ -16,6 +16,9 @@ into that version's GitHub release notes.
   run. With a relative entry such as `node_modules/.bin` on `PATH`, every command ran the
   repository's `git`, which answers the rollback checks, and `import --from dotenvx` ran the
   repository's `dotenvx` and stored what it printed.
+- `import --from dotenvx` stops on a value that starts with `op://` or `bw://`. dotenvx 2.x read
+  such a value from your 1Password or Bitwarden, so a file from a repository could copy one of
+  your secrets into the vault.
 
 ## 0.2.1 - 2026-12-20
 

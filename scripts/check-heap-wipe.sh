@@ -92,14 +92,21 @@ watch "run --redact" 0 "" run --redact -- /bin/sh -c '/usr/bin/printenv A; /usr/
 watch "set (argument)" 0 "" set "B=$ours"
 printf 'C=%s\n' "$ours" >"$work/import.env"
 watch "import" 0 "" import "$work/import.env"
-# A stand-in for `dotenvx get`: the value comes through a pipe as JSON, as from dotenvx.
-mkdir "$work/bin"
-cat >"$work/bin/dotenvx" <<EOF
+# A stand-in for `dotenvx get`, in folder $1, that prints $2: the values come through a pipe
+# as JSON, as from dotenvx.
+fake_dotenvx() {
+  mkdir "$1"
+  cat >"$1/dotenvx" <<EOF
 #!/bin/sh
-echo '{"D":"$ours"}'
+echo '$2'
 EOF
-chmod +x "$work/bin/dotenvx"
+  chmod +x "$1/dotenvx"
+}
+fake_dotenvx "$work/bin" "{\"D\":\"$ours\"}"
 PATH="$work/bin:$PATH" watch "import --from dotenvx" 0 "" import --from dotenvx "$work/import.env"
+# A password manager reference stops the import, after dotenvx printed the other values.
+fake_dotenvx "$work/bin-ref" "{\"D\":\"$ours\",\"E\":\"op://vault/item/field\"}"
+PATH="$work/bin-ref:$PATH" watch "import (op:// ref)" 1 "" import --from dotenvx "$work/import.env"
 watch "unset" 0 "" unset --yes C
 watch "rotate" 0 "" rotate
 # A staged file that holds a value, so `scan` decrypts, matches, and exits 1.

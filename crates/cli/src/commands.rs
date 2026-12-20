@@ -737,6 +737,13 @@ fn read_dotenvx(
     command
         .env_remove("DOTENV_CONVENTION")
         .env_remove("DOTENV_CONFIG_CONVENTION");
+    // dotenvx 2.x reads an `op://` value from the user's 1Password (`op read`) and a `bw://` one
+    // from Bitwarden (`bw get`), so a value the repository wrote would put one of the user's
+    // secrets in the vault. dotenvx leaves them as text with these set, and they are refused
+    // below. dotenvx 1.x reads neither, and ignores the variables.
+    for off in ["DOTENVX_NO_1PASSWORD", "DOTENVX_NO_BITWARDEN"] {
+        command.env(off, "true");
+    }
     let output = command.output().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             // A project's own dotenvx, in `node_modules/.bin` say, runs from that folder's full
@@ -785,10 +792,25 @@ fn read_dotenvx(
         if value.starts_with(dotenv::DOTENVX_CIPHERTEXT) {
             bail!("dotenvx printed {key} still encrypted; check that its private key is set");
         }
+        if let Some(prefix) = SECRET_REFERENCES
+            .iter()
+            .find(|prefix| value.starts_with(*prefix))
+        {
+            bail!(
+                "{key} in {} holds a reference that dotenvx reads from a password manager \
+                 (`{prefix}`); bitfort imports no such value. Remove it, import, then add {key} \
+                 with `bitfort set {key}`",
+                path.display()
+            );
+        }
         pairs.push((key, value));
     }
     Ok(pairs)
 }
+
+/// The prefixes of the values that dotenvx 2.x reads from a password manager: 1Password, then
+/// Bitwarden.
+const SECRET_REFERENCES: [&str; 2] = ["op://", "bw://"];
 
 /// Stop when the `.env.keys` in `dir`, a real path, which dotenvx decrypts with, came with a
 /// repository.

@@ -169,7 +169,10 @@ quoted values.
 so dotenvx must be on your `PATH`, in a directory given by its full path, and must find the
 file's private key, as `dotenvx run` does.
 It stores the values that `dotenvx run` gives your app: decrypted, with each `${VAR}` filled
-in. dotenvx also runs each `$(...)` command in the file as it reads it, so `import` stops before
+in. dotenvx 2.x also reads a value that starts with `op://` from 1Password, and one that starts
+with `bw://` from Bitwarden. `import` turns that off and stops on such a value, so that a file
+from a repository cannot copy a secret from your password manager into the vault. Add that
+secret with `bitfort set`. dotenvx also runs each `$(...)` command in the file as it reads it, so `import` stops before
 dotenvx starts if any line holds `$(`, a comment too. A command inside an encrypted value still
 runs, as it does for `dotenvx run`, so `import` also stops if the `.env.keys` beside the file
 is in git: that key file came with the repository, not from you. It also stops if git cannot

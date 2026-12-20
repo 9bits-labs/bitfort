@@ -319,6 +319,37 @@ fn a_dotenvx_in_a_relative_path_entry_does_not_run() {
     assert!(listed(&f).contains("FROM_REPO"));
 }
 
+/// Regression: dotenvx 2.38.2 reads an `op://` value with `op read` and a `bw://` value with
+/// `bw get` (reproduced with stand-ins for both), so a value a repository wrote put a secret
+/// from the user's 1Password or Bitwarden into the vault. dotenvx is told to leave both as text,
+/// whatever the environment says, and the import stops on one without showing it.
+#[test]
+fn a_password_manager_reference_stops_the_import() {
+    let f = init_project();
+    encrypted_env(f.dir.path());
+    for value in ["op://Private/Prod DB/password", "bw://github/password"] {
+        let output = serde_json::json!({ "PLAIN": "x", "DB_PASSWORD": value }).to_string();
+        let fake = FakeDotenvx::new(&output, 0);
+        import_from_dotenvx(&f, &fake, &[])
+            .env("DOTENVX_NO_1PASSWORD", "false")
+            .env("DOTENVX_NO_BITWARDEN", "false")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "DB_PASSWORD in .env holds a reference that dotenvx reads from a password manager",
+            ))
+            .stderr(predicate::str::contains(value).not());
+        let env = fake.env();
+        for off in ["DOTENVX_NO_1PASSWORD=true", "DOTENVX_NO_BITWARDEN=true"] {
+            assert!(
+                env.lines().any(|line| line == off),
+                "dotenvx did not get {off}"
+            );
+        }
+    }
+    assert!(!listed(&f).contains("PLAIN"));
+}
+
 #[test]
 fn delete_source_removes_the_file_and_leaves_the_key_file() {
     let f = init_project();

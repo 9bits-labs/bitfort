@@ -1,0 +1,8 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort list
+␛[1mSECRETS · development␛[0m   ␛[2m2 keys␛[0m
+
+  API_KEY       DATABASE_URL
+--- exit 0

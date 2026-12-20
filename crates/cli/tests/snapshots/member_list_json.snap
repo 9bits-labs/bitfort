@@ -1,0 +1,23 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+{
+  "environment": "development",
+  "member_count": 2,
+  "members": [
+    {
+      "fingerprint": "bf1:1d64c3431ab76747",
+      "name": "ada",
+      "role": "maintainer",
+      "you": true
+    },
+    {
+      "fingerprint": "bf1:e797a51c51c847d2",
+      "name": "bob",
+      "role": "member",
+      "you": false
+    }
+  ],
+  "roster_version": 2,
+  "verified": true
+}

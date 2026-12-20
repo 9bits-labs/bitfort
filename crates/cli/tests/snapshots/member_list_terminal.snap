@@ -1,0 +1,10 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort member list
+␛[1mROSTER · development␛[0m   ␛[2mv2␛[0m  ␛[32m✓␛[0m ␛[32mverified␛[0m
+
+␛[2m  NAME               ROLE         KEY FINGERPRINT␛[0m
+  ada ␛[2m(you)␛[0m          ␛[1mmaintainer␛[0m   ␛[2mbf1:1d64c3431ab76747␛[0m
+  bob                ␛[2mmember␛[0m       ␛[2mbf1:e797a51c51c847d2␛[0m
+--- exit 0

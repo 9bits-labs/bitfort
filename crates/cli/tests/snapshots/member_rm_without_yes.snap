@@ -1,0 +1,10 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort member rm bob
+--- stdout
+--- stderr
+x Remove member 'bob' from 'development' and re-encrypt without their key?
+  refusing without confirmation on a non-interactive stream
+  > try  bitfort member rm bob --yes
+--- exit 1

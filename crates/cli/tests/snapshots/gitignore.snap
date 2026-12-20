@@ -1,0 +1,4 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+.env*

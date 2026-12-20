@@ -1,0 +1,13 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort verify
+--- stdout
+environment:  development
+trust anchor: bf1:b2ef9d3c874d8377
+anchor words: real language execute attend subway romance
+(compare the anchor against the value published out-of-band, e.g. the README)
+OK: roster v2 verified, 2 member(s).
+vault: 2 secret(s) · signed by ada for roster v2 on [time]
+--- stderr
+--- exit 0

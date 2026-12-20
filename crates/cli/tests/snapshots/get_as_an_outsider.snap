@@ -1,0 +1,8 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort get API_KEY
+--- stdout
+--- stderr
+x this identity is not a recipient of this vault
+--- exit 1

@@ -108,7 +108,10 @@ cargo +nightly fuzz run vault fuzz/corpus/vault fuzz/seeds/vault -- -max_total_t
 ```
 
 Test harnesses arrive with the code that needs them: `assert_cmd` + `tempfile` are in use for the
-CLI e2e suite; `insta` for on-disk format snapshots is still not a dependency.
+CLI e2e suite. `crates/cli/tests/snapshots.rs` keeps `insta` snapshots of the files in the tree
+and of command output, piped and on a terminal. A change of format or wording fails it until
+the snapshot changes in the same commit:
+`INSTA_UPDATE=always cargo test -p bitfort --test snapshots`, then read the `.snap` diff.
 `crates/cli/tests/tamper_matrix.rs` runs every command against every kind of tampered signed
 file. A new command gets a row there (the test fails until it has one), and a new way to tamper
 with a signed file gets a `Tamper` entry.

@@ -1,0 +1,32 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+{
+  "schema_version": 1,
+  "rosters": [
+    {
+      "schema_version": 1,
+      "project_id": "[project id]",
+      "env": "development",
+      "roster_version": 1,
+      "prev_digest": null,
+      "members": [
+        {
+          "name": "ada",
+          "enc_pubkey": "[ada enc_pubkey]",
+          "sign_pubkey": "ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI=",
+          "role": "maintainer",
+          "added_by": "ada",
+          "added_at": "[time]"
+        }
+      ],
+      "signatures": [
+        {
+          "signer": "ada",
+          "sign_pubkey": "ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI=",
+          "signature": "[signature]"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+{
+  "environment": "development",
+  "keys": [
+    "API_KEY",
+    "DATABASE_URL"
+  ]
+}

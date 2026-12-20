@@ -1,0 +1,8 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort member add [invite]
+--- stdout
+--- stderr
+x only a maintainer of 'development' can change its membership
+--- exit 1

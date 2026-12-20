@@ -1,0 +1,15 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort status
+␛[1mBitFort · development␛[0m
+    anchor      bf1:b2ef9d3c874d8377
+    words       real language execute attend subway romance
+  ␛[32m✓␛[0m roster      v2 verified · 2 member(s)
+  ␛[32m✓␛[0m vault       2 secret(s) · signed by ada for roster v2 on [time]
+  ␛[32m✓␛[0m rollback    enforced against committed history
+  ␛[32m✓␛[0m .env        gitignored
+  ␛[32m✓␛[0m plaintext   no .env file in the project root
+
+␛[2m→ all set - inject secrets into a process with `bitfort run -- <cmd>`␛[0m
+--- exit 0

@@ -1,0 +1,10 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort set API_KEY=k2
+--- stdout
+--- stderr
+x Overwrite existing secret `API_KEY` in 'development'?
+  refusing without confirmation on a non-interactive stream
+  > try  bitfort set API_KEY=... --yes
+--- exit 1

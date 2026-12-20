@@ -9,12 +9,7 @@
 
 mod common;
 
-use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::process::Stdio;
-use std::time::Duration;
-
-use common::{bf, init_project, open_pty, raw_bf, Fixture};
+use common::{bf, init_project, on_terminal, raw_bf, Fixture};
 use predicates::prelude::*;
 
 /// Run `bitfort <args>` with stdout on a real terminal, so the scrollback guard is exercised.
@@ -24,37 +19,9 @@ fn on_a_terminal(
     id: &bitfort_core::Identity,
     args: &[&str],
 ) -> (i32, String) {
-    let (master, slave) = open_pty();
     let mut cmd = raw_bf(dir, id);
     cmd.args(args);
-    cmd.stdout(Stdio::from(slave.try_clone().unwrap()));
-    cmd.stderr(Stdio::from(slave.try_clone().unwrap()));
-    cmd.stdin(Stdio::null());
-    let mut child = cmd.spawn().unwrap();
-
-    // The master is non-blocking. Read while the child runs, because the child blocks once the
-    // terminal's buffer is full, then drain what is left for a moment after it exits.
-    let mut file = unsafe { std::fs::File::from_raw_fd(libc::dup(master.as_raw_fd())) };
-    let mut seen = String::new();
-    let mut buf = [0u8; 1024];
-    let mut exited_at: Option<std::time::Instant> = None;
-    loop {
-        match file.read(&mut buf) {
-            Ok(n) if n > 0 => seen.push_str(&String::from_utf8_lossy(&buf[..n])),
-            _ => {
-                if exited_at.is_some_and(|at| at.elapsed() > Duration::from_millis(500)) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-        if exited_at.is_none() && child.try_wait().unwrap().is_some() {
-            exited_at = Some(std::time::Instant::now());
-        }
-    }
-    // The child has exited, so this returns its status at once.
-    let code = child.wait().unwrap().code().unwrap_or(-1);
-    (code, seen)
+    on_terminal(cmd)
 }
 
 /// Let a maintainer add the minted member with `invite`, then read `API_KEY` on a second

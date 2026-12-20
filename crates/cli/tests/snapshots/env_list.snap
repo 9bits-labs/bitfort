@@ -1,0 +1,8 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort env list
+--- stdout
+development (default)  verified, 2 member(s)
+--- stderr
+--- exit 0

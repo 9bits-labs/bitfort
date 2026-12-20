@@ -1,0 +1,31 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+{
+  "anchor": "bf1:b2ef9d3c874d8377",
+  "anchor_words": "real language execute attend subway romance",
+  "dotenv_gitignored": true,
+  "environment": "development",
+  "next_step": "all set - inject secrets into a process with `bitfort run -- <cmd>`",
+  "plaintext": {
+    "environments": [],
+    "files": [],
+    "not_checked": []
+  },
+  "rollback": {
+    "enforced": true,
+    "warning": null
+  },
+  "roster": {
+    "member_count": 2,
+    "roster_version": 2,
+    "verified": true
+  },
+  "vault": {
+    "roster_version": 2,
+    "secrets": 2,
+    "unlocked": true,
+    "written_at": "[time]",
+    "written_by": "ada"
+  }
+}

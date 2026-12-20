@@ -1,0 +1,9 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort list
+--- stdout
+API_KEY
+DATABASE_URL
+--- stderr
+--- exit 0

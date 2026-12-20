@@ -265,15 +265,19 @@ type AgentRead = std::result::Result<Option<String>, &'static str>;
 
 /// Read the file at `path` for [`put_agent_block`], through a link. Anything but a regular
 /// file is refused before it is opened: a FIFO would wait for a writer, and a device such as
-/// `/dev/zero` would never end. A link to a missing file reads as no file.
+/// `/dev/zero` would never end. A file such as `/proc/self/pagemap`, which procfs calls regular,
+/// is read up to [`FILE_LIMIT`]. A link to a missing file reads as no file.
 fn read_agent_file(path: &Path) -> AgentRead {
     match std::fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err("it could not be read"),
         Ok(meta) if !meta.is_file() => Err("it is not a regular file"),
-        Ok(_) => match std::fs::read_to_string(path) {
+        Ok(_) => match read_capped_text(path, FILE_LIMIT) {
             Ok(text) => Ok(Some(text)),
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err("it is not UTF-8 text"),
+            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                Err("it is larger than 16 MiB")
+            }
             Err(_) => Err("it could not be read"),
         },
     }
@@ -517,28 +521,56 @@ fn signed_name(path: &[u8]) -> Option<(String, &'static str)> {
 /// config of a few hundred, and a list of names to skip is not much longer.
 const TEXT_LIMIT: u64 = 64 * 1024;
 
-/// The text of the `config.toml` or `scan-ignore` at `path`, through a link (a `scan-ignore`
-/// that is one is refused before this reads it). Anything but a regular file, and a file larger than [`TEXT_LIMIT`], is an error before more is read: a FIFO
-/// would wait for a writer, a device such as `/dev/zero` or a file such as `/proc/self/pagemap`
-/// would not end, and a large file would slow every command. The size is checked before the
-/// text: the limit can fall inside a character.
-fn read_small_text(path: &Path) -> std::io::Result<String> {
+/// The most bytes of a `.env*` file, an `AGENTS.md` or a `CLAUDE.md` that bitfort reads. A vault
+/// value can be 512 KiB, so a dotenv file holds many such values before it reaches this.
+pub const FILE_LIMIT: u64 = 16 * MIB;
+const MIB: u64 = 1024 * 1024;
+// [`read_agent_file`] gives the limit in words, as [`read_capped`] does.
+const _: () = assert!(FILE_LIMIT == 16 * MIB);
+
+/// The bytes of the file at `path`, through a link, when it holds at most `limit`; a larger file
+/// is an error ([`std::io::ErrorKind::FileTooLarge`]) before more is read. A link that a
+/// repository commits can name a file that does not end, such as `/proc/self/pagemap` on Linux,
+/// and procfs gives its size as 0, so only the bytes read count. Any kind of file is read, a
+/// pipe included: a caller that must not wait for a writer refuses anything but a regular file
+/// first.
+pub fn read_capped(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_file() {
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata().map_or(0, |meta| meta.len().min(limit));
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        let size = if limit.is_multiple_of(MIB) {
+            format!("{} MiB", limit / MIB)
+        } else {
+            format!("{limit} bytes")
+        };
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("it is larger than {size}"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// [`read_capped`] as UTF-8 text. The size is checked before the text: the limit can fall
+/// inside a character.
+pub fn read_capped_text(path: &Path, limit: u64) -> std::io::Result<String> {
+    String::from_utf8(read_capped(path, limit)?)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "it is not UTF-8 text"))
+}
+
+/// The text of the `config.toml` or `scan-ignore` at `path`, through a link (a `scan-ignore`
+/// that is one is refused before this reads it). Anything but a regular file, and a file larger
+/// than [`TEXT_LIMIT`], is an error before more is read: a FIFO would wait for a writer, a device
+/// such as `/dev/zero` or a file such as `/proc/self/pagemap` would not end, and a large file
+/// would slow every command.
+fn read_small_text(path: &Path) -> std::io::Result<String> {
+    if !std::fs::metadata(path)?.is_file() {
         return Err(std::io::Error::other("it is not a regular file"));
     }
-    let mut bytes = Vec::with_capacity(meta.len().min(TEXT_LIMIT) as usize);
-    std::fs::File::open(path)?
-        .take(TEXT_LIMIT + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > TEXT_LIMIT {
-        return Err(std::io::Error::other(format!(
-            "it is larger than {TEXT_LIMIT} bytes"
-        )));
-    }
-    String::from_utf8(bytes)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "it is not UTF-8 text"))
+    read_capped_text(path, TEXT_LIMIT)
 }
 
 /// Whether a tracked path names a `config.toml` directly in a `.bitfort` folder, each name
@@ -2598,6 +2630,51 @@ mod tests {
         assert_eq!(read_agent_file(&claude), Err("it is not a regular file"));
         let done = at(dir.path()).write_agent_instructions();
         assert_eq!(done[1], AgentFile::Skipped(claude, "it is a link"));
+    }
+
+    /// A file of `len` bytes at `path`, written as a hole: no bytes reach the disk.
+    fn sparse(path: &Path, len: u64) {
+        std::fs::File::create(path).unwrap().set_len(len).unwrap();
+    }
+
+    /// Found in review for 0.2.1: on Linux a `CLAUDE.md` that links to `/proc/self/pagemap`,
+    /// which procfs calls a regular file and which does not end, made `init` read until it ran
+    /// out of memory. An agent file is read up to [`FILE_LIMIT`].
+    #[test]
+    fn an_agent_file_larger_than_the_limit_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("CLAUDE.md");
+        sparse(&claude, FILE_LIMIT + 1);
+        assert_eq!(read_agent_file(&claude), Err("it is larger than 16 MiB"));
+        sparse(&claude, FILE_LIMIT);
+        assert!(read_agent_file(&claude).is_ok());
+    }
+
+    /// The limit holds where the size says nothing: a device, a pipe, and on Linux
+    /// `/proc/self/pagemap`, whose size procfs gives as 0. A pipe is read to its end.
+    #[test]
+    fn read_capped_stops_at_the_limit_whatever_the_size_says() {
+        let err = read_capped(Path::new("/dev/zero"), 1024).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::FileTooLarge, "{err}");
+        assert!(err.to_string().contains("larger than 1024 bytes"), "{err}");
+        // procfs refuses a read whose length is not a multiple of 8, which the limit asks for
+        // at its end, so that read ends with an error rather than at the limit.
+        #[cfg(target_os = "linux")]
+        assert!(read_capped(Path::new("/proc/self/pagemap"), 1024).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || std::fs::write(fifo, "A=1\n").unwrap())
+        };
+        assert_eq!(read_capped(&fifo, 1024).unwrap(), b"A=1\n");
+        writer.join().unwrap();
     }
 
     /// A silently dropped component would send `git log` at a different path, and a path with

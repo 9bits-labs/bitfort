@@ -437,6 +437,35 @@ fn a_gitignore_that_links_to_a_pipe_is_not_followed() {
         .stdout(predicate::str::contains("not gitignored"));
 }
 
+/// Found in review for 0.2.1: on Linux a `.env` or `.env.example` that links to
+/// `/proc/self/pagemap`, which procfs calls a regular file and which does not end, made `status`
+/// read until it ran out of memory. Each file is read up to a limit.
+#[test]
+fn status_reads_a_dotenv_file_up_to_a_limit() {
+    let f = init_project();
+    let dir = f.dir.path();
+    sparse(&dir.join(".env"), bitfort_core::project::FILE_LIMIT + 1);
+    // procfs refuses a read whose length is not a multiple of 8, which the limit asks for at its
+    // end, so that read ends with an error rather than at the limit.
+    let linux = cfg!(target_os = "linux");
+    if linux {
+        std::os::unix::fs::symlink("/proc/self/pagemap", dir.join(".env.example")).unwrap();
+    }
+    let out = bf(dir, &f.id)
+        .arg("status")
+        .timeout(std::time::Duration::from_secs(30))
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout);
+    assert!(
+        stdout.contains(".env cannot be read: it is larger than 16 MiB"),
+        "{stdout}"
+    );
+    if linux {
+        assert!(stdout.contains(".env.example cannot be read"), "{stdout}");
+    }
+}
+
 /// The `dotenv_gitignored` field of `status --json` in `dir`.
 fn json_gitignored(dir: &std::path::Path, id: &bitfort_core::Identity) -> serde_json::Value {
     let out = bf(dir, id)

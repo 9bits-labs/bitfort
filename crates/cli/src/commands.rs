@@ -13,7 +13,8 @@ use zeroize::Zeroizing;
 use bitfort_core::git::Replacement;
 use bitfort_core::keystore::LocalKey;
 use bitfort_core::project::{
-    AgentFile, DotenvFile, HookInstall, MergeBase, VaultConflict, Verified,
+    read_capped, read_capped_text, AgentFile, DotenvFile, HookInstall, MergeBase, VaultConflict,
+    Verified, FILE_LIMIT,
 };
 use bitfort_core::vault::{Drift, VALUE_SIZE_WARN};
 use bitfort_core::{
@@ -599,7 +600,8 @@ fn dotenvx_import_command(path: &Path, start: Option<&Path>, env: &str, flags: &
 /// The pairs of a dotenv file, read directly.
 fn read_dotenv(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
     let contents = Zeroizing::new(
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?,
+        read_capped_text(path, FILE_LIMIT)
+            .with_context(|| format!("cannot read {}", path.display()))?,
     );
     // The advice is added here, not in the parser: an identity file goes through the same
     // parser, and `bitfort set` is no fix for one. It fits only a line with no `=`, the
@@ -675,7 +677,7 @@ fn read_dotenvx(
     // the value, and runs its command. One inside an encrypted value runs when dotenvx holds
     // its key, so a key file that came with the repository is refused below.
     let text = Zeroizing::new(
-        std::fs::read_to_string(&file)
+        read_capped_text(&file, FILE_LIMIT)
             .with_context(|| format!("cannot read {}", path.display()))?,
     );
     if let Some(line) = text.lines().position(|line| line.contains("$(")) {
@@ -2435,10 +2437,11 @@ impl Plaintext {
             .map(|file| {
                 // A file that cannot be read is a line of the readout. The error would carry
                 // the name, which a cloned repository chooses, and stop the whole readout.
-                let (found, unreadable) = match std::fs::read(&file.path).map(Zeroizing::new) {
-                    Ok(content) => (matcher.check_dotenv(&content), None),
-                    Err(e) => (scan::DotenvCheck::default(), Some(e.to_string())),
-                };
+                let (found, unreadable) =
+                    match read_capped(&file.path, FILE_LIMIT).map(Zeroizing::new) {
+                        Ok(content) => (matcher.check_dotenv(&content), None),
+                        Err(e) => (scan::DotenvCheck::default(), Some(e.to_string())),
+                    };
                 PlaintextFile {
                     name: file.path.file_name().unwrap_or_default().to_os_string(),
                     tracked: file.tracked,

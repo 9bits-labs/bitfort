@@ -179,6 +179,24 @@ fn a_failed_dotenvx_run_changes_nothing() {
     assert!(!listed(&f).contains("API_KEY"));
 }
 
+/// A file larger than the limit stops the import before dotenvx runs: on Linux a link to
+/// `/proc/self/pagemap` does not end, and a link stops it already, so a large file stands in.
+#[test]
+fn a_file_larger_than_the_limit_is_refused_before_dotenvx_runs() {
+    let f = init_project();
+    sparse(
+        &f.dir.path().join(".env"),
+        bitfort_core::project::FILE_LIMIT + 1,
+    );
+    let fake = FakeDotenvx::new("{}", 0);
+
+    import_from_dotenvx(&f, &fake, &["--yes"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("larger than"));
+    assert!(!fake.dir.path().join("args").exists(), "dotenvx ran");
+}
+
 #[test]
 fn a_value_dotenvx_left_encrypted_is_refused() {
     let f = init_project();

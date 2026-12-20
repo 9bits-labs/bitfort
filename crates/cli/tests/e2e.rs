@@ -12,6 +12,7 @@ use bitfort_core::Identity;
 use common::{
     bf, exit_within, fake_program, git, git_command, git_commit_all, init_git_project,
     init_project, invite_for, mkfifo, open_pty, path_with, project, raw_bf, read_until, real_git,
+    sparse,
 };
 use predicates::prelude::*;
 
@@ -331,6 +332,45 @@ fn import_delete_source_removes_the_file() {
         .assert()
         .success();
     assert!(!src.exists());
+}
+
+/// Found in review for 0.2.1: on Linux a `.env` that links to `/proc/self/pagemap`, which procfs
+/// calls a regular file and which does not end, made `import` read until it ran out of memory.
+/// A file is read up to a limit; a pipe, such as `<(command)`, is still read to its end.
+#[test]
+fn import_reads_a_file_up_to_a_limit_and_a_pipe_to_its_end() {
+    let f = init_project();
+    let dir = f.dir.path();
+    let large = dir.join("large.env");
+    sparse(&large, bitfort_core::project::FILE_LIMIT + 1);
+    bf(dir, &f.id)
+        .arg("import")
+        .arg(&large)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("larger than"));
+    // procfs refuses a read whose length is not a multiple of 8, which the limit asks for at its
+    // end, so that read ends with an error rather than at the limit.
+    if cfg!(target_os = "linux") {
+        std::os::unix::fs::symlink("/proc/self/pagemap", dir.join(".env")).unwrap();
+        bf(dir, &f.id)
+            .args(["import", ".env"])
+            .timeout(Duration::from_secs(30))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("cannot read .env"));
+    }
+
+    bf(dir, &f.id)
+        .args(["import", "/dev/stdin"])
+        .write_stdin("API_KEY=from-a-pipe\n")
+        .assert()
+        .success();
+    bf(dir, &f.id)
+        .args(["run", "--", "printenv", "API_KEY"])
+        .assert()
+        .success()
+        .stdout("from-a-pipe\n");
 }
 
 #[test]

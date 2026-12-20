@@ -19,6 +19,10 @@ into that version's GitHub release notes.
   run `git rm --cached`. It marked only a file that held a vault value, so a committed `.env`
   with other values showed as gitignored. A template such as `.env.example` is marked only when
   it holds a vault value.
+- `status`, `init` and `import` read a `.env*` file, an `AGENTS.md` or a `CLAUDE.md` up to
+  16 MiB. On Linux, a repository could commit one of them as a link to `/proc/self/pagemap`,
+  which does not end, and the command read it until it ran out of memory. `status` now names
+  such a file as one it cannot read, `init` leaves it alone, and `import` stops.
 
 ## 0.2.1 - 2026-12-20
 

@@ -112,15 +112,16 @@ fn both_export(t: &Team, dotenv: &'static str) {
     }
 }
 
+fn head(dir: &Path) -> String {
+    let out = git_command(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
 /// Both clones hold the same commit, and the roster verifies there with anti-rollback enforced.
 fn both_verify(t: &Team) {
-    let head = |dir: &Path| {
-        git_command(dir)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout
-    };
     assert_eq!(head(&t.ada_dir), head(&t.bob_dir));
     for (dir, id) in t.clones() {
         bf(dir, id).args(["verify", "--strict"]).assert().success();
@@ -205,6 +206,7 @@ fn a_set_written_before_a_pulled_removal_is_refused_and_done_again() {
 
     // bob has not pulled the removal, so his vault is encrypted to carol too.
     set_and_commit(bob, &t.bob, "LATE", "l");
+    let stale = head(bob);
     assert!(
         !git_try(bob, &["push", "-q"]),
         "the remote moved on, so the push is refused"
@@ -218,16 +220,18 @@ fn a_set_written_before_a_pulled_removal_is_refused_and_done_again() {
         .failure()
         .stderr(predicate::str::contains("predates a membership change"));
 
-    // The way out: take the vault written for the current roster and set the value again.
-    let vault = vault_path(bob, ENV);
-    git(
-        bob,
-        &["checkout", "--theirs", "--", vault.to_str().unwrap()],
-    );
+    // A merge keeps bob's commit as a parent, so a push would give carol LATE through it. The
+    // way out drops that commit and sets the value again on the roster without her.
+    git(bob, &["merge", "--abort"]);
+    git(bob, &["reset", "-q", "--hard", "@{u}"]);
     set_and_commit(bob, &t.bob, "LATE", "l");
     push(bob);
     assert!(pull(ada));
 
+    assert!(
+        !git_try(ada, &["cat-file", "-e", &stale]),
+        "the commit whose vault carol can open reached the other clone"
+    );
     cannot_read(bob, &carol, "LATE");
     reads(ada, &t.ada, "LATE", "l");
     both_verify(&t);

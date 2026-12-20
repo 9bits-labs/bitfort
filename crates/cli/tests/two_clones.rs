@@ -8,14 +8,16 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use bitfort_core::Identity;
-use common::{bf, git, git_command, git_commit_all, git_try, invite_for, project, vault_path};
+use common::{bf, git, git_command, git_commit_all, git_try, invite_for};
 use predicates::prelude::*;
 use tempfile::TempDir;
 
 const ENV: &str = "development";
 
 /// A bare remote and two clones of it. ada made the project and added bob as a maintainer,
-/// so either one can change the roster; bob cloned after that push.
+/// so either one can change the roster; bob cloned after that push. All three sit in a folder
+/// whose name a shell would split, so a command `bitfort` prints for the user to paste has to
+/// quote its paths.
 struct Team {
     _root: TempDir,
     ada_dir: PathBuf,
@@ -32,14 +34,13 @@ impl Team {
 
 fn team() -> Team {
     let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("it's a;team");
+    std::fs::create_dir(&base).unwrap();
     let ada = Identity::generate().unwrap();
     let bob = Identity::generate().unwrap();
-    git(
-        root.path(),
-        &["init", "-q", "--bare", "-b", "main", "remote.git"],
-    );
+    git(&base, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
 
-    let ada_dir = root.path().join("ada");
+    let ada_dir = base.join("ada");
     std::fs::create_dir(&ada_dir).unwrap();
     git(&ada_dir, &["init", "-q", "-b", "main"]);
     bf(&ada_dir, &ada).arg("init").assert().success();
@@ -51,9 +52,9 @@ fn team() -> Team {
     git(&ada_dir, &["remote", "add", "origin", "../remote.git"]);
     git(&ada_dir, &["push", "-q", "-u", "origin", "main"]);
 
-    git(root.path(), &["clone", "-q", "remote.git", "bob"]);
+    git(&base, &["clone", "-q", "remote.git", "bob"]);
     Team {
-        bob_dir: root.path().join("bob"),
+        bob_dir: base.join("bob"),
         _root: root,
         ada_dir,
         ada,
@@ -86,6 +87,56 @@ fn add_member(dir: &Path, id: &Identity, who: &Identity, name: &str) {
         .args(["member", "add", &invite_for(who, name)])
         .assert()
         .success();
+}
+
+/// The way out bitfort names when a merge stops on a membership change, step by step. `refuse`
+/// is a command that names it: `git merge --abort && git pull --rebase` in the merge, then
+/// taking the remote's side of the environment folder in the rebase. Both of its refusals say
+/// `why`, which in a rebase reads the sides the other way round. `redo` repeats the
+/// clone's own change on that side. The rebase replays the clone's commit, so the one written
+/// for the older roster never reaches the remote. The rebase step runs the command bitfort
+/// printed, from inside the environment folder, where it names the folder by its full path.
+fn rebase_and_redo(dir: &Path, id: &Identity, refuse: &[&str], why: &str, redo: impl FnOnce()) {
+    let env_dir = format!(".bitfort/environments/{ENV}");
+    bf(dir, id)
+        .args(refuse)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(why).and(predicate::str::contains(
+            "git merge --abort && git pull --rebase",
+        )));
+    git(dir, &["merge", "--abort"]);
+    assert!(
+        !git_try(dir, &["pull", "-q", "--rebase"]),
+        "the rebase stops on the same files"
+    );
+    bf(dir, id)
+        .args(refuse)
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains(why).and(predicate::str::contains(format!(
+                "git checkout HEAD -- '{env_dir}'"
+            ))),
+        );
+    let inside = dir.join(&env_dir);
+    let refused = bf(&inside, id).args(refuse).assert().failure();
+    let stderr = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
+    let first = stderr
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("> try"))
+        .expect("a try line")
+        .trim();
+    assert!(first.starts_with("git checkout HEAD -- '/"), "{first}");
+    let ran = std::process::Command::new("sh")
+        .args(["-c", first])
+        .current_dir(&inside)
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{ran:?}");
+    redo();
+    git(dir, &["add", "-A"]);
+    git(dir, &["-c", "core.editor=true", "rebase", "--continue"]);
 }
 
 fn reads(dir: &Path, id: &Identity, key: &str, value: &str) {
@@ -213,18 +264,15 @@ fn a_set_written_before_a_pulled_removal_is_refused_and_done_again() {
     );
     assert!(!pull(bob), "both sides re-encrypted the vault");
 
-    // Merging bob's side would carry a vault written for the roster that still lists carol.
-    bf(bob, &t.bob)
-        .arg("resolve")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("predates a membership change"));
-
-    // A merge keeps bob's commit as a parent, so a push would give carol LATE through it. The
-    // way out drops that commit and sets the value again on the roster without her.
-    git(bob, &["merge", "--abort"]);
-    git(bob, &["reset", "-q", "--hard", "@{u}"]);
-    set_and_commit(bob, &t.bob, "LATE", "l");
+    // A merge keeps bob's commit as a parent, so a push would give carol LATE through it.
+    bf(bob, &t.bob).arg("resolve").assert().failure().stderr(
+        predicate::str::contains("written for roster v3, but keys.json is v4")
+            .and(predicate::str::contains("It is your commit"))
+            .and(predicate::str::contains("Do not push it")),
+    );
+    rebase_and_redo(bob, &t.bob, &["resolve"], "It is your commit", || {
+        bf(bob, &t.bob).args(["set", "LATE=l"]).assert().success();
+    });
     push(bob);
     assert!(pull(ada));
 
@@ -234,6 +282,81 @@ fn a_set_written_before_a_pulled_removal_is_refused_and_done_again() {
     );
     cannot_read(bob, &carol, "LATE");
     reads(ada, &t.ada, "LATE", "l");
+    both_verify(&t);
+}
+
+#[test]
+fn a_pulled_set_written_before_a_local_removal_is_named_as_the_remotes() {
+    // The other way round: bob removed carol and has not pushed it, while ada set a value for
+    // the roster that still lists her. The stale side is the remote's, and it is "theirs" in
+    // the merge but "ours" in the rebase. The rebase applies bob's `keys.json` without a
+    // conflict, so taking the remote's side has to take the whole folder, not only the vault.
+    let t = team();
+    let (ada, bob) = (&t.ada_dir, &t.bob_dir);
+    let carol = Identity::generate().unwrap();
+    add_member(ada, &t.ada, &carol, "carol");
+    git_commit_all(ada, "add carol");
+    push(ada);
+    assert!(pull(bob));
+
+    bf(bob, &t.bob)
+        .args(["member", "rm", "carol", "--yes"])
+        .assert()
+        .success();
+    git_commit_all(bob, "remove carol");
+    set_and_commit(ada, &t.ada, "LATE", "l");
+    push(ada);
+    assert!(!pull(bob), "both sides re-encrypted the vault");
+
+    bf(bob, &t.bob)
+        .arg("resolve")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Do not push it").not());
+    rebase_and_redo(bob, &t.bob, &["resolve"], "It came from the remote", || {
+        bf(bob, &t.bob)
+            .args(["member", "rm", "carol", "--yes"])
+            .assert()
+            .success();
+    });
+    push(bob);
+    assert!(pull(ada));
+
+    cannot_read(ada, &carol, "LATE");
+    reads(ada, &t.ada, "LATE", "l");
+    both_verify(&t);
+}
+
+#[test]
+fn a_cherry_pick_written_before_a_removal_is_refused_without_rotate() {
+    // Outside a merge or a rebase bitfort has no recipe to give, but `bitfort rotate`, the hint
+    // for a vault behind its roster, cannot open a vault that holds conflict markers.
+    let t = team();
+    let (ada, bob) = (&t.ada_dir, &t.bob_dir);
+    let carol = Identity::generate().unwrap();
+    add_member(ada, &t.ada, &carol, "carol");
+    git_commit_all(ada, "add carol");
+    push(ada);
+    assert!(pull(bob));
+    git(bob, &["checkout", "-q", "-b", "feature"]);
+    set_and_commit(bob, &t.bob, "LATE", "l");
+    git(bob, &["checkout", "-q", "main"]);
+
+    bf(ada, &t.ada)
+        .args(["member", "rm", "carol", "--yes"])
+        .assert()
+        .success();
+    git_commit_all(ada, "remove carol");
+    push(ada);
+    assert!(pull(bob));
+
+    assert!(!git_try(bob, &["cherry-pick", "feature"]));
+    bf(bob, &t.bob).arg("resolve").assert().failure().stderr(
+        predicate::str::contains("written for roster v3, but keys.json is v4")
+            .and(predicate::str::contains("Finish or abort the git command"))
+            .and(predicate::str::contains("rotate").not()),
+    );
+    git(bob, &["cherry-pick", "--abort"]);
     both_verify(&t);
 }
 
@@ -285,6 +408,23 @@ fn the_same_key_set_in_both_clones_waits_for_a_choice() {
     set_and_commit(bob, &t.bob, "API_KEY", "from-bob");
     assert!(!pull(bob));
 
+    // Every command that opens the vault names the conflict, not the `<` it cannot decode.
+    for args in [
+        &["get", "API_KEY"][..],
+        &["set", "OTHER=x"],
+        &["run", "--", "true"],
+        &["rotate"],
+    ] {
+        bf(bob, &t.bob).args(args).assert().failure().stderr(
+            predicate::str::contains("holds git conflict markers")
+                .and(predicate::str::contains("try  bitfort resolve")),
+        );
+    }
+    bf(bob, &t.bob).arg("status").assert().stdout(
+        predicate::str::contains("unresolved merge")
+            .and(predicate::str::contains("run `bitfort resolve`")),
+    );
+
     bf(bob, &t.bob).arg("resolve").assert().failure().stderr(
         predicate::str::contains("API_KEY")
             .and(predicate::str::contains("from-").not())
@@ -305,9 +445,9 @@ fn the_same_key_set_in_both_clones_waits_for_a_choice() {
 
 #[test]
 fn member_adds_in_both_clones_collide_and_one_is_done_again() {
-    // Both clones sign a roster at the same version. Only one of them can stay: the clone that
-    // pulls second takes the other's roster and vault, then adds its member again at the next
-    // version.
+    // Both clones sign a roster at the same version, and git leaves conflict markers in it.
+    // Only one of them can stay: the clone that pulls second rebases, keeps the other's roster
+    // and vault, and adds its member again at the next version.
     let t = team();
     let (ada, bob) = (&t.ada_dir, &t.bob_dir);
     let carol = Identity::generate().unwrap();
@@ -324,20 +464,22 @@ fn member_adds_in_both_clones_collide_and_one_is_done_again() {
 
     assert!(!pull(bob), "both sides signed a new roster");
     bf(bob, &t.bob).arg("verify").assert().failure();
+    bf(bob, &t.bob)
+        .arg("status")
+        .assert()
+        .stdout(predicate::str::contains(
+            "two membership changes met, and bitfort cannot merge rosters",
+        ));
 
-    let (keys, vault) = (project(bob).roster_path(ENV), vault_path(bob, ENV));
-    git(
+    rebase_and_redo(
         bob,
-        &[
-            "checkout",
-            "--theirs",
-            "--",
-            keys.to_str().unwrap(),
-            vault.to_str().unwrap(),
-        ],
+        &t.bob,
+        &["member", "list"],
+        "two membership changes met",
+        || {
+            add_member(bob, &t.bob, &dan, "dan");
+        },
     );
-    add_member(bob, &t.bob, &dan, "dan");
-    git_commit_all(bob, "merge, add dan again");
     push(bob);
     assert!(pull(ada));
 

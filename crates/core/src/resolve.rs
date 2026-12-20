@@ -60,8 +60,9 @@ impl std::fmt::Debug for MergeOutcome {
 /// to restore it before anything can be merged.
 ///
 /// Any leading `<` counts, rather than the seven of a default marker. The input is an armored
-/// `age` document: `<` is outside base64 and outside the `-----BEGIN...` header, so it cannot
-/// start a line of one. Matching the exact width would miss a repository that sets
+/// `age` document, or a `keys.json` or `chain.json` that failed to parse: `<` is outside base64
+/// and outside the `-----BEGIN...` header, and no line of JSON starts with one, so it cannot
+/// start a line of a sound file. Matching the exact width would miss a repository that sets
 /// `conflict-marker-size` below 7 through `.gitattributes`, and missing it turns a refusal
 /// into "nothing to resolve".
 pub fn has_conflict_markers(text: &str) -> bool {

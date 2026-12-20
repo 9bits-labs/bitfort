@@ -920,6 +920,33 @@ pub fn in_progress_heads(repo_dir: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// A git command that stopped part way, on a conflict, and waits for the user to finish it.
+/// Only the two a pull runs: the way out of a conflict in signed files depends on which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Merge,
+    /// `git rebase` (or `git pull --rebase`). Its sides are the reverse of a merge's: `--ours`
+    /// is the branch being rebased onto, `--theirs` the local commit being replayed.
+    Rebase,
+}
+
+/// The merge or rebase stopped in the middle of its work at `repo_dir`, from the state git
+/// keeps in the git directory until that command finishes or is aborted. `None` for any other
+/// git command, such as a cherry-pick, and for `git am`, which keeps its state where a rebase
+/// does and marks it with `applying`, as `git status` reads it.
+pub fn operation_in_progress(repo_dir: &Path) -> Option<Operation> {
+    let (git_dir, _) = git_dirs_on_disk(repo_dir)?;
+    if git_dir.join("rebase-apply/applying").is_file() {
+        None
+    } else if git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir() {
+        Some(Operation::Rebase)
+    } else if git_dir.join("MERGE_HEAD").is_file() {
+        Some(Operation::Merge)
+    } else {
+        None
+    }
+}
+
 /// Whether git compares file names without regard to case here (`core.ignorecase`), which it
 /// sets when the disk does: on such a disk one name can reach a file tracked under another.
 pub fn ignores_case(repo_dir: &Path) -> Result<bool> {
@@ -2668,6 +2695,65 @@ mod tests {
     fn merge_expecting_conflict(root: &Path, branch: &str) {
         let out = git(root, &["merge", "--no-edit", branch]).unwrap();
         assert!(!out.status.success(), "the merge should have conflicted");
+    }
+
+    #[test]
+    fn operation_in_progress_names_a_stopped_merge_or_rebase_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_at(root);
+        commit_file(root, VAULT, "x");
+        run_git(root, &["checkout", "-q", "-b", "side"]);
+        commit_file(root, VAULT, "y");
+        run_git(root, &["checkout", "-q", "main"]);
+        commit_file(root, VAULT, "z");
+        assert_eq!(operation_in_progress(root), None);
+
+        merge_expecting_conflict(root, "side");
+        assert_eq!(operation_in_progress(root), Some(Operation::Merge));
+        run_git(root, &["merge", "--abort"]);
+
+        assert!(!git(root, &["rebase", "side"]).unwrap().status.success());
+        assert_eq!(operation_in_progress(root), Some(Operation::Rebase));
+        run_git(root, &["rebase", "--abort"]);
+
+        // The older backend keeps its state where `git am` does, without `applying`.
+        assert!(!git(root, &["rebase", "--apply", "side"])
+            .unwrap()
+            .status
+            .success());
+        assert!(root.join(".git/rebase-apply").is_dir());
+        assert_eq!(operation_in_progress(root), Some(Operation::Rebase));
+        run_git(root, &["rebase", "--abort"]);
+
+        assert!(!git(root, &["cherry-pick", "side"])
+            .unwrap()
+            .status
+            .success());
+        assert!(root.join(".git/CHERRY_PICK_HEAD").is_file());
+        assert_eq!(operation_in_progress(root), None);
+        run_git(root, &["cherry-pick", "--abort"]);
+        assert_eq!(operation_in_progress(root), None);
+
+        let patches = tempfile::tempdir().unwrap();
+        let out = patches.path().to_str().unwrap();
+        run_git(root, &["format-patch", "-q", "-1", "side", "-o", out]);
+        let patch = fs::read_dir(patches.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(!git(root, &["am", patch.path().to_str().unwrap()])
+            .unwrap()
+            .status
+            .success());
+        assert!(root.join(".git/rebase-apply").is_dir());
+        assert_eq!(operation_in_progress(root), None, "an am is not a rebase");
+        run_git(root, &["am", "--abort"]);
+        assert_eq!(operation_in_progress(root), None);
+
+        let outside = tempfile::tempdir().unwrap();
+        assert_eq!(operation_in_progress(outside.path()), None);
     }
 
     #[test]

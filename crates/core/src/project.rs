@@ -1030,7 +1030,7 @@ impl Project {
     pub fn load_chain(&self, env: &str) -> Result<Chain> {
         let path = self.chain_path(env);
         match std::fs::read(&path) {
-            Ok(bytes) => Chain::from_json(&bytes),
+            Ok(bytes) => Chain::from_json(&bytes).map_err(|e| self.conflict_or(e, &path, &bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Chain::new()),
             Err(e) => Err(Error::file("read", &path, e)),
         }
@@ -1201,7 +1201,29 @@ impl Project {
     pub fn load_roster(&self, env: &str) -> Result<Roster> {
         let path = self.roster_path(env);
         let bytes = std::fs::read(&path).map_err(|e| Error::file("read", &path, e))?;
-        Roster::from_json(&bytes)
+        Roster::from_json(&bytes).map_err(|e| self.conflict_or(e, &path, &bytes))
+    }
+
+    /// `err`, or [`Error::Conflicted`] when `bytes`, the file at `path` that failed to parse or
+    /// to decrypt, hold git conflict markers. Checked only after a failure, so a healthy read
+    /// pays nothing for it, and the read still fails: only the message changes.
+    fn conflict_or(&self, err: Error, path: &Path, bytes: &[u8]) -> Error {
+        if !crate::resolve::has_conflict_markers(&String::from_utf8_lossy(bytes)) {
+            return err;
+        }
+        // Relative to the project, as git names the file in its own conflict report.
+        Error::Conflicted {
+            path: path.strip_prefix(self.root()).unwrap_or(path).to_path_buf(),
+        }
+    }
+
+    /// The merge or rebase stopped part way in the repository that holds the project, if any:
+    /// [`git::operation_in_progress`] of [`Self::git_root`].
+    pub fn operation_in_progress(&self) -> Option<git::Operation> {
+        self.git_root()
+            .ok()
+            .flatten()
+            .and_then(|root| git::operation_in_progress(&root))
     }
 
     /// Write an environment's roster as pretty JSON (stable, diff-friendly).
@@ -1228,6 +1250,7 @@ impl Project {
         // gives the user nothing to act on.
         let armored = std::fs::read_to_string(&path).map_err(|e| Error::file("read", &path, e))?;
         Vault::decrypt(&armored, key, &verified.roster, &verified.chain, env)
+            .map_err(|e| self.conflict_or(e, &path, armored.as_bytes()))
     }
 
     /// When `vault`, read from this environment's `vault.enc`, repeats a version that a later
@@ -5165,6 +5188,53 @@ mod tests {
         assert!(matches!(
             project.load_roster("development"),
             Err(Error::UnsupportedSchema("roster", 2, 1))
+        ));
+    }
+
+    #[test]
+    fn a_signed_file_with_conflict_markers_reads_as_a_conflict() {
+        // A merge that stopped on the file left both sides in it. The parse error that causes
+        // names a `<` ("expected `,` or `}`", "Invalid symbol 60"), and not the merge.
+        let (_dir, project, id) = init_project();
+        let verified = project.verify_roster("development").unwrap();
+        let conflict = |path: &Path| {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let text = format!("<<<<<<< HEAD\n{text}=======\n{text}>>>>>>> side\n");
+            std::fs::write(path, text).unwrap();
+        };
+        let named = |err: Error, path: &Path| match err {
+            Error::Conflicted { path: named } => {
+                assert_eq!(project.root().join(&named), path);
+                assert!(named.is_relative(), "{named:?}");
+            }
+            other => panic!("expected a conflict at {path:?}, got {other:?}"),
+        };
+
+        let vault = project.vault_path("development");
+        conflict(&vault);
+        named(
+            project
+                .load_vault("development", &id, &verified)
+                .unwrap_err(),
+            &vault,
+        );
+        let chain = project.chain_path("development");
+        conflict(&chain);
+        named(project.load_chain("development").unwrap_err(), &chain);
+        let roster = project.roster_path("development");
+        conflict(&roster);
+        named(project.load_roster("development").unwrap_err(), &roster);
+
+        // Damage with no marker keeps the error it had.
+        std::fs::write(&roster, "{").unwrap();
+        assert!(matches!(
+            project.load_roster("development"),
+            Err(Error::Serde(_))
+        ));
+        std::fs::write(&vault, "not armor").unwrap();
+        assert!(matches!(
+            project.load_vault("development", &id, &verified),
+            Err(Error::Decrypt(_))
         ));
     }
 

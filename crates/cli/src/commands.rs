@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 use zeroize::Zeroizing;
 
-use bitfort_core::git::Replacement;
+use bitfort_core::git::{Operation, Replacement};
 use bitfort_core::keystore::LocalKey;
 use bitfort_core::project::{
     read_capped, read_capped_text, AgentFile, DotenvFile, HookInstall, MergeBase, VaultConflict,
@@ -2269,8 +2269,8 @@ pub fn resolve(start: Option<&Path>, env: Option<&str>, side: Option<Side>) -> R
         } => (
             base,
             [
-                ("our", ours, ours_replaced_by),
-                ("their", theirs, theirs_replaced_by),
+                (Side::Ours, ours, ours_replaced_by),
+                (Side::Theirs, theirs, theirs_replaced_by),
             ],
         ),
         VaultConflict::NoRepository | VaultConflict::None => {
@@ -2300,9 +2300,16 @@ pub fn resolve(start: Option<&Path>, env: Option<&str>, side: Option<Side>) -> R
     // other refusal: the output is re-signed at the current roster version, so a side this
     // command accepts becomes a vault every later read trusts.
     for (side, vault, replaced_by) in &sides {
-        check_drift(vault, &verified.roster, env, Use::Rewrite)
+        stale_side(project, env, *side, vault, &verified.roster)
+            .and_then(|()| check_drift(vault, &verified.roster, env, Use::Rewrite))
             .and_then(|()| check_replay(project, env, replaced_by.clone(), Use::Rewrite))
-            .with_context(|| format!("{side} side of the '{env}' conflict cannot be merged"))?;
+            .with_context(|| {
+                let side = match side {
+                    Side::Ours => "our",
+                    Side::Theirs => "their",
+                };
+                format!("{side} side of the '{env}' conflict cannot be merged")
+            })?;
     }
     let [(_, ours, _), (_, theirs, _)] = &sides;
     let base = merge_base(base, &verified, env)?;
@@ -2427,10 +2434,17 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
         plaintext.committed_step(),
         plaintext.cleanup_step(env, start),
     );
-    let next_step = if roster.is_err() {
-        "roster does not verify - run `bitfort verify` and confirm the anchor matches the value published out-of-band"
-    } else {
-        vault_state
+    let roster_step;
+    let next_step = match &roster {
+        Err(e @ bitfort_core::Error::Conflicted { .. }) => {
+            // One line there, as every other next step.
+            roster_step = roster_conflict(project, env, e)
+                .to_string()
+                .replace('\n', " ");
+            &roster_step
+        }
+        Err(_) => "roster does not verify - run `bitfort verify` and confirm the anchor matches the value published out-of-band",
+        Ok(_) => vault_state
             .next_step()
             .or(committed.as_deref())
             .or_else(|| guard.and_then(|g| g.unavailable()).map(|u| u.fix))
@@ -2569,9 +2583,6 @@ impl Plaintext {
             return Ok(Self::default());
         }
         let ignore = project.load_scan_ignore()?;
-        let at_root = std::env::current_dir()
-            .and_then(std::fs::canonicalize)
-            .is_ok_and(|dir| dir == project.root());
         let mut matcher = scan::Matcher::default();
         let (mut checked, mut not_checked) = (Vec::new(), Vec::new());
         for name in project.environments_on_disk()? {
@@ -2605,11 +2616,7 @@ impl Plaintext {
                     };
                 let name = file.path.file_name().unwrap_or_default().to_os_string();
                 PlaintextFile {
-                    typed: if at_root {
-                        name.clone().into()
-                    } else {
-                        file.path
-                    },
+                    typed: typed(project, &file.path),
                     name,
                     tracked: file.tracked,
                     template: file.template,
@@ -2803,6 +2810,9 @@ enum VaultState {
     Replayed(Replacement),
     /// The file is missing or damaged - not a key problem.
     Unreadable(String),
+    /// The file holds git conflict markers: a merge or rebase stopped on it. Kept apart from
+    /// [`VaultState::Unreadable`], whose way out is git history: this one's is `resolve`.
+    Conflicted(String),
     /// No identity source is configured.
     NoIdentity,
     /// No env source is configured, and the OS keyring cannot be reached: the usual state of a
@@ -2900,6 +2910,7 @@ impl VaultState {
             // call for different actions: distrust the values, against remove the extra key.
             Err(bitfort_core::Error::VaultAudience(why)) => Self::WrongAudience(why),
             Err(bitfort_core::Error::NotAddressed(why)) => Self::NotAddressed(why),
+            Err(e @ bitfort_core::Error::Conflicted { .. }) => Self::Conflicted(e.to_string()),
             // Only a missing seat is benign. A missing or damaged file is a failure, and
             // reporting it as a key problem would blame the wrong thing.
             Err(bitfort_core::Error::NotARecipient) => {
@@ -2935,6 +2946,7 @@ impl VaultState {
                 | Self::WrongAudience(_)
                 | Self::NotAddressed(_)
                 | Self::Unreadable(_)
+                | Self::Conflicted(_)
                 | Self::ProcessControl(_)
                 | Self::Replayed(_)
                 | Self::Drifted(Drift::Behind { .. } | Drift::Ahead { .. })
@@ -3004,6 +3016,7 @@ impl VaultState {
                 ),
             ),
             Self::Unreadable(why) => (Level::Fail, format!("unreadable - {why}")),
+            Self::Conflicted(why) => (Level::Fail, format!("unresolved merge - {why}")),
             Self::NoIdentity => (
                 Level::Warn,
                 "locked - no local identity (run `bitfort keygen`)".to_string(),
@@ -3048,6 +3061,9 @@ impl VaultState {
             ),
             Self::Unreadable(_) => Some(
                 "the vault is missing or damaged - restore it from git history; `bitfort verify` fails on this state too",
+            ),
+            Self::Conflicted(_) => Some(
+                "a merge or rebase stopped on the vault - run `bitfort resolve` to merge its two sides",
             ),
             Self::Replayed(Replacement::Newer(_)) => Some(
                 "the vault repeats an older version that a later commit replaced - restore the newer one from git history, or re-sign this one with `bitfort rotate` if it is the one you want",
@@ -3117,6 +3133,9 @@ impl VaultState {
             }
             Self::Unreadable(why) => {
                 json!({ "unlocked": false, "reason": "unreadable", "error": why })
+            }
+            Self::Conflicted(why) => {
+                json!({ "unlocked": false, "reason": "conflicted", "error": why })
             }
             Self::NoIdentity => json!({ "unlocked": false, "reason": "no-identity" }),
             Self::NoKeyring { why, .. } => {
@@ -3188,6 +3207,10 @@ fn open(start: Option<&Path>, env: Option<&str>) -> Result<Opened> {
 fn verify_or_refuse(project: &bitfort_core::Project, env: &str, action: &str) -> Result<Verified> {
     let verified = project
         .verify_roster_for_vault(env)
+        .map_err(|e| match e {
+            e @ bitfort_core::Error::Conflicted { .. } => roster_conflict(project, env, &e),
+            e => e.into(),
+        })
         .with_context(|| format!("roster verification failed for '{env}'; refusing to {action}"))?;
     if let Some(why) = verified.guard.warning() {
         eprintln!("warning: {why}");
@@ -3313,6 +3336,110 @@ fn check_drift(vault: &Vault, roster: &Roster, env: &str, intent: Use) -> Result
             ),
             "git checkout HEAD -- .bitfort",
         )),
+    }
+}
+
+/// `why`, a refusal of `env`'s signed files that a merge or rebase stopped on, with the way out
+/// that keeps a commit written for an older roster off the remote. A merge keeps both commits
+/// as parents, so pushing it publishes such a commit's vault to every member of the roster it
+/// was written for, a member removed since included. A rebase replays the local commits on top
+/// of the remote's, and the old ones stay behind. So: abort a merge and pull with `--rebase`;
+/// in the rebase, take the environment folder from `HEAD` and repeat one's own changes on top
+/// of it. Not `git checkout --ours`: that takes only the files that conflict, and a `keys.json`
+/// the rebase applied without a conflict would stay the local one. Any other state gets no
+/// steps: `during` names no merge or rebase, or the folder has a name no command on a terminal
+/// can hold.
+fn rebase_way_out(
+    project: &bitfort_core::Project,
+    env: &str,
+    during: Option<Operation>,
+    why: &str,
+) -> anyhow::Error {
+    let steps = during.and_then(|during| {
+        // The folders above `.bitfort` are the repository's choice, and the user pastes this.
+        let dir = dotenv::shell_word(typed(project, &project.env_dir(env)).as_os_str())?;
+        let redo = format!(
+            "repeat your own `bitfort set` or `bitfort member` changes, then `git add {dir}` and \
+             `git rebase --continue`"
+        );
+        Some(match during {
+            Operation::Merge => (
+                format!(
+                    "Do not commit this merge: abort it and pull with `--rebase`. When the rebase \
+                     stops on {dir}, take the remote's side of it with `git checkout HEAD -- \
+                     {dir}`, {redo}."
+                ),
+                "git merge --abort && git pull --rebase".to_string(),
+            ),
+            Operation::Rebase => (
+                format!("Take the remote's side of {dir}, which is `HEAD` in a rebase, {redo}."),
+                format!("git checkout HEAD -- {dir}"),
+            ),
+        })
+    });
+    match steps {
+        Some((steps, first)) => Failure::hinted(format!("{why}\n{steps}"), first),
+        None => anyhow!(
+            "{why}\nFinish or abort the git command that left the markers, or restore the file \
+             from git history."
+        ),
+    }
+}
+
+/// The refusal for `err`, a roster or chain holding git conflict markers: two membership
+/// changes met, and a signed roster cannot be merged line by line.
+fn roster_conflict(
+    project: &bitfort_core::Project,
+    env: &str,
+    err: &bitfort_core::Error,
+) -> anyhow::Error {
+    let why = format!("{err}: two membership changes met, and bitfort cannot merge rosters.");
+    rebase_way_out(project, env, project.operation_in_progress(), &why)
+}
+
+/// Refuse `side` of a conflict when `vault` was written for an older roster than `roster`,
+/// with the way out that keeps it off the remote. [`check_drift`]'s refusal names `bitfort
+/// rotate`, which cannot open a vault that holds conflict markers.
+fn stale_side(
+    project: &bitfort_core::Project,
+    env: &str,
+    side: Side,
+    vault: &Vault,
+    roster: &Roster,
+) -> Result<()> {
+    let Drift::Behind {
+        vault: written,
+        roster: current,
+    } = vault.drift(roster)
+    else {
+        return Ok(());
+    };
+    let during = project.operation_in_progress();
+    // A merge holds the local branch as our side; a rebase replays the local commits as theirs.
+    let whose = match (during, side) {
+        (Some(Operation::Merge), Side::Ours) | (Some(Operation::Rebase), Side::Theirs) => format!(
+            "\nIt is your commit, written before you pulled the change. Do not push it: its \
+             vault opens for every member of v{written}, among them anyone v{current} removed."
+        ),
+        (Some(_), _) => {
+            "\nIt came from the remote, written before the membership change on your side.".into()
+        }
+        (None, _) => String::new(),
+    };
+    let why = format!("it was written for roster v{written}, but keys.json is v{current}.{whose}");
+    Err(rebase_way_out(project, env, during, &why))
+}
+
+/// `path`, a path in the project, as a command typed in the current folder names it: by its
+/// path from the project root there, as git prints it, and by its full path from anywhere
+/// else, where the shorter one names another file.
+fn typed(project: &bitfort_core::Project, path: &Path) -> std::path::PathBuf {
+    let at_root = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .is_ok_and(|cwd| cwd == project.root());
+    match path.strip_prefix(project.root()) {
+        Ok(relative) if at_root => relative.to_path_buf(),
+        _ => path.to_path_buf(),
     }
 }
 
@@ -3448,7 +3575,18 @@ fn open_vault(
     verified: &Verified,
     intent: Use,
 ) -> Result<Vault> {
-    let vault = project.load_vault(env, key, verified)?;
+    let vault = project
+        .load_vault(env, key, verified)
+        .map_err(|e| match e {
+            e @ bitfort_core::Error::Conflicted { .. } => {
+                let why = format!(
+                    "{e}: a merge or rebase stopped on it\n`bitfort resolve` merges its two \
+                     sides from what git recorded for them."
+                );
+                Failure::hinted(why, "bitfort resolve")
+            }
+            e => e.into(),
+        })?;
     check_drift(&vault, &verified.roster, env, intent)?;
     check_replay(
         project,

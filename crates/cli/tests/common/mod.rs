@@ -124,7 +124,10 @@ pub fn with_identity(
     id: &Identity,
 ) -> std::process::Command {
     let mut cmd = std::process::Command::new(program);
-    cmd.current_dir(dir);
+    cmd.current_dir(dir)
+        // The developer's shell may set these; a test that wants color sets them itself.
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("NO_COLOR");
     identity_env(&mut cmd, id);
     cmd
 }
@@ -378,7 +381,8 @@ pub fn command_paths() -> BTreeSet<String> {
 }
 
 /// A pty pair, with the master set non-blocking so a test can read with a deadline instead
-/// of hanging the suite.
+/// of hanging the suite. Both ends close on exec, so a child that another test thread starts
+/// keeps no copy, and [`on_terminal`] sees the terminal close when its own child exits.
 pub fn open_pty() -> (OwnedFd, OwnedFd) {
     unsafe {
         let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
@@ -390,14 +394,71 @@ pub fn open_pty() -> (OwnedFd, OwnedFd) {
         assert!(!name.is_null(), "ptsname failed");
         let name = std::ffi::CStr::from_ptr(name).to_owned();
 
-        let slave = libc::open(name.as_ptr(), libc::O_RDWR);
+        let slave = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
         assert!(slave >= 0, "opening the pty slave failed");
 
+        libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
         let flags = libc::fcntl(master, libc::F_GETFL);
         libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK);
 
         (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
     }
+}
+
+/// Run `cmd` with stdout and stderr on a terminal and stdin closed. Returns its exit code and
+/// everything the terminal showed.
+///
+/// The terminal is read while `cmd` runs, because a child blocks once the terminal's buffer is
+/// full, and until every copy of the terminal's other end is closed: Linux then reports EIO,
+/// macOS end of file. So `cmd` is dropped after the spawn, which closes the copies it holds.
+pub fn on_terminal(mut cmd: std::process::Command) -> (i32, String) {
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+
+    let (master, slave) = open_pty();
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave))
+        .spawn()
+        .unwrap();
+    drop(cmd);
+    let mut master = std::fs::File::from(master);
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !left.is_zero(),
+            "the command did not close the terminal in time"
+        );
+        let mut ready = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut ready, 1, left.as_millis().min(1000) as libc::c_int) };
+        match master.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => seen.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+    }
+    let code = child.wait().unwrap().code().unwrap_or(-1);
+    (code, String::from_utf8_lossy(&seen).into_owned())
+}
+
+/// The JSON on the stdout of a command that succeeded. Under `--json`, color is off, so an
+/// escape byte in it is a defect.
+pub fn json_ok(assert: assert_cmd::assert::Assert) -> serde_json::Value {
+    let out = assert.success().get_output().stdout.clone();
+    assert!(
+        !out.contains(&0x1b),
+        "json stdout carried an escape byte: {out:?}"
+    );
+    serde_json::from_slice(&out).expect("stdout is valid JSON")
 }
 
 /// Wait for `child` to exit, and fail the test if it still runs after `budget`.

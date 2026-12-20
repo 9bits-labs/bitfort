@@ -7,20 +7,9 @@ mod common;
 
 use std::fs;
 
-use assert_cmd::assert::Assert;
 use bitfort_core::Identity;
 use common::*;
 use serde_json::{json, Value};
-
-/// Parse a successful command's stdout as JSON.
-fn json_ok(assert: Assert) -> Value {
-    let out = assert.success().get_output().stdout.clone();
-    assert!(
-        !out.contains(&0x1b),
-        "json stdout carried an escape byte: {out:?}"
-    );
-    serde_json::from_slice(&out).expect("stdout is valid JSON")
-}
 
 #[test]
 fn status_json_reports_every_posture_fact() {

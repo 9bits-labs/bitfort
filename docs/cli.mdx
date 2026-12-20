@@ -285,13 +285,21 @@ published outside the repository. `verify` checks that:
 The last check stops an old roster from coming back, because an old roster can still list a
 member that a maintainer removed. `verify` exits non-zero when a check fails.
 
-The last check needs the Git history. Outside a Git repository, or in a shallow clone, `verify`
-cannot run it, so it prints a warning and passes. `--strict` fails in that case. Use
-`--strict` in CI.
+The last check needs the Git history. Outside a Git repository, or before `.bitfort` is
+committed, `verify` cannot run it, so it prints a warning and passes. In a shallow clone it reads
+the history the clone holds and fails on a downgrade that history shows. When it finds none, it
+prints a warning and passes, because a newer roster can be past the cut. `--strict` fails
+whenever the check cannot run in full. Use `--strict` in CI, with the full history
+(`fetch-depth: 0` in `actions/checkout`).
+
+`verify` also checks that the vault is not an older one put back. It fails when `vault.enc`
+repeats a version that a later commit replaced, and names the commit that holds a newer one.
+This check reads only the encrypted file and the Git history, so it runs with no identity too.
 
 `verify` also checks that a member of the roster signed the vault. The signature is inside the
 encrypted vault, so this check needs an identity that can open it. A read-only identity is
-enough. With no identity, `verify` reports the vault as not checked, and `--strict` still passes.
+enough. With no identity, `verify` reports the vault as not checked, and `--strict` still passes,
+unless the vault repeats an older version.
 
 `--strict` fails when an identity is set but does not load, because in CI that means a secret is
 broken. This covers a malformed key, `BITFORT_SIGN_IDENTITY` without `BITFORT_IDENTITY`, an
@@ -370,6 +378,11 @@ Re-encrypt the vault for the current roster, with new ciphertext, and record the
 `rotated_at` in `config.toml`. `rotate` cannot change the real credentials, such as an API key at
 its provider. It tells you to change them yourself and to store the new values with
 `bitfort set`.
+
+Every other command refuses a vault that repeats a version a later commit replaced. `rotate`
+re-signs it and prints a warning that names the commit that holds a newer one, so it is the way
+to keep that older version on purpose. Check that the vault holds the values you want before you
+run it.
 
 ## Environments
 

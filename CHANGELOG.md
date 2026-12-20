@@ -23,6 +23,9 @@ into that version's GitHub release notes.
   `.gitignore` ignored `.env`, which git did not.
 - The `safe.directory` caution starts on its own line. It ran into the path at the end of git's
   advice.
+- The CLI reference describes `verify` in a shallow clone as 0.2.0 does it: it reads the history
+  the clone holds and fails on a downgrade that history shows. It also describes the vault replay
+  check in `verify`, and the warning `rotate` gives when it re-signs a repeated vault.
 
 ## 0.2.0 - 2026-12-20
 

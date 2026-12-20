@@ -4,6 +4,29 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## Unreleased
+
+- `verify --strict` and `status` now see an older `vault.enc` put back with no identity, or with
+  one that holds no seat, as a CI gate usually runs. 0.2.0 checked it only for a vault it could
+  open, so `verify --strict` passed and `status` said all set. The check reads the encrypted file
+  and the Git history and needs no key.
+- In a repository with no commits yet, `status` says to commit `.bitfort`. It said "not a git
+  repository" and to run `git init`.
+- Every command refuses a `keys.json`, `chain.json` or `vault.enc` that is a symbolic link. A
+  commit that made one a link to a pipe or to `/dev/zero` made every command that read the file
+  hang.
+- `scan`, `status` and `run --redact` refuse a `.bitfort/scan-ignore` that is a symbolic link or
+  not a regular file. `status` and `init` do not follow a root `.gitignore` that is a symbolic
+  link, as git does not. A commit that made either file a link to a pipe made those commands
+  hang, the pre-commit hook included. A `scan-ignore` linked to a file outside the repository
+  made every scan print that file's lines as the keys it skips, and `status` said that a linked
+  `.gitignore` ignored `.env`, which git did not.
+- The `safe.directory` caution starts on its own line. It ran into the path at the end of git's
+  advice.
+- The CLI reference describes `verify` in a shallow clone as 0.2.0 does it: it reads the history
+  the clone holds and fails on a downgrade that history shows. It also describes the vault replay
+  check in `verify`, and the warning `rotate` gives when it re-signs a repeated vault.
+
 ## 0.2.0 - 2026-12-20
 
 Rollback protection now covers more ways to bring back an older roster or vault, and every

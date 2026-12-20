@@ -20,6 +20,15 @@ use assert_cmd::Command;
 use bitfort_core::{clock, Identity, Member, Project, Role, Roster, Vault};
 use tempfile::TempDir;
 
+/// Make a pipe (FIFO) at `path`. A read of it waits for a writer.
+pub fn mkfifo(path: &Path) {
+    let made = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
 /// `PATH` with `dir` first, so a program there runs in place of one later on `PATH`.
 pub fn path_with(dir: &Path) -> OsString {
     let mut dirs = vec![dir.to_path_buf()];
@@ -69,6 +78,29 @@ pub struct Fixture {
 /// A `bitfort` command rooted at `dir` with `id` supplied out-of-band as the identity.
 pub fn bf(dir: &Path, id: &Identity) -> Command {
     Command::from_std(raw_bf(dir, id))
+}
+
+/// `bitfort <args>` in `dir` with the identity variables set but empty and the keychain denied
+/// (`sandbox-exec`), so no identity loads and the owner's keychain item is never read.
+#[cfg(target_os = "macos")]
+pub fn without_identity(dir: &Path, args: &[&str]) -> assert_cmd::assert::Assert {
+    let home = std::env::var("HOME").unwrap();
+    let profile = format!(
+        r#"(version 1)(allow default)
+(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd")
+  (global-name "com.apple.securityd.xpc") (global-name "com.apple.secd"))
+(deny file-read* file-write* (subpath "{home}/Library/Keychains"))"#
+    );
+    Command::new("sandbox-exec")
+        .arg("-p")
+        .arg(&profile)
+        .arg(assert_cmd::cargo::cargo_bin("bitfort"))
+        .args(args)
+        .current_dir(dir)
+        .env("BITFORT_IDENTITY", "")
+        .env("BITFORT_SIGN_IDENTITY", "")
+        .env_remove("BITFORT_IDENTITY_FILE")
+        .assert()
 }
 
 /// The same command as [`bf`], as a plain [`std::process::Command`].

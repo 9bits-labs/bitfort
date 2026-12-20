@@ -601,6 +601,63 @@ fn a_committed_link_to_stdin_leaves_the_input_of_run_alone() {
 }
 
 #[test]
+fn a_vault_that_is_a_link_to_a_pipe_is_refused_without_reading_it() {
+    // Found while fixing the replay check for 0.2.1, older than it: a read follows a link, so a
+    // `vault.enc` committed as a link to a pipe (or to `/dev/zero`) made every command that reads
+    // the vault wait forever, for everyone who pulled it.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let outside = tempfile::tempdir().unwrap();
+    let pipe = outside.path().join("pipe");
+    mkfifo(&pipe);
+    let vault = vault_path(dir, ENV);
+    fs::remove_file(&vault).unwrap();
+    std::os::unix::fs::symlink(&pipe, &vault).unwrap();
+    git_commit_all(dir, "vault.enc is a link");
+
+    bf(dir, &f.id)
+        .args(["get", "API_KEY"])
+        .timeout(std::time::Duration::from_secs(30))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is a symbolic link"));
+}
+
+/// Found with the released 0.2.0: the replay check ran only on a vault it could decrypt, so
+/// `verify --strict` with no identity, a CI gate's usual state, or with one the vault is not
+/// addressed to, passed an older vault put back, and `status` said all was set. The version is
+/// the hash of the age file and needs no key.
+#[test]
+fn a_vault_put_back_is_refused_without_a_key_that_opens_it() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let leaked = commit_leaked_then_changed(dir, &f.id);
+    fs::write(vault_path(dir, ENV), &leaked).unwrap();
+    git_commit_all(dir, "put the leaked vault back");
+    let refused = |verify: assert_cmd::assert::Assert, status: assert_cmd::assert::Assert| {
+        verify
+            .failure()
+            .stderr(predicate::str::contains("repeats an older version"));
+        status
+            .success()
+            .stdout(predicate::str::contains("repeats an older version"))
+            .stdout(predicate::str::contains("all set").not());
+    };
+
+    let stranger = Identity::generate().unwrap();
+    refused(
+        bf(dir, &stranger).args(["verify", "--strict"]).assert(),
+        bf(dir, &stranger).arg("status").assert(),
+    );
+    // No identity at all, with the keychain denied so that no identity loads from it.
+    #[cfg(target_os = "macos")]
+    refused(
+        without_identity(dir, &["verify", "--strict"]),
+        without_identity(dir, &["status"]),
+    );
+}
+
+#[test]
 fn resolve_refuses_a_side_that_repeats_an_older_version() {
     // `resolve` re-signs the merge at the current version, so a side that repeats an older
     // version, merged, would be trusted by every later read: `get` would print the password

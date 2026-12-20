@@ -279,11 +279,14 @@ can provide.
   hide the full history above it. Every command that reads or writes an environment refuses while
   `.bitfort`, `environments` or the environment's folder is a symbolic link, holds a `.git`, or is a
   folder of another name that the disk opens by this one (by case, or by a Unicode fold such as `ſ`
-  for `s` on macOS), and while `keys.json`, `chain.json` or `vault.enc` is a file of such another
-  name: git records a write through a link where the link leads, a write into a submodule in that
-  repository, and a write to a folder or file named otherwise under that name, which a write keeps,
-  so a commit that put any of them in place left every later roster where the check may not read all
-  of the history. The index gets the same look: git folds ASCII case only, and macOS also opens
+  for `s` on macOS), and while `keys.json`, `chain.json` or `vault.enc` is a symbolic link or a file
+  of such another name: git records a write through a link where the link leads, a write into a
+  submodule in that repository, and a write to a folder or file named otherwise under that name,
+  which a write keeps, so a commit that put any of them in place left every later roster where the
+  check may not read all of the history. A signed file that is a link also holds no roster or vault
+  in history, where git stores the link, and a read follows it wherever it leads: committed as a
+  link to a pipe or to `/dev/zero`, it made every command that read the file hang. The index
+  gets the same look: git folds ASCII case only, and macOS also opens
   `environmentſ` or `keyſ.json` by the name with `s`, so a fresh clone of a commit that moved the
   files under such a spelling holds them under the exact names on disk and the other spelling in the
   index, and `git commit -a` then records each honest change under it. The ceiling reads those
@@ -459,7 +462,9 @@ sibling file means a vault without one is not representable.
 - **An older vault under the same roster version** verifies: it is authentic and written for the
   current roster. Git is the witness for it, as it is for `keys.json` (§4.3): a `vault.enc` that
   repeats a version that a later commit in HEAD's history replaced is refused by every read
-  and write, and `verify` and `status` report it. Only a commit that holds a version none of its
+  and write, and `verify` and `status` report it, with or without an identity: the version is
+  the hash of the age file inside the armor, which needs no key to read, so a CI gate with no
+  identity, or one with no seat, sees it too. Only a commit that holds a version none of its
   ancestors held counts as replacing a version, so a commit that put an older file back replaces
   nothing, and restoring the version it undid reads again. A `set` never writes the same version
   twice (each encryption is fresh), so ordinary use never repeats a version; a `git revert` of a
@@ -705,8 +710,8 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 
 | Command | Purpose |
 |---|---|
-| `bitfort status` | One-screen readout of the environment's security posture (roster, vault, git/gitignore state, plaintext `.env*` files in the project root) and the next step. Read path (see "Plaintext `.env` files in `status`" below). |
-| `bitfort init [--name <n>] [--no-agents-md]` | Create `.bitfort/`, generate initializer identity, pin anchor fingerprint, write `development` roster v1 + empty vault. Ensures `.env*` is gitignored. Writes the block for coding agents into `AGENTS.md` and an existing `CLAUDE.md` (§7.2) unless `--no-agents-md`. On a TTY it is a guided wizard (prompts name/first env, offers to import a discovered `.env` and to `git init`+commit); off a TTY it stays fully non-interactive with defaults. |
+| `bitfort status` | One-screen readout of the environment's security posture (roster, vault, git/gitignore state, plaintext `.env*` files in the project root) and the next step. The root `.gitignore` is read as git reads it: one that is a link is not followed, and ignores nothing. Read path (see "Plaintext `.env` files in `status`" below). |
+| `bitfort init [--name <n>] [--no-agents-md]` | Create `.bitfort/`, generate initializer identity, pin anchor fingerprint, write `development` roster v1 + empty vault. Ensures `.env*` is gitignored: a root `.gitignore` that is a link, or not a regular file, stops it, because git does not follow such a link and a read of a pipe would hang. Writes the block for coding agents into `AGENTS.md` and an existing `CLAUDE.md` (§7.2) unless `--no-agents-md`. On a TTY it is a guided wizard (prompts name/first env, offers to import a discovered `.env` and to `git init`+commit); off a TTY it stays fully non-interactive with defaults. |
 | `bitfort keygen [--name <n>]` | Generate a local identity if none exists (idempotent); print public keys / invite blob. `--name` is the display name embedded in the invite. |
 | `bitfort identity new [--name <n>] [--force]` | Mint a fresh identity for a machine with no keyring (CI, containers) and print both secrets plus its invite blob (§7.1); never touches the keyring. Refuses a terminal without `--force`. `--json` prints one object with the keys `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY` and `invite`; that form is not an identity file. |
 | `bitfort import <path> [--env <name>] [--from dotenvx] [--delete-source]` | Migrate an existing `.env` (or dotenv-format file) into the vault. The adoption on-ramp; advises deleting the source `.env` (or deletes it with `--delete-source`). A value that starts with `encrypted:` stops it: that is a file dotenvx encrypted, and the value is ciphertext. `--from dotenvx` reads such a file through `dotenvx get --format json --strict --overload`, so it stores the values `dotenvx run` gives the app (decrypted, `${VAR}` expanded, `$(...)` run), through a pipe and never a file. dotenvx runs each `$(...)` as it reads the file, even without the key, so a `$(` on any line stops the import before dotenvx starts (a line that starts with `#` too: inside a double-quoted value that spans lines, dotenvx reads it as part of the value): `status` suggests this import for a file that a cloned repository chooses. Ciphertext is base64 and holds none. A command inside an encrypted value runs when dotenvx holds its key, and dotenvx reads `.env.keys` beside the file, so a `.env.keys` that git tracks stops the import too: it came with the repository, which then chose both the command and its key. Every repository whose work tree holds the file's folder is asked, from its top, where git uses that `.git` and never a bare repository planted below it; tracked files and their folders are compared with the key file and its folder by identity, not by name, because a file system that ignores case puts a committed `app/.env.keys`, or a superproject's file, into the folder `App` of the file or of a submodule. Where a `.git` exists above the file and git cannot answer (a repository that another user owns), the import stops too. The file is named by its real folder and its own name, and the `$(` check, the key-file check and dotenvx all read that path (dotenvx resolves `..` as text); dotenvx runs in that folder, because with a `DOTENV_PRIVATE_KEY*` variable set it also reads `.env.keys` from its working folder. A file or a `.env.keys` that is a symbolic link stops the import: dotenvx would follow it on its own (one through `/proc/self/cwd` follows each process's working folder), and resolving the file here would move the key file to wherever the link points. A path that has a comma, ends in white space or is not UTF-8 stops it as well, because dotenvx 2.x splits `-f` at commas and trims each piece, and so would read files that no check read; and dotenvx does not get `DOTENV_CONVENTION` or `DOTENV_CONFIG_CONVENTION`, which make dotenvx 2.x also read `.env.local` and the like. A key file that git does not track may still not be the user's: a tool such as a package manager can write one, and the repository decides what git ignores, so nothing in git tells the two apart. So `import` shows the key file's path and asks whether it is the user's before dotenvx starts; off a terminal it needs `--yes`. A failed `dotenvx` run or a value still encrypted stops it, and the `dotenvx` child does not get the identity variables. Both forms skip `DOTENV_PUBLIC_KEY*`, dotenvx's public key, and stop on a `DOTENV_PRIVATE_KEY*` name, which means the file is `.env.keys`. |
@@ -815,7 +820,11 @@ purpose:
   value that is config rather than a secret. A line that is not an environment variable name is
   an error, since it is probably a key the user meant to name; the error gives the line number
   and withholds the line, which may be a pasted `.env` line. The file is tracked, so whoever
-  edits it decides what is not looked for, and every scan prints the keys it lists.
+  edits it decides what is not looked for, and every scan prints the keys it lists. Only a
+  regular file of up to 64 KiB is read, and a link there is refused, because git stores the link
+  and not the list: committed as a link to a pipe, it made every scan, and so every commit through
+  the hook, hang, and as a link to a file outside the repository, every scan printed that file's
+  lines as the keys it skips.
 - A transformed copy of a value: base64, URL encoding, a value split across two string
   literals. The match is on exact bytes, and the public docs say so.
 

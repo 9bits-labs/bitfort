@@ -10,9 +10,11 @@
 //! weaker check, it is no check. So the three states are distinguished by
 //! [`repo_state`] and never collapsed:
 //!
-//! - [`RepoState::Outside`]: no repository, or no commits yet. The ceiling is unavailable
-//!   and the caller reports that (`--strict` refuses). A `.git` that git will not read is an
-//!   error, never this state (see [`repo_root`]).
+//! - [`RepoState::Outside`]: no repository. The ceiling is unavailable and the caller reports
+//!   that (`--strict` refuses). A `.git` that git will not read is an error, never this state
+//!   (see [`repo_root`]).
+//! - [`RepoState::NoCommits`]: a repository with no commits yet. No history holds a roster, so
+//!   the caller reports the roster as never committed (`--strict` refuses).
 //! - [`RepoState::Shallow`]: a work tree whose history is truncated, the `actions/checkout`
 //!   default. What the history holds is read, with `git rev-list` and `git diff-tree`, and a
 //!   downgrade it shows is refused. A roster newer than the cut can hide, so a roster that
@@ -74,8 +76,10 @@ const KEPT_GIT_VARS: &[&str] = &[
 /// Whether Git can serve as the anti-rollback witness here. See the module docs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoState {
-    /// Not inside a git work tree, or the repository has no commits yet.
+    /// Not inside a git work tree.
     Outside,
+    /// A work tree whose repository has no commits yet.
+    NoCommits,
     /// A work tree with truncated history (`git clone --depth`), its root, and the commits its
     /// history is read from. A downgrade the history it holds shows is refused; a roster past the
     /// cut can hide a newer one, so a pass is reported as not enforced.
@@ -90,7 +94,7 @@ impl RepoState {
     pub fn tips(&self) -> Option<&Tips> {
         match self {
             Self::Full { tips, .. } | Self::Shallow { tips, .. } => Some(tips),
-            Self::Outside => None,
+            Self::Outside | Self::NoCommits => None,
         }
     }
 }
@@ -254,8 +258,9 @@ pub fn locate(dir: &Path) -> Result<Option<(PathBuf, bool)>> {
             // it gives the same advice for a `.git` that someone else put in a folder above the
             // project, such as `/tmp/.git`. Git runs commands that a repository's config names
             // (`core.fsmonitor`), so trusting that one lets its owner run commands as the user.
+            // On a line of its own: git's advice ends with the path, which the caution ran into.
             let caution = if why.contains("safe.directory") {
-                " Add that exception only for a repository that you or your CI created: git runs \
+                "\nAdd that exception only for a repository that you or your CI created: git runs \
                  commands that a repository's config names, so trusting one that another user \
                  owns lets that user run commands as you."
             } else {
@@ -304,9 +309,8 @@ pub fn state_at(located: Option<(PathBuf, bool)>) -> Result<RepoState> {
     let Some((root, shallow)) = located else {
         return Ok(RepoState::Outside);
     };
-    // A repo with no commits yet has no history to witness anything.
     Ok(match history_refs(&root)? {
-        None => RepoState::Outside,
+        None => RepoState::NoCommits,
         Some(tips) if shallow => RepoState::Shallow { root, tips },
         Some(tips) => RepoState::Full { root, tips },
     })
@@ -2467,7 +2471,7 @@ mod tests {
     }
 
     #[test]
-    fn repo_state_distinguishes_outside_full_and_shallow() {
+    fn repo_state_distinguishes_outside_no_commits_full_and_shallow() {
         // Shallow is the `actions/checkout` default. Its history ends at the cut, so a ceiling
         // read from it can equal whatever version the tip carries - including one an attacker
         // just committed. It is never reported as enforceable.
@@ -2479,7 +2483,7 @@ mod tests {
         init_at(&src);
         assert_eq!(
             repo_state(&src).unwrap(),
-            RepoState::Outside,
+            RepoState::NoCommits,
             "a repo with no commits witnesses nothing"
         );
 

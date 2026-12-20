@@ -11,7 +11,7 @@ use std::time::Duration;
 use bitfort_core::Identity;
 use common::{
     bf, exit_within, fake_program, git, git_command, git_commit_all, init_git_project,
-    init_project, invite_for, open_pty, path_with, project, raw_bf, read_until, real_git,
+    init_project, invite_for, mkfifo, open_pty, path_with, project, raw_bf, read_until, real_git,
 };
 use predicates::prelude::*;
 
@@ -394,11 +394,7 @@ fn init_with_no_agents_md_writes_no_agent_file() {
 fn init_does_not_wait_on_a_claude_md_that_is_a_fifo() {
     let id = Identity::generate().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let fifo = std::process::Command::new("mkfifo")
-        .arg(dir.path().join("CLAUDE.md"))
-        .status()
-        .unwrap();
-    assert!(fifo.success());
+    mkfifo(&dir.path().join("CLAUDE.md"));
     bf(dir.path(), &id)
         .args(["init", "--name", "ada"])
         .timeout(Duration::from_secs(10))

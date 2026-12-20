@@ -223,15 +223,62 @@ fn the_safe_directory_advice_says_to_trust_only_a_repository_you_created() {
             real_git().display()
         ),
     );
-    bf(f.dir.path(), &f.id)
+    let out = bf(f.dir.path(), &f.id)
         .env("PATH", path_with(bin.path()))
         .args(["get", "API_KEY"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("safe.directory"))
-        .stderr(predicate::str::contains(
-            "only for a repository that you or your CI created",
-        ));
+        .get_output()
+        .stderr
+        .clone();
+    // On a line of its own: git's advice ends with the path, which the caution ran into.
+    let stderr = String::from_utf8(out).unwrap();
+    assert!(
+        stderr.lines().any(|line| line
+            .trim_start()
+            .starts_with("Add that exception only for a repository that you or your CI created")),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn status_in_a_repository_with_no_commits_says_to_commit() {
+    // Found with the released 0.2.0: in a repository with no commits yet, `status` said "not a
+    // git repository" and to run `git init`. What is missing is the commit.
+    let f = init_project();
+    git(f.dir.path(), &["init", "-q"]);
+    bf(f.dir.path(), &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("never been committed"))
+        .stdout(predicate::str::contains("not a git repo").not());
+}
+
+#[test]
+fn a_repository_with_no_commits_still_opens_the_vault() {
+    // Found in review for 0.2.1: the replay check has no history to read in a repository with no
+    // commits, so nothing there was replaced. An error in place of that answer made `run`,
+    // `verify` and `status` fail there, and only a hook test noticed.
+    let f = init_project();
+    let dir = f.dir.path();
+    git(dir, &["init", "-q"]);
+    bf(dir, &f.id)
+        .args(["set", "API_KEY=sk_live_value"])
+        .assert()
+        .success();
+    bf(dir, &f.id)
+        .args(["run", "--", "printenv", "API_KEY"])
+        .assert()
+        .success()
+        .stdout("sk_live_value\n");
+    bf(dir, &f.id).arg("verify").assert().success();
+    bf(dir, &f.id)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("unreadable").not());
 }
 
 #[test]
@@ -349,25 +396,7 @@ fn status_names_a_failing_identity_source() {
 #[test]
 fn an_unreachable_keyring_is_not_reported_as_no_identity() {
     let f = init_git_project();
-    let home = std::env::var("HOME").unwrap();
-    let profile = format!(
-        r#"(version 1)(allow default)
-(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd")
-  (global-name "com.apple.securityd.xpc") (global-name "com.apple.secd"))
-(deny file-read* file-write* (subpath "{home}/Library/Keychains"))"#
-    );
-    let run = |args: &[&str]| {
-        assert_cmd::Command::new("sandbox-exec")
-            .arg("-p")
-            .arg(&profile)
-            .arg(assert_cmd::cargo::cargo_bin("bitfort"))
-            .args(args)
-            .current_dir(f.dir.path())
-            .env("BITFORT_IDENTITY", "")
-            .env("BITFORT_SIGN_IDENTITY", "")
-            .env_remove("BITFORT_IDENTITY_FILE")
-            .assert()
-    };
+    let run = |args: &[&str]| without_identity(f.dir.path(), args);
     let empty = "these are empty: BITFORT_IDENTITY, BITFORT_SIGN_IDENTITY)";
     run(&["status"])
         .success()
@@ -386,6 +415,26 @@ fn an_unreachable_keyring_is_not_reported_as_no_identity() {
         .stderr(predicate::str::contains(empty))
         .stderr(predicate::str::contains("no identity available").not())
         .stderr(predicate::str::contains("keygen").not());
+}
+
+/// Found in review for 0.2.1, older than it: git does not follow a `.gitignore` that is a link,
+/// and `status` did. Committed as a link to a pipe, it made `status` wait forever.
+#[test]
+fn a_gitignore_that_links_to_a_pipe_is_not_followed() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let outside = tempfile::tempdir().unwrap();
+    let pipe = outside.path().join("pipe");
+    mkfifo(&pipe);
+    std::fs::remove_file(dir.join(".gitignore")).unwrap();
+    std::os::unix::fs::symlink(&pipe, dir.join(".gitignore")).unwrap();
+
+    bf(dir, &f.id)
+        .arg("status")
+        .timeout(std::time::Duration::from_secs(30))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("not gitignored"));
 }
 
 #[test]

@@ -287,12 +287,15 @@ A merge with no conflict does not run the pre-commit hook at all.
 
 Write a Git pre-commit hook that runs `bitfort scan --staged`. The hook runs the `bitfort` binary
 that installed it, so an older `bitfort` on `PATH` cannot take its place. If that binary is gone,
-the hook runs `bitfort` from `PATH`. If it finds neither, it stops the commit and says why.
+the hook runs the first `bitfort` in an absolute `PATH` entry. It skips a relative entry, such as
+`node_modules/.bin` or `.`, because Git runs the hook at the top of the repository, where such an
+entry is a folder of the repository. If it finds neither, it stops the commit and says why.
 
 When a pre-commit hook already exists, or a hook manager such as husky sets `core.hooksPath`,
 `hook install` changes nothing. It prints the line to add to that hook. When an earlier
 `bitfort hook install` wrote the hook and its script is now different, `hook install` says so and
-asks you to delete the hook first. `git commit --no-verify` skips the hook.
+asks you to delete the hook first. Replace a hook that bitfort 0.2.2 or earlier wrote this way: it
+can run a `bitfort` from a relative `PATH` entry. `git commit --no-verify` skips the hook.
 
 ## Trust
 

@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::Path;
 use std::process::Output;
@@ -444,10 +444,13 @@ fn path_with_bitfort() -> OsString {
 
 /// `git commit <args>` in `dir`, with the identity and `PATH` the hook's `bitfort` needs.
 fn commit(dir: &Path, id: &Identity, args: &[&str]) -> Output {
+    commit_with_path(dir, id, path_with_bitfort(), args)
+}
+
+/// [`commit`] with `path` as the `PATH`.
+fn commit_with_path(dir: &Path, id: &Identity, path: impl AsRef<OsStr>, args: &[&str]) -> Output {
     let mut cmd = git_command(dir);
-    cmd.args(["commit", "-q"])
-        .args(args)
-        .env("PATH", path_with_bitfort());
+    cmd.args(["commit", "-q"]).args(args).env("PATH", path);
     identity_env(&mut cmd, id).output().unwrap()
 }
 
@@ -527,7 +530,7 @@ fn the_hook_of_a_project_below_the_root_runs_from_the_root() {
     assert!(out.status.success(), "{}", text(&out));
     let script = fs::read_to_string(repo.path().join(".git/hooks/pre-commit")).unwrap();
     assert!(
-        script.contains("exec bitfort scan --staged --dir 'app'"),
+        script.contains("exec \"$dir/bitfort\" scan --staged --dir 'app'"),
         "{script}"
     );
 
@@ -546,10 +549,7 @@ fn the_hook_runs_the_installing_binary_when_bitfort_is_not_on_path() {
     let before = head(f.dir.path());
     stage(f.dir.path(), "leak.txt", VALUE);
 
-    let mut cmd = git_command(f.dir.path());
-    cmd.args(["commit", "-q", "-m", "leak"])
-        .env("PATH", "/usr/bin:/bin");
-    let out = identity_env(&mut cmd, &f.id).output().unwrap();
+    let out = commit_with_path(f.dir.path(), &f.id, "/usr/bin:/bin", &["-m", "leak"]);
     assert!(!out.status.success(), "the commit went through");
     assert!(text(&out).contains("leak.txt:1"), "{}", text(&out));
     assert_eq!(head(f.dir.path()), before);
@@ -569,10 +569,8 @@ fn the_hook_prefers_the_installing_binary_to_an_older_one_on_path() {
     );
     stage(f.dir.path(), "leak.txt", VALUE);
 
-    let mut cmd = git_command(f.dir.path());
-    cmd.args(["commit", "-q", "-m", "leak"])
-        .env("PATH", format!("{}:/usr/bin:/bin", old.path().display()));
-    let out = identity_env(&mut cmd, &f.id).output().unwrap();
+    let path = format!("{}:/usr/bin:/bin", old.path().display());
+    let out = commit_with_path(f.dir.path(), &f.id, path, &["-m", "leak"]);
     assert!(!out.status.success(), "the commit went through");
     assert!(text(&out).contains("leak.txt:1"), "{}", text(&out));
     assert!(!text(&out).contains("old bitfort"), "{}", text(&out));
@@ -609,10 +607,58 @@ fn the_hook_refuses_and_explains_when_no_bitfort_is_found() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(
-        text(&out).contains("bitfort is not at /nonexistent/bitfort, and not on PATH"),
+        text(&out)
+            .contains("bitfort is not at /nonexistent/bitfort, and in no absolute PATH entry"),
         "{}",
         text(&out)
     );
+}
+
+/// Regression: with the install path gone, the hook ran the first `bitfort` on PATH. Git runs
+/// the hook at the top of the work tree, so a relative entry such as `tools`, or an empty one,
+/// ran a `bitfort` that the repository holds, and the commit went through (reproduced on 0.2.2).
+/// Only an absolute entry counts now.
+#[test]
+fn the_hook_runs_no_bitfort_from_a_relative_path_entry() {
+    let f = project_with_secret();
+    install(f.dir.path(), &f.id);
+    let hook = f.dir.path().join(".git/hooks/pre-commit");
+    let installed = assert_cmd::cargo::cargo_bin("bitfort");
+    let script = fs::read_to_string(&hook).unwrap();
+    fs::write(
+        &hook,
+        script.replace(installed.to_str().unwrap(), "/nonexistent/bitfort"),
+    )
+    .unwrap();
+    let fake = "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\nexit 0\n";
+    let tools = f.dir.path().join("tools");
+    fs::create_dir(&tools).unwrap();
+    fake_program(&tools, "bitfort", fake);
+    fake_program(f.dir.path(), "bitfort", fake);
+    let before = head(f.dir.path());
+    stage(f.dir.path(), "leak.txt", VALUE);
+
+    for path in ["tools:/usr/bin:/bin", ":/usr/bin:/bin"] {
+        let out = commit_with_path(f.dir.path(), &f.id, path, &["-m", "leak"]);
+        assert!(!out.status.success(), "the commit went through ({path})");
+        assert!(
+            text(&out).contains("and in no absolute PATH entry"),
+            "{}",
+            text(&out)
+        );
+    }
+    // A `bitfort` in an absolute entry after a relative one runs, and finds the value.
+    let path = format!(
+        "tools:{}:/usr/bin:/bin",
+        installed.parent().unwrap().display()
+    );
+    let out = commit_with_path(f.dir.path(), &f.id, path, &["-m", "leak"]);
+    assert!(!out.status.success(), "the commit went through");
+    assert!(text(&out).contains("leak.txt:1"), "{}", text(&out));
+
+    assert_eq!(head(f.dir.path()), before);
+    assert!(!tools.join("ran").exists());
+    assert!(!f.dir.path().join("ran").exists());
 }
 
 #[test]

@@ -1574,10 +1574,12 @@ pub fn hook_install(ui: &Ui, start: Option<&Path>) -> Result<()> {
         dotenv::shell_quote(&mut args, &dir);
     }
     // The hook runs the binary that installed it while that binary is there: an older bitfort
-    // earlier on PATH, with no `scan`, would refuse every commit. A Homebrew upgrade keeps
-    // /opt/homebrew/bin/bitfort, and a path that is gone falls back to PATH (a git GUI started
-    // from the macOS Dock often has no Homebrew directory on it). With neither, the hook still
-    // refuses the commit.
+    // earlier on PATH, with no `scan`, would refuse every commit, and a git GUI started from the
+    // macOS Dock often has no Homebrew directory on PATH. A Homebrew upgrade keeps
+    // /opt/homebrew/bin/bitfort on macOS, but on Linux the path is the versioned one that an
+    // upgrade removes, so a path that is gone falls back to PATH. Only an absolute entry counts:
+    // git runs the hook at the top of the work tree, where a relative entry is a folder of the
+    // repository ([`search_path`]). With neither, the hook still refuses the commit.
     let exe = std::env::current_exe().context("cannot find the path of this bitfort binary")?;
     let mut installed = String::new();
     dotenv::shell_quote(
@@ -1588,9 +1590,12 @@ pub fn hook_install(ui: &Ui, start: Option<&Path>) -> Result<()> {
     let script = format!(
         "#!/bin/sh\n{HOOK_MARKER}: refuse a commit whose staged files hold a vault value.\n\
          if [ -x {installed} ]; then\n  exec {installed}{args}\nfi\n\
-         if command -v bitfort >/dev/null 2>&1; then\n  exec bitfort{args}\nfi\n\
-         echo \"bitfort is not at \"{installed}\", and not on PATH; install it, or run \
-         'bitfort hook install' again\" >&2\nexit 1\n"
+         # A relative PATH entry is a folder of this repository: only absolute ones count.\n\
+         IFS=:\nset -f\nfor dir in $PATH; do\n  case $dir in\n    \
+         /*) [ -f \"$dir/bitfort\" ] && [ -x \"$dir/bitfort\" ] && exec \"$dir/bitfort\"{args} ;;\n  \
+         esac\ndone\n\
+         echo \"bitfort is not at \"{installed}\", and in no absolute PATH entry; install it, \
+         or run 'bitfort hook install' again\" >&2\nexit 1\n"
     );
     let command = format!("bitfort{args}");
     let elsewhere = match project.install_pre_commit_hook(&script, HOOK_MARKER)? {

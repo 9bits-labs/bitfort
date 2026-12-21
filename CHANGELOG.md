@@ -17,6 +17,12 @@ into that version's GitHub release notes.
   When `init` makes its first commit on a terminal and a pre-commit hook runs `bitfort scan
   --staged`, that hook now needs the OS keyring: with the variables alone the commit fails, and
   `init` prints the `git commit` line to run yourself.
+- The pre-commit hook that `bitfort hook install` writes no longer runs a `bitfort` from a
+  relative `PATH` entry when the binary that installed it is gone. Git runs the hook at the top of
+  the repository, so an entry such as `node_modules/.bin` or `.` ran a `bitfort` that the
+  repository held, and the commit went through unscanned. The hook now looks in the absolute
+  entries only. A hook from an earlier version keeps the old fallback: run `bitfort hook install`,
+  then the `rm` and `hook install` line it prints, to replace it.
 
 ## 0.2.2 - 2026-12-21
 

@@ -4,7 +4,7 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
-## Unreleased
+## 0.2.3 - 2026-12-21
 
 - `verify` gives the way out for a `keys.json` with Git conflict markers, as the other commands
   do: it says that two membership changes met, gives the steps of the rebase, and names the

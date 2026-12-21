@@ -48,7 +48,7 @@ GitHub Actions with a build attestation. The macOS binaries are signed with the 
 Developer ID and notarized by Apple. Download one and check the attestation before you run it:
 
 ```bash
-TAG=v0.2.2                                   # the release you want
+TAG=v0.2.3                                   # the release you want
 ARCHIVE=bitfort-aarch64-apple-darwin.tar.xz  # or bitfort-x86_64-apple-darwin.tar.xz,
                                              # bitfort-x86_64-unknown-linux-musl.tar.xz,
                                              # bitfort-aarch64-unknown-linux-musl.tar.xz

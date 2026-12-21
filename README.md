@@ -91,6 +91,10 @@ the on-disk format, never against the crates.
   for anyone writing a compatible implementation.
 - [`docs/cli.mdx`](docs/cli.mdx) is the command reference, pinned to the binary by a test that
   fails the build when the two drift.
+- [`docs/threat-model.mdx`](docs/threat-model.mdx),
+  [`docs/troubleshooting.mdx`](docs/troubleshooting.mdx), [`docs/ci.mdx`](docs/ci.mdx) and
+  [`docs/cloud-agents.mdx`](docs/cloud-agents.mdx) are the user pages: what BitFort defends,
+  what an error means, and how to run it in CI and for a cloud coding agent.
 
 ## Contributing
 

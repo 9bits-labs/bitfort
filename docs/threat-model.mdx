@@ -1,0 +1,111 @@
+---
+title: Threat model
+description: What BitFort defends against, what it defends partially, and what it does not defend at all.
+---
+
+This page lists the threats BitFort defends against, defends against in part, and does not defend
+against. Read [Not defended](#not-defended) before you rely on BitFort.
+
+## Defended
+
+| Threat | How |
+|---|---|
+| Reading `vault.enc` from the repository or from Git history | It is ciphertext. Only a listed recipient's private key opens it. |
+| Copying `vault.enc` now and decrypting it later with a quantum computer | Every clone keeps a copy, so the vault is encrypted to post-quantum keys: ML-KEM-768 combined with X25519. It stays closed unless both are broken. |
+| A tool or a person scraping a plain-text `.env` at rest | No such file exists in the tree. `.env*` stays ignored by Git. |
+| Someone with write access adding their own key to the roster, to receive the next update | The roster is signed by a maintainer. An unsigned change is rejected before anything is encrypted. |
+| Someone with write access replacing `vault.enc` with their own values | The payload is signed inside the ciphertext. Every read verifies it against the roster and refuses a vault no member wrote. |
+| Replaying a valid vault from another environment or another project | The signed payload names the project and the environment. Both are checked on decrypt. |
+| Reverting `keys.json` to an older signed roster, to re-add a removed member | `roster_version` must be at least the highest ever committed, so downgrades are rejected. This check needs the full Git history of the roster. [Defended partially](#defended-partially) lists when that history is missing. |
+| A dev-environment member reading production secrets | Each environment has its own roster and vault. Production is encrypted only to its own members. |
+| A secret name that is really a shell command, run under `eval "$(bitfort export --format shell)"` | Every name entering a vault must be a valid environment variable name. Both exporters refuse to render one that is not. |
+| A removed developer reading future secrets | `bitfort member rm` re-encrypts the vault without their key as part of the removal. |
+| A commit that replaces a file BitFort reads with a symbolic link, to make commands hang or to read a file outside the repository | Every command that reads `keys.json`, `chain.json` or `vault.enc` refuses one that is a link. `scan`, `status` and `run --redact` refuse a `.bitfort/scan-ignore` that is a link or not a regular file. A root `.gitignore` that is a link is read as Git reads it: not followed. |
+
+## Defended partially
+
+Each of these leaves part of the risk open. The right-hand column says which part.
+
+| Threat | The limit |
+|---|---|
+| Restoring an older, validly signed `vault.enc` to bring back a superseded value | Git history is the witness. Every read and write refuses a `vault.enc` that a later commit replaced in the history of the checked-out commit, and names the commit that holds the newer vault. A vault signed for an older roster version is refused too, which covers a replay across a `member rm`. The check against later commits reads only the encrypted file and the Git history, so `verify --strict` with no identity, as in a CI gate, finds such a vault as well. Three cases are not detected. Anyone who holds a decryption key, a read-only agent included, can decrypt an older vault and encrypt it again, which makes ciphertext that no commit holds. A vault that existed only on another branch is not seen. A commit that moves or renames the project folder starts the vault's history again at the new path, so an older vault put back in that commit passes. |
+| A roster member re-encrypting the vault to an extra key of their own | Reads check that the number of recipient stanzas matches the number of members. Only the size of the audience is checkable, because a stanza does not name its recipient. A member who can read the values can pass them on by other means. |
+| A member putting `PATH`, `LD_PRELOAD` or `NODE_OPTIONS` in the vault, to run code inside every teammate's `bitfort run` | No command writes such a name, and `run` and `export` refuse to turn one into an environment. This bounds the damage. It does not sandbox the child, because an interpreter has other hooks. |
+| A deleted secret returning through an ordinary merge | `resolve` does a three-way merge against the common ancestor, so an accidental merge does not bring back a deleted secret. A person who can push still chooses where their branch starts. If it starts before the secret existed, their side looks like it adds the secret. `resolve` names every secret a merge adds, changes or removes, and warns when it has no ancestor. |
+| Rollback detection without a full git history | The roster still verifies from `chain.json`. The checks against an older roster and an older vault read the Git history. There is none outside a repository or before `.bitfort` is committed. A shallow clone holds only the newest commits: an older roster can pass there, and the vault check does not run. BitFort reports each case, and `verify --strict` fails on it. Set `fetch-depth: 0` in CI, and commit `.bitfort`. A `.git` that Git refuses to read, for example one that another user owns, does not count as no repository: BitFort stops and prints Git's reason. |
+| A value carrying terminal escape sequences | `dotenv` and `json` escape every control character. `shell` cannot, because its output is evaluated. For `shell`, the protection is that `export` does not write to a terminal unless you pass `--force`. |
+| Theft of a developer's private key | Keys live in the operating system keyring. BitFort inherits the protections the operating system provides and adds none of its own. |
+| An AI coding agent reading the secrets of the project it works on | An agent that only reads files finds ciphertext, in the tree and in Git history. An agent that can run commands runs as you, with your keyring, so it can decrypt whatever you can. See [AI coding agents](#ai-coding-agents). |
+| Compromise of the CI identity in the CI secret store | Whoever holds it can decrypt the vault. Treat it as a dedicated, least-privileged, rotatable member. With BitFort, the CI secret store holds one key you can rotate in place of N secrets. You must still trust the CI platform. |
+
+## Not defended
+
+These are out of scope, and no later version will defend them.
+
+| Threat | Why |
+|---|---|
+| Reading secrets from the running child process, its memory, or `/proc/<pid>/environ` | Secrets are plain text at run time by design. The child process needs them in that form. |
+| A removed developer decrypting secrets already in Git history | Ciphertext in history is permanent. The fix is to change the credential at its source. See [Rotation and revocation](/docs/rotation). |
+
+## AI coding agents
+
+An AI coding agent works inside your repository. It reads your files, and it can usually run
+commands in your shell. BitFort protects against the first kind of access only.
+
+**What an agent cannot get.** There is no plain-text `.env` for an agent to read, index, or send
+to a model. `vault.enc` is ciphertext, in the working tree and in every commit, so an agent that
+reads files or clones the repository gets no live credential. This is the common case, and
+it is the reason the agent is listed on the front page.
+
+**What an agent can still get.** An agent that can run commands runs as you. Your key is in the
+operating system keyring, so `bitfort export` and `bitfort get` give the agent the same plain text
+that they give you. Both print a warning on standard error. Neither asks for confirmation, and
+neither can tell an agent from the developer who installed it.
+
+If you start the agent itself under `bitfort run`, you give it the same access on purpose. It
+receives every secret of that environment in its own process environment, which is what `run`
+is for. `run` does remove `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY` and
+`BITFORT_IDENTITY_FILE` from the child, so a child cannot decrypt a different revision of the
+vault. It keeps the values it already received.
+
+There is no per-command policy today. You cannot allow an agent `bitfort list` and refuse it
+`bitfort get`.
+
+**What to do about it.**
+
+- Do not start an agent with `bitfort run` unless the agent has to reach the real service.
+  Start the application that way instead, and leave the agent outside.
+- Give agent work its own environment. `bitfort env add sandbox` gets a separate roster and a
+  separate vault, so `--env sandbox` can hold test credentials, and the agent gets no access to
+  `production`.
+- Give a cloud agent its own key, for an environment that holds test credentials only. See
+  [Cloud coding agents](/docs/cloud-agents).
+- Use `bitfort list` when the agent only needs the names. It never prints a value.
+- Treat any secret an agent could read as disclosed to whatever that agent talks to, and change
+  it at its source. See [Rotation and revocation](/docs/rotation).
+
+## Check the anchor on a fresh clone
+
+A fresh clone has no earlier state, so it accepts whatever roster version 1 it finds. Someone who
+rewrote the history could have supplied their own. Signatures cannot prevent this. The only way to
+find it is to compare the trust anchor with a value published outside the repository.
+
+```bash
+bitfort anchor
+```
+
+Publish that value. Ask every new contributor to run `bitfort verify` and compare it. This is
+the only check a person must do, and BitFort does not do it for you.
+
+## The cryptography
+
+Encryption is [age](https://age-encryption.org) with its post-quantum recipient type: for each
+recipient, a key encapsulation that combines ML-KEM-768 with X25519 (X-Wing, through HPKE) wraps
+a ChaCha20-Poly1305 file key. The vault stays closed unless both halves are broken, so a copy
+taken from Git today stays closed to a later quantum computer for as long as ML-KEM-768 is not
+broken.
+
+Signatures are Ed25519. A copy taken today does not put them at risk, because a quantum computer
+could forge a signature only once it exists. Post-quantum signatures can therefore come later,
+before such a computer exists. Signing bytes are RFC 8785 JCS with a per-payload domain tag, so
+a signature covers exactly one canonical serialization.

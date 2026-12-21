@@ -1,0 +1,200 @@
+---
+title: CI and headless use
+description: Run BitFort on a machine with no keyring, using one rotatable key.
+---
+
+`bitfort run` behaves the same on a laptop and on a build runner. The only difference is where
+the private identity comes from.
+
+BitFort has no separate integration for each platform. The steps below work the same on GitHub
+Actions, GitLab, CircleCI, Fly, Railway and a self-hosted runner. A cloud coding agent uses them
+too: see [Cloud coding agents](/docs/cloud-agents).
+
+## Where the identity comes from
+
+BitFort resolves the private identity in this order:
+
+1. `BITFORT_IDENTITY`, the decryption key, and `BITFORT_SIGN_IDENTITY`, the signing key, when
+   the job must write. BitFort uses this pair first whenever `BITFORT_IDENTITY` is set. This
+   pair is the path for a headless machine.
+2. `BITFORT_IDENTITY_FILE`, a path to a file holding the same values, for mounted secrets.
+3. The operating system keyring, which is the default on a developer machine.
+
+> [!NOTE]
+> A job that only reads secrets needs `BITFORT_IDENTITY` alone. Without
+> `BITFORT_SIGN_IDENTITY` the identity is read-only: `run`, `get`, `list`, `export`, `status`
+> and `verify` work, and a command that writes stops with
+> `this identity can read but not write`. Give a job the signing key only when it must change
+> secrets.
+
+`BITFORT_SIGN_IDENTITY` on its own is an error: `bitfort run` fails with
+`BITFORT_IDENTITY must be set when BITFORT_SIGN_IDENTITY is set`. A `verify --strict` step fails
+too, because `--strict` refuses an identity that is set but does not load. Without `--strict`,
+`verify` only reports the vault as locked and exits 0.
+
+A job that holds the signing key still must not change the roster. Add the CI identity as a
+member, not as a maintainer, so its signing key cannot sign a roster change.
+
+## Set up a CI identity
+
+> [!NOTE]
+> Give CI its own identity: a normal roster member with its own key pair, not a copy of a
+> person's key. Then you can remove CI from the roster without removing a person.
+
+1. On a trusted machine, create the CI identity and write it to a file:
+
+   ```bash
+   (umask 077; bitfort identity new --name ci > ~/ci.key)
+   ```
+
+   Write it outside the repository, as above: `.gitignore` covers only `.env*`. `umask 077`
+   gives a new file mode 600, which the identity-file loader requires.
+
+   `keygen` is not the command for this. It is idempotent, so on a machine that already holds
+   an identity it reuses that one, and it never shows a secret.
+
+2. A maintainer adds it, using the `bfinvite1:` blob from that file, then commits:
+
+   ```bash
+   bitfort member add bfinvite1:... --name ci
+   ```
+
+3. Copy `BITFORT_IDENTITY` out of `~/ci.key` into the CI platform's secret store. Copy
+   `BITFORT_SIGN_IDENTITY` too only if a job must change secrets. Then delete `~/ci.key`.
+
+4. Prefix your build or deploy step with `bitfort run --`.
+
+## GitHub Actions
+
+```yaml
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # `bitfort verify --strict` needs the full history. A shallow clone does not
+          # hold the older rosters and vaults that the rollback checks compare against.
+          fetch-depth: 0
+
+      - name: Install bitfort
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v0.2.1
+          ARCHIVE: bitfort-x86_64-unknown-linux-musl.tar.xz
+        run: |
+          cd "$RUNNER_TEMP"
+          gh release download "$TAG" -R 9bits-labs/bitfort -p "$ARCHIVE"
+          gh attestation verify "$ARCHIVE" --repo 9bits-labs/bitfort \
+            --signer-workflow 9bits-labs/bitfort/.github/workflows/release.yml \
+            --source-ref "refs/tags/$TAG"
+          tar -xJf "$ARCHIVE"
+          echo "$RUNNER_TEMP/${ARCHIVE%.tar.xz}" >> "$GITHUB_PATH"
+
+      - run: bitfort verify --strict
+
+      - run: bitfort run -- npm run build
+        env:
+          BITFORT_IDENTITY: ${{ secrets.BITFORT_IDENTITY }}
+```
+
+The build only reads secrets, so it gets `BITFORT_IDENTITY` alone.
+
+The install step downloads the static Linux binary from a GitHub release and checks its build
+attestation before anything runs it. `gh attestation verify` looks the file up by its SHA-256,
+so a changed file fails. `--signer-workflow` and `--source-ref` refuse a file that another
+workflow or another tag built. `gh` is preinstalled on `ubuntu-latest`, and the job's own token
+is enough. Set `TAG` to the release you want; the
+[releases page](https://github.com/9bits-labs/bitfort/releases) lists them. On an Arm runner,
+use `bitfort-aarch64-unknown-linux-musl.tar.xz`.
+
+On a platform without `gh`, download the archive and its `.sha256` file from the same release
+and run `sha256sum -c` on the `.sha256` file. That only catches a damaged download, because the
+checksum comes from the same release as the archive.
+
+> [!WARNING]
+> `verify --strict` checks the **roster** with no identity, which is what catches a hand-edited
+> `keys.json`. It also fails on an older `vault.enc` put back, because that check reads only the
+> encrypted file and the Git history. With no identity it cannot check the **vault** signature,
+> because opening the vault needs a key: it reports `vault: locked` and still exits 0. To make
+> the gate cover a forged `vault.enc` as well, give the verify step the same identity as the
+> build step.
+
+> [!WARNING]
+> `actions/checkout` defaults to `fetch-depth: 1`. In a shallow clone the roster still verifies
+> from `chain.json`, but BitFort cannot see the full history, so it cannot rule out an older
+> roster or an older vault. BitFort reports that, and `verify --strict` fails.
+
+## A job that runs as another user
+
+Git refuses to read a repository that another user owns. If a step runs `bitfort` as another
+user than the one that owns the checkout, for example as root in a container, `bitfort` stops
+with `git will not read the repository at ...` and Git's `detected dubious ownership` message.
+BitFort needs the Git history for its rollback checks, so it does not go on without it. A job
+that checks out and runs `bitfort` as the same user, as in the example above, is not affected.
+
+Add the checkout to Git's safe directories before the first `bitfort` step:
+
+```yaml
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+```
+
+On another CI system, use the path of the checkout. Add the exception only for a checkout that
+your own job made. Git runs commands that a repository's config names, so the exception lets the
+owner of that repository run commands as the user of the job.
+
+## A mounted secret instead of variables
+
+`BITFORT_IDENTITY_FILE` points at a file holding the same values, one `KEY=VALUE` per line.
+Blank lines and `#` comments are skipped. Without the `BITFORT_SIGN_IDENTITY` line, the identity
+is read-only, as with the variables.
+
+```
+BITFORT_IDENTITY=AGE-SECRET-KEY-...
+BITFORT_SIGN_IDENTITY=...
+```
+
+The file must not be group-readable or world-readable. BitFort refuses it otherwise:
+
+```bash
+chmod 600 /run/secrets/bitfort-identity
+```
+
+## One environment per job
+
+Give a deployment job the identity of the environment it deploys, and no other:
+
+```yaml
+- run: bitfort --env production run -- ./deploy.sh
+  env:
+    BITFORT_IDENTITY: ${{ secrets.BITFORT_PRODUCTION_IDENTITY }}
+```
+
+A runner holding the `production` identity cannot read `development`.
+
+## Reading secrets without a child process
+
+Some deployment tools want the values in the shell rather than in a child process.
+
+```bash
+eval "$(bitfort export --format shell)"
+```
+
+`export` refuses to write to a terminal unless you pass `--force`, so the values are not printed to
+your terminal by accident.
+
+> [!WARNING]
+> Use `bitfort run` where you can. `export` puts plain text into a shell, and from there into
+> anything that reads the environment or the process listing.
+
+## What this gives you
+
+You store **one** rotatable key in your CI secret store instead of pasting
+**N** plain-text values into a dashboard, and each environment stays in sync from its own
+Git-tracked vault, which your laptop, your teammates and CI all read.
+
+You still have to trust the CI platform. Whoever holds `BITFORT_IDENTITY` can
+decrypt the vault, including every revision in Git history written while that key was on the
+roster. Treat it as the most
+exposed member you have: give it least privilege, and rotate it on a schedule and whenever
+someone with CI access leaves. See [Rotation and revocation](/docs/rotation).

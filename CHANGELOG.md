@@ -23,6 +23,16 @@ into that version's GitHub release notes.
   repository held, and the commit went through unscanned. The hook now looks in the absolute
   entries only. A hook from an earlier version keeps the old fallback: run `bitfort hook install`,
   then the `rm` and `hook install` line it prints, to replace it.
+- A branch merged with `git merge -s ours` can no longer hide a new vault. Someone who could push
+  copied the new vault from a pull request onto a branch that never held the older vault, merged
+  that branch with `-s ours`, which changes nothing, and once the pull request was squash- or
+  rebase-merged, put the older vault back: `get` printed the older values and `verify --strict`
+  passed. What came before a vault is now read from the history of the commit that holds the
+  older vault, which no later commit can change. A merge that leaves a branch's vault out now
+  counts as replacing it, so that vault committed later is refused, also when the vault was moved
+  to another folder before the merge and written back after it. After a merge of such a copy,
+  the new vault itself is refused, with no newer vault to restore, until a member runs
+  `bitfort rotate`.
 
 ## 0.2.2 - 2026-12-21
 

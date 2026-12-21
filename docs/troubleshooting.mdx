@@ -57,6 +57,13 @@ If you made the project folder into a submodule, the repository around it shows 
 removed, and every command refuses the vault. Check the values, then run `bitfort rotate` in the
 project folder and commit.
 
+If the message says that a commit replaced it and no later version would pass this check, there
+is no newer vault to restore. A merge that leaves a branch's vault out replaces that vault, so a
+copy of it committed later repeats a version the merge replaced. This is what you see after
+someone merged a copy of a new vault with `git merge -s ours` before the change itself reached
+the branch: the new vault is then refused too. Run `git log -- .bitfort/environments/<env>/vault.enc`
+to find the merge, check the values, then run `bitfort rotate` and commit.
+
 If you want the older values, re-sign them, then commit:
 
 ```bash

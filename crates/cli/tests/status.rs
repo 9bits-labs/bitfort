@@ -1040,6 +1040,52 @@ fn git_is_the_first_absolute_one_that_can_run() {
     assert!(!f.dir.path().join("ran").exists());
 }
 
+/// Regression: git, and the programs git starts from the user's config, got the identity
+/// variables from every command. A `core.fsmonitor` program ran with `BITFORT_IDENTITY` and
+/// `BITFORT_SIGN_IDENTITY` set, and git's own fsmonitor daemon kept them after bitfort exited
+/// (reproduced on 0.2.2). `run` removed them from its child only.
+#[test]
+fn git_and_the_programs_it_starts_get_no_identity_variable() {
+    let f = init_git_project();
+    bf(f.dir.path(), &f.id)
+        .args(["set", "API_KEY=value-of-the-key"])
+        .assert()
+        .success();
+    let spy = tempfile::tempdir().unwrap();
+    let names = spy.path().join("names");
+    fake_program(
+        spy.path(),
+        "fsmonitor",
+        &format!(
+            "#!/bin/sh\nenv | cut -d= -f1 >> '{}'\nexit 1\n",
+            names.display()
+        ),
+    );
+    git(
+        f.dir.path(),
+        &[
+            "config",
+            "core.fsmonitor",
+            spy.path().join("fsmonitor").to_str().unwrap(),
+        ],
+    );
+    for args in [&["status"][..], &["get", "API_KEY"], &["run", "--", "true"]] {
+        // All three are set, so that their absence below means something: the pair wins over
+        // the file, which is never read.
+        bf(f.dir.path(), &f.id)
+            .env("BITFORT_IDENTITY_FILE", "/nonexistent/identity.env")
+            .args(args)
+            .assert()
+            .success();
+    }
+    // git ran the program, so the check below has something to look at.
+    let names = std::fs::read_to_string(&names).unwrap();
+    assert!(names.lines().any(|name| name == "PATH"), "{names}");
+    for var in bitfort_core::keystore::IDENTITY_VARS {
+        assert!(!names.lines().any(|name| name == var), "{var} reached git");
+    }
+}
+
 /// A file that cannot be read is a line of the readout, not an error: a cloned repository can
 /// commit a link to a file only root reads, and the error printed its name unescaped.
 #[cfg(unix)]

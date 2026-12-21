@@ -233,7 +233,8 @@ environment.
 
 After the command starts, `run` clears its own copies of the plain-text values from memory.
 `run` removes `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY` and `BITFORT_IDENTITY_FILE` from the
-environment of the command.
+environment of the command. Every command removes them from the environment of `git` too, so a
+program that your Git config starts, such as `core.fsmonitor`, does not get them.
 
 On Unix, the command runs in its own process group and controls the terminal until it exits. So
 each Ctrl-C reaches the command one time, as it does without bitfort.

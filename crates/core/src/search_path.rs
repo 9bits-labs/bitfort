@@ -6,15 +6,25 @@
 //! the `git` that answers the anti-rollback questions and the `dotenvx` whose output goes into the
 //! vault. The program gets a `PATH` without those entries too: `dotenvx` starts `node` through
 //! `env`, and git starts programs of its own.
+//!
+//! The program gets none of the identity variables either (invariant 6). git starts programs
+//! that the user's config names, such as `core.fsmonitor`, a filter or a pager, and git's own
+//! fsmonitor daemon keeps its environment after bitfort exits.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::keystore;
+
 /// A command for `program`, found in an absolute entry of `PATH`, with a `PATH` of those entries
-/// alone.
+/// alone and without the identity variables.
 pub fn command(program: &str) -> Command {
-    command_in(program, std::env::var_os("PATH"))
+    let mut cmd = command_in(program, std::env::var_os("PATH"));
+    for key in keystore::IDENTITY_VARS {
+        cmd.env_remove(key);
+    }
+    cmd
 }
 
 /// The relative entries of `PATH` that hold `program` before any absolute entry does, which
@@ -93,9 +103,9 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    fn child_path(cmd: &Command) -> Option<Option<&OsStr>> {
+    fn child_env<'a>(cmd: &'a Command, name: &str) -> Option<Option<&'a OsStr>> {
         cmd.get_envs()
-            .find_map(|(key, value)| (key == "PATH").then_some(value))
+            .find_map(|(key, value)| (key == name).then_some(value))
     }
 
     /// The program starts by its full path, from the first absolute entry that holds one with an
@@ -122,7 +132,7 @@ mod tests {
         let cmd = command_in("tool", Some(path));
         assert_eq!(cmd.get_program(), runs.join("tool"));
         let kept = std::env::join_paths([plain, folder, runs]).unwrap();
-        assert_eq!(child_path(&cmd), Some(Some(kept.as_os_str())));
+        assert_eq!(child_env(&cmd, "PATH"), Some(Some(kept.as_os_str())));
     }
 
     /// A program in no absolute entry keeps its name, so it is not found. With no absolute entry
@@ -132,16 +142,26 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cmd = command_in("tool", Some(temp.path().as_os_str().to_owned()));
         assert_eq!(cmd.get_program(), "tool");
-        assert_eq!(child_path(&cmd), Some(Some(temp.path().as_os_str())));
+        assert_eq!(child_env(&cmd, "PATH"), Some(Some(temp.path().as_os_str())));
 
         for path in ["", ":", "node_modules/.bin", ".:bin"] {
             let cmd = command_in("tool", Some(path.into()));
             assert_eq!(cmd.get_program(), "tool", "{path:?}");
-            assert_eq!(child_path(&cmd), Some(None), "{path:?}");
+            assert_eq!(child_env(&cmd, "PATH"), Some(None), "{path:?}");
         }
 
         let cmd = command_in("tool", None);
         assert_eq!(cmd.get_program(), "tool");
-        assert_eq!(child_path(&cmd), None);
+        assert_eq!(child_env(&cmd, "PATH"), None);
+    }
+
+    /// Regression: git, and the programs git starts, got the identity variables (reproduced on
+    /// 0.2.2 with a `core.fsmonitor` program).
+    #[test]
+    fn a_program_gets_no_identity_variable() {
+        let cmd = command("tool");
+        for key in keystore::IDENTITY_VARS {
+            assert_eq!(child_env(&cmd, key), Some(None), "{key}");
+        }
     }
 }

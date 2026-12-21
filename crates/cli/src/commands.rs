@@ -729,10 +729,6 @@ fn read_dotenvx(
     let dotenvx = || {
         let mut command = search_path::command("dotenvx");
         command.current_dir(&empty.0);
-        // dotenvx is another program, and needs none of the identity variables (invariant 6).
-        for key in keystore::IDENTITY_VARS {
-            command.env_remove(key);
-        }
         // With a convention set, dotenvx 2.x also reads `.env.local` and the like from its
         // working folder, files that no check here read.
         command

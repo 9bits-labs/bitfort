@@ -21,7 +21,8 @@ pub const ENV_ENC: &str = "BITFORT_IDENTITY";
 pub const ENV_SIGN: &str = "BITFORT_SIGN_IDENTITY";
 /// Path to a file containing the two variables above.
 pub const ENV_FILE: &str = "BITFORT_IDENTITY_FILE";
-/// Every variable the env sources read. `run` removes them from the child.
+/// Every variable the env sources read. `run` removes them from the child, and
+/// [`crate::search_path::command`] from each program it starts.
 pub const IDENTITY_VARS: [&str; 3] = [ENV_ENC, ENV_SIGN, ENV_FILE];
 
 /// Keyring service name. The local identity is stored as a single item under one

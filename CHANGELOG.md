@@ -10,6 +10,19 @@ into that version's GitHub release notes.
   do: it says that two membership changes met, gives the steps of the rebase, and names the
   command to run first. It said only that the file holds conflict markers. The `--json` output
   does not change.
+- `git` no longer gets `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY` or `BITFORT_IDENTITY_FILE`
+  from a bitfort command, and so neither do the programs that Git starts from your config, such
+  as `core.fsmonitor`, a filter or a pager. Every command passed them on, and Git's own
+  fsmonitor daemon kept them after bitfort exited. Only `run` removed them, from its command.
+  When `init` makes its first commit on a terminal and a pre-commit hook runs `bitfort scan
+  --staged`, that hook now needs the OS keyring: with the variables alone the commit fails, and
+  `init` prints the `git commit` line to run yourself.
+- The pre-commit hook that `bitfort hook install` writes no longer runs a `bitfort` from a
+  relative `PATH` entry when the binary that installed it is gone. Git runs the hook at the top of
+  the repository, so an entry such as `node_modules/.bin` or `.` ran a `bitfort` that the
+  repository held, and the commit went through unscanned. The hook now looks in the absolute
+  entries only. A hook from an earlier version keeps the old fallback: run `bitfort hook install`,
+  then the `rm` and `hook install` line it prints, to replace it.
 
 ## 0.2.2 - 2026-12-21
 

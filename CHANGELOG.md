@@ -4,7 +4,7 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
-## Unreleased
+## 0.2.2 - 2026-12-21
 
 - A command that reads a `keys.json`, `chain.json` or `vault.enc` with Git conflict markers in it
   now says the file holds conflict markers. It said `serialization failed: expected , or }` or

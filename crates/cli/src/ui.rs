@@ -213,13 +213,17 @@ impl Ui {
     /// further explanation lines dim, and - if a [`Failure`] anywhere in the chain
     /// carries one - a `→ try  <command>` line with the literal fix.
     fn render_error(&self, err: &anyhow::Error) -> String {
+        self.render_error_as(&self.mark(Level::Fail), err)
+    }
+
+    /// [`Ui::render_error`] with `mark` in place of the `✗` glyph.
+    fn render_error_as(&self, mark: &str, err: &anyhow::Error) -> String {
         let frames = Self::error_frames(err);
-        let glyph = self.mark(Level::Fail);
         let headline = frames
             .first()
             .map(String::as_str)
             .unwrap_or("unknown error");
-        let mut out = format!("{glyph} {headline}");
+        let mut out = format!("{mark} {headline}");
         for detail in frames.iter().skip(1) {
             out.push_str(&format!("\n  {}", self.dim(detail)));
         }
@@ -313,6 +317,12 @@ impl Ui {
         } else {
             let _ = writeln!(stderr, "{}", self.render_error(err));
         }
+    }
+
+    /// Print `err` to stderr as [`Ui::report`] does without `--json`, with `mark` in place of the
+    /// `✗` glyph. `verify` heads its failure lines with `FAILED:`.
+    pub fn report_as(&self, mark: &str, err: &anyhow::Error) {
+        let _ = writeln!(anstream::stderr(), "{}", self.render_error_as(mark, err));
     }
 
     /// Print a machine payload to stdout as a single line of JSON, for the commands that
@@ -521,6 +531,13 @@ mod tests {
             "try line lost: {out:?}"
         );
         assert!(out.starts_with("x could not load the local identity"));
+    }
+
+    #[test]
+    fn a_mark_takes_the_place_of_the_glyph() {
+        let err = Failure::hinted("boom", "bitfort keygen");
+        let out = PLAIN.render_error_as("FAILED:", &err);
+        assert_eq!(out, "FAILED: boom\n  > try  bitfort keygen");
     }
 
     #[test]

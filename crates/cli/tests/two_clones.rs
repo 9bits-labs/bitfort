@@ -8,7 +8,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use bitfort_core::Identity;
-use common::{bf, git, git_command, git_commit_all, git_try, invite_for};
+use common::{bf, git, git_command, git_commit_all, git_try, invite_for, on_terminal, raw_bf};
 use predicates::prelude::*;
 use tempfile::TempDir;
 
@@ -463,7 +463,27 @@ fn member_adds_in_both_clones_collide_and_one_is_done_again() {
     git_commit_all(bob, "add dan");
 
     assert!(!pull(bob), "both sides signed a new roster");
-    bf(bob, &t.bob).arg("verify").assert().failure();
+    // `verify` gives the way out under its `FAILED:` prefix, and on a terminal as every other
+    // command does. Its JSON keeps the error alone.
+    let markers = format!("\".bitfort/environments/{ENV}/keys.json\" holds git conflict markers");
+    let first = "git merge --abort && git pull --rebase";
+    bf(bob, &t.bob).arg("verify").assert().code(1).stderr(
+        predicate::str::contains(format!("FAILED: {markers}: two membership changes met"))
+            .and(predicate::str::contains(format!("\n  > try  {first}\n"))),
+    );
+    let mut on_tty = raw_bf(bob, &t.bob);
+    on_tty.arg("verify");
+    let (code, seen) = on_terminal(on_tty);
+    assert_eq!(code, 1, "{seen}");
+    assert!(
+        seen.contains("two membership changes met")
+            && seen.contains(first)
+            && !seen.contains("FAILED:"),
+        "{seen}"
+    );
+    let out = bf(bob, &t.bob).args(["--json", "verify"]).assert().code(1);
+    let json: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(json["error"], markers.as_str());
     bf(bob, &t.bob)
         .arg("status")
         .assert()

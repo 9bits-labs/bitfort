@@ -184,10 +184,9 @@ If `resolve` says that a side was written for an older roster, do not settle it 
 One side added or removed a member while the other side changed the same environment, and a
 merge stopped on it. BitFort refuses two cases:
 
-- **Both sides changed the roster.** Git leaves conflict markers in `keys.json`. `verify` says
-  that the file holds them. `status` and the commands that read or change secrets or members also
-  say that two membership changes met, and print the steps below. A signed roster cannot be
-  merged line by line.
+- **Both sides changed the roster.** Git leaves conflict markers in `keys.json`. `verify`,
+  `status` and the commands that read or change secrets or members say that two membership
+  changes met, and print the steps below. A signed roster cannot be merged line by line.
 - **One side of the vault was written for an older roster.** `resolve` names the side and the
   roster versions, and says whether the commit is yours or the remote's. A vault opens for every
   member of the roster it was written for, a member removed since included. If the commit is

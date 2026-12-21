@@ -1141,6 +1141,11 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
                 v.roster.roster_version,
                 v.roster.members.len()
             )?,
+            // The way out that every other command gives, under this command's `FAILED:`.
+            Err(e @ bitfort_core::Error::Conflicted { .. }) => {
+                ui.report_as("FAILED:", &roster_conflict(project, env, e));
+                return Ok(code);
+            }
             Err(e) => {
                 eprintln!("FAILED: {e}");
                 return Ok(code);
@@ -1178,6 +1183,10 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
                 v.roster.members.len()
             ),
         )?,
+        Err(e @ bitfort_core::Error::Conflicted { .. }) => {
+            ui.report(&roster_conflict(project, env, e));
+            return Ok(code);
+        }
         Err(e) => {
             ui.status(Level::Fail, "roster", &format!("{e}"))?;
             return Ok(code);

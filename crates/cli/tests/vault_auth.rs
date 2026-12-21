@@ -323,6 +323,85 @@ fn set_and_commit(dir: &Path, id: &Identity, assignment: &str) {
     git_commit_all(dir, assignment);
 }
 
+/// Rotate `DB_PASSWORD` to `changed` on a branch `rotate`, as a pull request does, and go back to
+/// `main`. Returns the rotated vault.
+fn rotate_on_a_branch(dir: &Path, id: &Identity) -> Vec<u8> {
+    git(dir, &["branch", "-M", "main"]);
+    git(dir, &["checkout", "-q", "-b", "rotate"]);
+    set_and_commit(dir, id, "DB_PASSWORD=changed");
+    let rotated = fs::read(vault_path(dir, ENV)).unwrap();
+    git(dir, &["checkout", "-q", "main"]);
+    rotated
+}
+
+/// Squash-merge the branch [`rotate_on_a_branch`] made, as a pull request is merged. Returns the
+/// commit, as the messages shorten it.
+fn squash_merge_rotate(dir: &Path) -> String {
+    git(dir, &["merge", "-q", "--squash", "rotate"]);
+    git(
+        dir,
+        &["commit", "-q", "-m", "rotate the password (squashed)"],
+    );
+    short_head(dir)
+}
+
+/// Commit `rotated` at the vault's path on a branch from `from`, or on an orphan branch, and
+/// merge that branch into `main` with `-s ours`, which changes nothing there.
+fn merge_a_decoy_with_ours(dir: &Path, rotated: &[u8], from: Option<&str>) {
+    let (vault, rel) = (vault_path(dir, ENV), vault_rel(dir));
+    match from {
+        Some(from) => git(dir, &["checkout", "-q", "-b", "decoy", from]),
+        None => {
+            git(dir, &["checkout", "-q", "--orphan", "decoy"]);
+            git(dir, &["rm", "-q", "-r", "-f", "."]);
+        }
+    }
+    fs::create_dir_all(vault.parent().unwrap()).unwrap();
+    fs::write(&vault, rotated).unwrap();
+    git(dir, &["add", &rel]);
+    git(dir, &["commit", "-q", "-m", "a decoy"]);
+    git(dir, &["checkout", "-q", "-f", "main"]);
+    git(
+        dir,
+        &[
+            "merge",
+            "-q",
+            "-s",
+            "ours",
+            "--allow-unrelated-histories",
+            "decoy",
+            "-m",
+            "merge the decoy",
+        ],
+    );
+}
+
+/// That the leaked vault put back after `rotation` is refused as a version that commit replaced,
+/// by `get` and by `verify --strict`, and that restoring the rotation and re-signing it is the
+/// way out.
+fn assert_refused_until_rotate(dir: &Path, id: &Identity, rotation: &str) {
+    bf(dir, id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("leaked").not())
+        .stderr(predicate::str::contains(format!(
+            "commit {rotation} replaced it"
+        )));
+    bf(dir, id)
+        .args(["verify", "--strict"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("repeats an older version"));
+    git(dir, &["checkout", rotation, "--", &vault_rel(dir)]);
+    bf(dir, id).arg("rotate").assert().success();
+    bf(dir, id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("changed"));
+}
+
 #[test]
 fn the_restore_target_is_the_merge_that_kept_the_newer_vault() {
     // A (KEY=v0) is put back after B rotated KEY, on a line where a side branch changed
@@ -877,14 +956,7 @@ fn a_decoy_copy_of_the_rotated_vault_does_not_hide_the_rotation() {
     let f = init_git_project();
     let dir = f.dir.path();
     let leaked = commit_leaked(dir, &f.id);
-    git(dir, &["checkout", "-q", "-b", "rotate"]);
-    bf(dir, &f.id)
-        .args(["set", "DB_PASSWORD=changed", "--yes"])
-        .assert()
-        .success();
-    git_commit_all(dir, "rotate the password");
-    let rotated = fs::read(vault_path(dir, ENV)).unwrap();
-    git(dir, &["checkout", "-q", "-"]);
+    let rotated = rotate_on_a_branch(dir, &f.id);
 
     let decoy = dir.join("decoy/.bitfort/environments").join(ENV);
     fs::create_dir_all(&decoy).unwrap();
@@ -893,11 +965,7 @@ fn a_decoy_copy_of_the_rotated_vault_does_not_hide_the_rotation() {
     git_commit_all(dir, "a decoy");
     git(dir, &["rm", "-q", "-r", "decoy"]);
     git(dir, &["commit", "-q", "-m", "remove the decoy"]);
-    git(dir, &["merge", "-q", "--squash", "rotate"]);
-    git(
-        dir,
-        &["commit", "-q", "-m", "rotate the password (squashed)"],
-    );
+    squash_merge_rotate(dir);
     fs::write(vault_path(dir, ENV), leaked).unwrap();
     git_commit_all(dir, "put the leaked vault back");
 
@@ -907,6 +975,70 @@ fn a_decoy_copy_of_the_rotated_vault_does_not_hide_the_rotation() {
         .failure()
         .stdout(predicate::str::contains("leaked").not())
         .stderr(predicate::str::contains("repeats an older version"));
+}
+
+#[test]
+fn a_rotated_vault_merged_first_from_another_line_does_not_hide_the_rotation() {
+    // Found in the any-path work, reproduced with 0.2.2: a version that an ancestor held at the
+    // vault's own path counted as put back, whatever line that ancestor was on. A pusher who saw
+    // the rotated vault on a pull request committed it at that path on a branch that never held
+    // the leaked vault (an orphan, or one forked before it) and merged that branch with `-s
+    // ours`, which changes nothing on main. The rotation, squash-merged after it, then held a
+    // version an ancestor held and replaced nothing, so the leaked vault put back passed `get`
+    // and `verify --strict`. The merge left that line's copy of the rotated vault out, so the
+    // rotation itself now reads as a version a merge replaced: it is refused as well, and
+    // `rotate` is the repair.
+    for orphan in [true, false] {
+        let f = init_git_project();
+        let dir = f.dir.path();
+        let before_the_leak = short_head(dir);
+        let leaked = commit_leaked(dir, &f.id);
+        let rotated = rotate_on_a_branch(dir, &f.id);
+        merge_a_decoy_with_ours(dir, &rotated, (!orphan).then_some(&before_the_leak));
+        let rotation = squash_merge_rotate(dir);
+        fs::write(vault_path(dir, ENV), leaked).unwrap();
+        git_commit_all(dir, "put the leaked vault back");
+        assert_refused_until_rotate(dir, &f.id, &rotation);
+    }
+}
+
+#[test]
+fn a_decoy_merged_while_the_vault_was_in_a_copy_folder_does_not_hide_the_rotation() {
+    // Found in review of the test above: a pusher first moved the leaked vault into a copy of
+    // the environment folder (`keys.json` and `vault.enc`, no `config.toml`), so the vault's
+    // path held nothing when the decoy was merged with `-s ours`, then wrote the leaked vault
+    // back at that path. The decoy's version counted as held before it, so the rotation
+    // replaced nothing, and the leaked vault put back passed `get` and `verify --strict`. At the
+    // rotation, the refusal named the leaked copy in the copy folder as the newer vault to
+    // restore.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let (vault, rel) = (vault_path(dir, ENV), vault_rel(dir));
+    let leaked = commit_leaked(dir, &f.id);
+    let rotated = rotate_on_a_branch(dir, &f.id);
+    copy_tree(
+        vault.parent().unwrap(),
+        &dir.join("decoy").join(Path::new(&rel).parent().unwrap()),
+    );
+    git(dir, &["rm", "-q", &rel]);
+    git_commit_all(dir, "copy the vault");
+    merge_a_decoy_with_ours(dir, &rotated, None);
+    fs::write(&vault, &leaked).unwrap();
+    git_commit_all(dir, "write the vault back");
+    let rotation = squash_merge_rotate(dir);
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "commit {rotation} replaced it"
+        )))
+        .stderr(predicate::str::contains("decoy").not());
+
+    git(dir, &["rm", "-q", "-r", "decoy"]);
+    fs::write(&vault, &leaked).unwrap();
+    git_commit_all(dir, "put the leaked vault back");
+    assert_refused_until_rotate(dir, &f.id, &rotation);
 }
 
 #[test]

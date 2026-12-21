@@ -1189,89 +1189,126 @@ pub enum Replacement {
 /// The commits of a file's history, indexed for the questions [`replaced_by`] asks.
 struct Graph<'a, I> {
     history: &'a [Revision<I>],
-    revisions: std::collections::HashMap<&'a str, &'a Revision<I>>,
-    /// How many commits hold each version, at any of the paths.
+    /// Each commit's place in `history`.
+    places: std::collections::HashMap<&'a str, usize>,
+    /// The places of each commit's parents in `history`.
+    parents: Vec<Vec<usize>>,
+    /// The paths the file is read at.
+    paths: usize,
+    /// How many commits hold each version, at any path.
     holders: std::collections::HashMap<&'a I, usize>,
+    /// [`Graph::carry`] for each version it was asked about, by place and then path: the restore
+    /// search asks about the same versions again for each version it judges.
+    carried_by_version: std::collections::HashMap<&'a I, Vec<bool>>,
 }
 
 /// The commits that come after one that holds a version at a path, children first, and which of
 /// them replaced it, at that path or at the one the file moved to.
 struct After<'a, I> {
     commits: Vec<&'a Revision<I>>,
-    /// The first commit, children first, that replaced the version by holding where the file is
-    /// a version no ancestor of it held where the file was in it ([`Graph::ancestor_holds`]).
+    /// The first commit, children first, that replaced the version: it comes after a commit that
+    /// holds the version, and holds where the file is a version that no ancestor of that commit
+    /// held where the file was in it ([`Graph::replacing`]).
     fresh: Option<&'a str>,
     /// The first commit, children first, that holds no version where the file is.
     removed: Option<&'a str>,
 }
 
+/// The commits after some commits, and where the file is in each.
+type Lines<'a> = std::collections::HashMap<&'a str, std::collections::BTreeSet<usize>>;
+
 impl<'a, I: Eq + std::hash::Hash> Graph<'a, I> {
     fn new(history: &'a [Revision<I>]) -> Self {
+        let places: std::collections::HashMap<&str, usize> = history
+            .iter()
+            .enumerate()
+            .map(|(place, revision)| (revision.commit.as_str(), place))
+            .collect();
+        let parents = history
+            .iter()
+            .map(|revision| {
+                revision
+                    .parents
+                    .iter()
+                    .filter_map(|parent| places.get(parent.as_str()).copied())
+                    .collect()
+            })
+            .collect();
         let mut holders = std::collections::HashMap::new();
         for revision in history {
-            let mut held = std::collections::HashSet::new();
-            for kept in &revision.held {
-                if let Held::Version(version) = kept {
-                    if held.insert(version) {
-                        *holders.entry(version).or_default() += 1;
+            for (at, held) in revision.held.iter().enumerate() {
+                if let Held::Version(version) = held {
+                    if !(0..at).any(|before| holds_at(revision, before, version)) {
+                        *holders.entry(version).or_insert(0) += 1;
                     }
                 }
             }
         }
         Self {
             history,
-            revisions: history
+            places,
+            parents,
+            paths: history
                 .iter()
-                .map(|revision| (revision.commit.as_str(), revision))
-                .collect(),
+                .map(|revision| revision.held.len())
+                .max()
+                .unwrap_or(0),
             holders,
+            carried_by_version: Default::default(),
         }
+    }
+
+    fn revision(&self, commit: &str) -> Option<&'a Revision<I>> {
+        self.places.get(commit).map(|&place| &self.history[place])
     }
 
     fn holds(&self, commit: &str, path: usize, version: &I) -> bool {
-        self.revisions
-            .get(commit)
+        self.revision(commit)
             .is_some_and(|revision| holds_at(revision, path, version))
     }
 
-    /// Whether an ancestor of `commit` (not the commit itself) holds `version` where the file
-    /// that `commit` holds at `path` was in it: at `path`, or where a move took it from. A copy
-    /// in another folder is another file: a version it held earlier does not make the one here
-    /// a version put back. A version held by one commit only cannot be held by an ancestor.
-    fn ancestor_holds(&self, commit: &str, path: usize, version: &I) -> bool {
-        if self.holders.get(version).copied().unwrap_or(0) < 2 {
-            return false;
+    /// Where the file that `revision` holds at `at` was in its parents: at `at`, or where this
+    /// commit moved a file a parent held to `at`.
+    fn sources(&self, revision: &Revision<I>, at: usize) -> Vec<usize> {
+        (0..revision.held.len())
+            .filter(|&from| {
+                from == at
+                    || (revision.parents.iter().any(|parent| {
+                        self.revision(parent).is_some_and(|held| {
+                            matches!(held.held.get(from), Some(Held::Version(_)))
+                        })
+                    }) && self.moved_to(revision, from).contains(&at))
+            })
+            .collect()
+    }
+
+    /// Reads, unless it was read before, each commit and path where an ancestor of the commit
+    /// (not the commit itself) held `version` where the file the commit holds at that path was
+    /// in that ancestor: at that path, or where a move took it from ([`Graph::sources`]). A copy
+    /// in another folder is another file: a version it held earlier is not one this file held.
+    /// The file ends at a commit that holds no version at the path ([`Held::Absent`],
+    /// [`Held::Other`]), and one written there after it is another file, so the line of a merge
+    /// that left it out ends there ([`replaced_by`]). Parents are read first.
+    fn carry(&mut self, version: &'a I) {
+        if self.carried_by_version.contains_key(version) {
+            return;
         }
-        let mut stack = vec![(commit, path)];
-        let mut seen = std::collections::HashSet::new();
-        while let Some((child, at)) = stack.pop() {
-            let Some(revision) = self.revisions.get(child) else {
-                continue;
-            };
-            // Where the file was in the parents: at `at`, or where this commit moved a file a
-            // parent held to `at`.
-            let from: Vec<usize> = (0..revision.held.len())
-                .filter(|&from| {
-                    from == at
-                        || (revision.parents.iter().any(|parent| {
-                            self.revisions.get(parent.as_str()).is_some_and(|held| {
-                                matches!(held.held.get(from), Some(Held::Version(_)))
-                            })
-                        }) && self.moved_to(revision, from).contains(&at))
-                })
-                .collect();
-            for parent in &revision.parents {
-                for &from in &from {
-                    if seen.insert((parent.as_str(), from)) {
-                        if self.holds(parent, from, version) {
-                            return true;
-                        }
-                        stack.push((parent.as_str(), from));
-                    }
+        let mut carried = vec![false; self.history.len() * self.paths];
+        for (place, revision) in self.history.iter().enumerate().rev() {
+            for (at, held) in revision.held.iter().enumerate() {
+                if !matches!(held, Held::Version(_)) {
+                    continue;
                 }
+                let from = self.sources(revision, at);
+                carried[place * self.paths + at] = self.parents[place].iter().any(|&parent| {
+                    from.iter().any(|&from| {
+                        holds_at(&self.history[parent], from, version)
+                            || carried[parent * self.paths + from]
+                    })
+                });
             }
         }
-        false
+        self.carried_by_version.insert(version, carried);
     }
 
     /// Where the file that a parent of `revision` holds at `path` is in `revision`: the paths it
@@ -1302,17 +1339,15 @@ impl<'a, I: Eq + std::hash::Hash> Graph<'a, I> {
         }
     }
 
-    /// The commits after one that holds `version` at `path`, each judged where the file is in
-    /// it: at `path`, or where a move took it. Parents are read first, so each commit knows
-    /// whether it comes after one that holds the version, and where.
-    fn after(&self, path: usize, version: &I) -> After<'a, I> {
-        let mut lines: std::collections::HashMap<&str, std::collections::BTreeSet<usize>> =
-            std::collections::HashMap::new();
-        let mut commits = Vec::new();
+    /// The commits after those `start` names, which hold the file at `path`, each with where the
+    /// file is in it: at `path`, or where a move took it. Parents are read first, so each commit
+    /// knows whether it comes after one of them, and where.
+    fn lines(&self, path: usize, start: impl Fn(&'a str) -> bool) -> Lines<'a> {
+        let mut lines = Lines::new();
         for revision in self.history.iter().rev() {
             let mut from = Vec::new();
             for parent in &revision.parents {
-                if self.holds(parent, path, version) {
+                if start(parent.as_str()) {
                     from.push(path);
                 }
                 from.extend(lines.get(parent.as_str()).into_iter().flatten());
@@ -1323,29 +1358,99 @@ impl<'a, I: Eq + std::hash::Hash> Graph<'a, I> {
                 .collect();
             if !at.is_empty() {
                 lines.insert(revision.commit.as_str(), at);
-                commits.push(revision);
             }
         }
-        commits.reverse();
-        // What the commit holds where the file is in it.
+        lines
+    }
+
+    /// The commits that replaced the version `holders` hold at `path` by holding `later` where
+    /// the file is in them: they come after one of `holders` that has no ancestor that held
+    /// `later` where the file was in it. Each of `holders` is judged apart, since the ancestors
+    /// of a commit are fixed once it is made, and those of a later commit are not ([`replaced_by`]),
+    /// but in one walk, not one for each, which a pusher can make as many as they like. `after`
+    /// is [`Graph::lines`] from all of `holders`, and the walk is read again only when some of
+    /// them have such an ancestor and some do not.
+    fn replacing(
+        &mut self,
+        path: usize,
+        holders: &[&'a str],
+        later: &'a I,
+        after: &Lines<'a>,
+    ) -> std::collections::HashSet<&'a str> {
+        // The one commit that holds a version is an ancestor of none of `holders` whose line it
+        // is on: all of them are judged.
+        let starts: std::collections::HashSet<&str> = if self.holders[later] == 1 {
+            holders.iter().copied().collect()
+        } else {
+            self.carry(later);
+            let carried = &self.carried_by_version[later];
+            holders
+                .iter()
+                .copied()
+                .filter(|commit| !carried[self.places[commit] * self.paths + path])
+                .collect()
+        };
+        let read;
+        let lines = if starts.is_empty() {
+            return std::collections::HashSet::new();
+        } else if starts.len() == holders.len() {
+            after
+        } else {
+            read = self.lines(path, |commit| starts.contains(commit));
+            &read
+        };
+        lines
+            .iter()
+            .filter(|(commit, at)| {
+                let revision = &self.history[self.places[*commit]];
+                at.iter().any(|&at| holds_at(revision, at, later))
+            })
+            .map(|(commit, _)| *commit)
+            .collect()
+    }
+
+    /// The commits after one that holds `version` at `path`, each judged where the file is in
+    /// it: at `path`, or where a move took it. Each later version is judged once
+    /// ([`Graph::replacing`]), and only until the first commit that replaced `version`.
+    fn after(&mut self, path: usize, version: &I) -> After<'a, I> {
+        let history = self.history;
+        let holders: Vec<&str> = history
+            .iter()
+            .filter(|revision| holds_at(revision, path, version))
+            .map(|revision| revision.commit.as_str())
+            .collect();
+        let lines = self.lines(path, |commit| self.holds(commit, path, version));
+        let commits: Vec<&Revision<I>> = history
+            .iter()
+            .filter(|revision| lines.contains_key(revision.commit.as_str()))
+            .collect();
+        // What a commit holds where the file is in it, as `lines` says.
         let held = |revision: &'a Revision<I>| {
             lines[revision.commit.as_str()]
                 .iter()
-                .map(move |&path| (path, &revision.held[path]))
+                .map(move |&at| &revision.held[at])
         };
+        // The commits that replaced `version` by holding each later version read so far.
+        let mut replaced_by_later: std::collections::HashMap<
+            &'a I,
+            std::collections::HashSet<&'a str>,
+        > = std::collections::HashMap::new();
         let fresh = commits
             .iter()
-            .find(|revision| {
-                held(revision).any(|(path, kept)| {
-                    matches!(kept, Held::Version(v)
-                        if v != version && !self.ancestor_holds(&revision.commit, path, v))
+            .find(|&&revision| {
+                held(revision).any(|kept| match kept {
+                    Held::Version(v) if v != version => replaced_by_later
+                        .entry(v)
+                        .or_insert_with(|| self.replacing(path, &holders, v, &lines))
+                        .contains(revision.commit.as_str()),
+                    _ => false,
                 })
             })
             .map(|revision| revision.commit.as_str());
         let removed = commits
             .iter()
-            .find(|revision| {
-                held(revision).any(|(_, kept)| matches!(kept, Held::Absent | Held::Other))
+            .find(|&&revision| {
+                held(revision).any(|kept| matches!(kept, Held::Absent | Held::Other))
             })
             .map(|revision| revision.commit.as_str());
         After {
@@ -1355,13 +1460,29 @@ impl<'a, I: Eq + std::hash::Hash> Graph<'a, I> {
         }
     }
 
+    /// Whether every commit that holds `current`, at any path, descends from one that holds
+    /// `version`, at any path: `version` was committed before `current` was, so it is older,
+    /// whatever line of the file each of them is on.
+    fn precedes(&self, version: &I, current: &I) -> bool {
+        let holds_any = |revision: &Revision<I>, version: &I| {
+            (0..revision.held.len()).any(|at| holds_at(revision, at, version))
+        };
+        let mut below = vec![false; self.history.len()];
+        for place in (0..self.history.len()).rev() {
+            below[place] = self.parents[place]
+                .iter()
+                .any(|&parent| below[parent] || holds_any(&self.history[parent], version));
+        }
+        self.history
+            .iter()
+            .zip(below)
+            .filter(|(revision, _)| holds_any(revision, current))
+            .all(|(_, below)| below)
+    }
+
     /// Whether no commit replaced `version` at any path.
-    fn passes(&self, version: &I) -> bool {
-        let paths = self
-            .history
-            .first()
-            .map_or(0, |revision| revision.held.len());
-        (0..paths).all(|path| {
+    fn passes(&mut self, version: &I) -> bool {
+        (0..self.paths).all(|path| {
             let later = self.after(path, version);
             later.fresh.is_none() && later.removed.is_none()
         })
@@ -1380,13 +1501,18 @@ fn holds_at<I: Eq>(revision: &Revision<I>, path: usize, version: &I) -> bool {
 ///
 /// A commit replaced `current` at a path when it descends from a commit that holds it there,
 /// and either holds no version there ([`Held::Absent`], [`Held::Other`]) or holds there a
-/// version that no ancestor of it held where the file was in that ancestor: at that path, or
-/// where a move took the file from. A version put back replaces nothing, so restoring the one it
-/// undid is not itself a repeat; a version written fresh always counts. A copy in another folder
-/// is another file: a version it held earlier does not make one here a version put back, or a
-/// copy of a rotated vault committed before the rotation would hide it. A commit that holds no version always counts, whether it holds no file, a file that is
-/// no vault, or a vault stored converted: a merge from before the file existed holds none either,
-/// and a converted copy is a way to hide the version before it.
+/// version that no ancestor of that commit, the one that holds `current`, held where the file
+/// was in that ancestor: at that path, or where a move took the file from. A version put back
+/// replaces nothing, so restoring the one it undid is not itself a repeat; a version written
+/// fresh always counts. The ancestors are those of the commit that holds `current`, which are
+/// fixed once it is made, never those of the later commit, which a merge can give any line: a
+/// line that never held `current` can hold a copy of the rotated vault first and be merged with
+/// `-s ours`. So a merge that leaves a line's version out replaces it, and that version committed
+/// later is refused. A copy in another folder is another file: a version it held earlier does not
+/// make one here a version put back, or a copy of a rotated vault committed before the rotation
+/// would hide it. A commit that holds no version always counts, whether it holds no file, a file
+/// that is no vault, or a vault stored converted: a merge from before the file existed holds none
+/// either, and a converted copy is a way to hide the version before it.
 ///
 /// The file is read at every path it was committed at, and a replacement at any of them counts:
 /// a version replaced in the folder the project was in is not new again in the folder it moved
@@ -1402,7 +1528,11 @@ fn holds_at<I: Eq>(revision: &Revision<I>, path: usize, version: &I) -> bool {
 /// The commit to restore is chosen apart from the decision. A merge commit that keeps one
 /// side's file holds a version an ancestor held, so it replaced nothing, yet it is the file
 /// the history ends with; the first fresh commit in the listing can be a line of the merge
-/// that the merge did not keep.
+/// that the merge did not keep. A version is never named when every commit that holds
+/// `current` descends from one that holds it: it is older than `current`, though it can pass.
+/// A pusher who moves the file to a copy folder, and moves another copy onto its path with the
+/// older version written in the same commit, makes the older version a line of its own that
+/// nothing replaced, and `current` a version that line's move replaced.
 ///
 /// The commit graph decides, not the order commits are listed in: commit dates are the
 /// committer's to choose, and following first parents misses a change on the other side of a
@@ -1412,7 +1542,7 @@ pub fn replaced_by<'a, I: Eq + std::hash::Hash>(
     paths: &[Vec<u8>],
     current: &I,
 ) -> Option<Replacement> {
-    let graph = Graph::new(history);
+    let mut graph = Graph::new(history);
     let afters: Vec<After<I>> = (0..paths.len())
         .map(|path| graph.after(path, current))
         .collect();
@@ -1434,19 +1564,18 @@ pub fn replaced_by<'a, I: Eq + std::hash::Hash>(
         .collect();
     // A version can be held by many of these commits, and is judged once.
     let mut judged = std::collections::HashMap::new();
-    let mut passes = |version: &'a I| {
+    let mut restorable = |version: &'a I| {
         *judged
             .entry(version)
-            .or_insert_with(|| graph.passes(version))
+            .or_insert_with(|| graph.passes(version) && !graph.precedes(version, current))
     };
     let restore = history
         .iter()
         .filter(|revision| later.contains(revision.commit.as_str()))
         .find_map(|revision| {
-            let at = revision
-                .held
-                .iter()
-                .position(|kept| matches!(kept, Held::Version(v) if v != current && passes(v)))?;
+            let at = revision.held.iter().position(
+                |kept| matches!(kept, Held::Version(v) if v != current && restorable(v)),
+            )?;
             Some(match at {
                 0 => Replacement::Newer(revision.commit.clone()),
                 at => Replacement::Moved {
@@ -2821,6 +2950,124 @@ mod tests {
         );
     }
 
+    /// Commit each of `line` in turn at `path` on a branch from `from`, or on an orphan branch,
+    /// and merge that branch into `main` with `-s ours`, which changes nothing there. Returns the
+    /// merge commit.
+    fn merge_a_decoy_with_ours(
+        dir: &Path,
+        from: Option<&str>,
+        path: &str,
+        line: &[&str],
+    ) -> String {
+        match from {
+            Some(from) => run_git(dir, &["checkout", "-q", "-b", "decoy", from]),
+            None => {
+                run_git(dir, &["checkout", "-q", "--orphan", "decoy"]);
+                run_git(dir, &["rm", "-q", "-r", "-f", "."]);
+            }
+        }
+        for content in line {
+            commit_file(dir, path, content);
+        }
+        run_git(dir, &["checkout", "-q", "-f", "main"]);
+        run_git(
+            dir,
+            &[
+                "merge",
+                "-q",
+                "-s",
+                "ours",
+                "--allow-unrelated-histories",
+                "decoy",
+                "-m",
+                "merge the decoy",
+            ],
+        );
+        rev(dir, "HEAD")
+    }
+
+    /// Found in the any-path work, reproduced with 0.2.2: a version counted as put back when an
+    /// ancestor of the commit that holds it held it, on any line. A pusher who saw the rotated
+    /// vault on a pull request committed it on a line that never held the leaked version (an
+    /// orphan, or a branch forked before it) and merged that line with `-s ours`, which changes
+    /// nothing; the rotation, squash-merged after, then replaced nothing. The line can also hold
+    /// the leaked version after the rotated one, to look like a rollback the rotation repairs:
+    /// only the ancestors of a commit that holds the version put back say what came before it.
+    ///
+    /// The merge left the line's copy of the rotated version out, so it replaced that copy, and
+    /// the rotation holds a version a merge replaced: it is refused too, before anything is put
+    /// back, and no version is named to restore. `bitfort rotate` is the repair.
+    #[test]
+    fn replaced_by_sees_a_rotation_whose_version_a_line_merged_before_it_held_first() {
+        for (decoy, orphan, line) in [
+            ("an orphan", true, &["y"][..]),
+            ("a branch forked before x", false, &["y"][..]),
+            ("an orphan that puts x back", true, &["y", "x"][..]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            init_at(dir);
+            let start = commit_file(dir, VAULT, "w");
+            commit_file(dir, VAULT, "x");
+            let merge = merge_a_decoy_with_ours(dir, (!orphan).then_some(&start), VAULT, line);
+            let rotation = commit_file(dir, VAULT, "y");
+            assert_eq!(replaced(dir), Some(Replacement::Replaced(merge)), "{decoy}");
+            fs::write(dir.join(VAULT), "x").unwrap();
+            assert_eq!(
+                replaced(dir),
+                Some(Replacement::Replaced(rotation)),
+                "{decoy}"
+            );
+        }
+    }
+
+    #[test]
+    fn replaced_by_counts_a_merge_that_kept_its_own_version_as_a_replacement_of_the_other() {
+        // A branch's version that a merge left out, `-s ours` or `checkout --ours`, is put back
+        // later: the merge replaced it, though a commit on the main line held the version the
+        // merge kept before it.
+        for strategy in [&["-s", "ours"][..], &[]] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            let merge = merge_keeping_the_main_line(dir, strategy);
+            fs::write(dir.join(VAULT), "v0 with another key").unwrap();
+            assert_eq!(
+                replaced(dir),
+                Some(Replacement::Newer(merge)),
+                "{strategy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn replaced_by_refuses_the_version_a_merge_took_from_a_line_older_than_the_one_put_back() {
+        // A merge takes the side's file (`checkout --theirs`, no `bitfort resolve`) from a branch
+        // forked before the main line's version x: the merge replaced x. Once x is put back,
+        // restoring the merge's version y is refused too: y's line never held x, so the commit
+        // that put x back reads as a change of y. A known false refusal, accepted because a line
+        // like y's is what a pusher builds to hide a rotation; `bitfort rotate` is the repair.
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        init_at(dir);
+        commit_file(dir, VAULT, "w");
+        run_git(dir, &["branch", "side"]);
+        commit_file(dir, VAULT, "x");
+        run_git(dir, &["checkout", "-q", "side"]);
+        commit_file(dir, VAULT, "y");
+        run_git(dir, &["checkout", "-q", "main"]);
+        merge_expecting_conflict(dir, "side");
+        run_git(dir, &["checkout", "--theirs", "--", VAULT]);
+        run_git(dir, &["add", VAULT]);
+        run_git(dir, &["commit", "-q", "-m", "merge, theirs"]);
+        let merge = rev(dir, "HEAD");
+        fs::write(dir.join(VAULT), "x").unwrap();
+        assert_eq!(replaced(dir), Some(Replacement::Newer(merge)));
+
+        let put_back = commit_file(dir, VAULT, "x");
+        fs::write(dir.join(VAULT), "y").unwrap();
+        assert_eq!(replaced(dir), Some(Replacement::Replaced(put_back)));
+    }
+
     /// The vault of a project that was in `app/` before it moved to `web/`.
     const MOVED_FROM: &str = "app/vault.enc";
     const MOVED_TO: &str = "web/vault.enc";
@@ -2870,6 +3117,103 @@ mod tests {
         assert_eq!(
             replaced_at(dir, &[MOVED_TO, MOVED_FROM]),
             Some(moved_from(change))
+        );
+    }
+
+    #[test]
+    fn replaced_by_sees_a_rotation_whose_version_a_line_merged_while_the_file_was_elsewhere() {
+        // Found in review: the file moved to another folder first (`web/` stands in for a copy
+        // of `.bitfort/` with no `config.toml`), so `app/` held nothing when the decoy line was
+        // merged with `-s ours`. The older version written in `app/` after the merge counted
+        // the decoy's version as held before it, so the rotation replaced nothing, and the
+        // leaked version put back passed. At the rotation, the refusal named the copy of the
+        // leaked version in `web/` as the newer one to restore. The merge left the decoy's
+        // version out, so its line ends there: what `app/` holds after it is another file.
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        init_at(dir);
+        commit_file(dir, MOVED_FROM, "x");
+        move_app_to_web(dir, None);
+        merge_a_decoy_with_ours(dir, None, MOVED_FROM, &["y"]);
+        commit_file(dir, MOVED_FROM, "x");
+        let rotation = commit_file(dir, MOVED_FROM, "y");
+        let paths = [MOVED_FROM, MOVED_TO];
+        assert_eq!(
+            replaced_at(dir, &paths),
+            Some(Replacement::Replaced(rotation.clone()))
+        );
+
+        run_git(dir, &["rm", "-q", MOVED_TO]);
+        commit_file(dir, MOVED_FROM, "x");
+        assert_eq!(
+            replaced_at(dir, &paths),
+            Some(Replacement::Replaced(rotation))
+        );
+    }
+
+    #[test]
+    fn replaced_by_names_no_version_older_than_the_current_one_to_restore() {
+        // Found in review: the file moved to another folder, a copy of the rotated version y was
+        // committed in a third one, and one commit removed that copy and wrote the older x at the
+        // file's path, which reads as a move of the copy with a version written fresh. With the
+        // rotation squash-merged after it, y was refused, and the refusal named x, in the folder
+        // the file moved to, as the newer vault to restore. Every commit that holds y descends
+        // from one that holds x, so x is never named. That x put back after the rotation passes
+        // is a known limit (SPEC 4.4): the move made it a line of its own.
+        const COPY: &str = "copy/vault.enc";
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        init_at(dir);
+        commit_file(dir, MOVED_FROM, "x");
+        move_app_to_web(dir, None);
+        commit_file(dir, COPY, "y");
+        run_git(dir, &["rm", "-q", COPY]);
+        let put_back = commit_file(dir, MOVED_FROM, "x");
+        commit_file(dir, MOVED_FROM, "y");
+        assert_eq!(
+            replaced_at(dir, &[MOVED_FROM, MOVED_TO, COPY]),
+            Some(Replacement::Replaced(put_back))
+        );
+    }
+
+    #[test]
+    fn replaced_by_names_the_older_version_when_another_line_holds_the_current_one_first() {
+        // A known limit (SPEC 4.4, a vault moved out of sight): the history of the test above,
+        // and a copy of y committed on an orphan branch and merged. That holder of y descends
+        // from no holder of x, so x is no longer older than y for every holder of y, and the
+        // refusal of the rotation names x, in the folder the file moved to, as the newer vault.
+        // Commit ancestry cannot tell this history from an honest one in which x was put back
+        // after y. When this changes, change the SPEC and the threat model with it.
+        const COPY: &str = "copy/vault.enc";
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        init_at(dir);
+        commit_file(dir, MOVED_FROM, "x");
+        move_app_to_web(dir, None);
+        run_git(dir, &["checkout", "-q", "--orphan", "decoy"]);
+        run_git(dir, &["rm", "-q", "-r", "-f", "."]);
+        commit_file(dir, COPY, "y");
+        run_git(dir, &["checkout", "-q", "-f", "main"]);
+        run_git(
+            dir,
+            &[
+                "merge",
+                "-q",
+                "--allow-unrelated-histories",
+                "decoy",
+                "-m",
+                "merge the decoy",
+            ],
+        );
+        run_git(dir, &["rm", "-q", COPY]);
+        commit_file(dir, MOVED_FROM, "x");
+        let rotation = commit_file(dir, MOVED_FROM, "y");
+        assert_eq!(
+            replaced_at(dir, &[MOVED_FROM, MOVED_TO, COPY]),
+            Some(Replacement::Moved {
+                commit: rotation,
+                from: MOVED_TO.into(),
+            })
         );
     }
 

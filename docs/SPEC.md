@@ -52,7 +52,7 @@ the SOPS/age model with a signed team roster and a runtime injector, packaged as
 | Attacker with repo write access adds their own public key to the roster to be encrypted-to on next update | **Yes (v1 core feature)** | Roster is signed by a maintainer; unverified roster changes are rejected before any encryption. See §5. |
 | Removed developer decrypting **future** secrets | Yes | `bitfort rotate` re-encrypts without them. |
 | Attacker with repo write access overwriting `vault.enc` with **their own** values (e.g. `LD_PRELOAD`, `NODE_OPTIONS`) to attack whatever `run` starts | **Yes** | Every `enc_pubkey` is public, so anyone can encrypt a file the team decrypts. The payload is therefore **signed** inside the ciphertext, and every read verifies that signature against the verified roster and refuses a vault no member wrote (§4.4). |
-| Attacker with repo write access restoring an **older, validly-signed** `vault.enc` from history, to bring back a superseded value | Yes, for a vault whose history git holds, in a full git repository | A payload signed for an older `roster_version` is refused on every read, which covers the case that matters most: a vault predating a `member rm` cannot be replayed to hand back what the removed member knew. A vault restored from *within the same roster version* (an ordinary `set`, later changed) verifies, so git is the witness: a `vault.enc` that repeats a version that a later commit in HEAD's history replaced is refused (§4.4), at every path the project was committed at, so a commit that moves or renames the project folder, or replaces it with a submodule, does not start the vault's history again. Like anti-rollback, this needs the history; outside a repository or in a shallow clone it cannot run, and that is reported (§4.3). It does not see the same signed payload encrypted again by a holder of a decryption key, which makes a version no commit holds (§4.4, §7.2), nor a version that only ever existed on a branch, merged or not (§4.4). A copy of `.bitfort/` committed in another folder is refused while git tracks both (§4.4). Rotating the underlying credential remains the real fix for a leaked value (§8). |
+| Attacker with repo write access restoring an **older, validly-signed** `vault.enc` from history, to bring back a superseded value | Yes, for a vault whose history git holds, in a full git repository | A payload signed for an older `roster_version` is refused on every read, which covers the case that matters most: a vault predating a `member rm` cannot be replayed to hand back what the removed member knew. A vault restored from *within the same roster version* (an ordinary `set`, later changed) verifies, so git is the witness: a `vault.enc` that repeats a version that a later commit in HEAD's history replaced is refused (§4.4), at every path the project was committed at, so a commit that moves or renames the project folder, or replaces it with a submodule, does not start the vault's history again. Like anti-rollback, this needs the history; outside a repository or in a shallow clone it cannot run, and that is reported (§4.3). It does not see the same signed payload encrypted again by a holder of a decryption key, which makes a version no commit holds (§4.4, §7.2), nor a version that only ever existed on a branch HEAD's history does not hold (§4.4). A copy of `.bitfort/` committed in another folder is refused while git tracks both (§4.4). Rotating the underlying credential remains the real fix for a leaked value (§8). |
 | Replaying a valid vault from another environment or another project | Yes | The signed payload carries `env` and `project_id`; both are checked on decrypt (§4.4). |
 | A secret removed with `bitfort unset` coming back through an ordinary merge, so a value withdrawn on one branch is live again | Partially | `resolve` merges three-way against the common ancestor, so an *accidental* merge no longer undoes a deletion (§4.5). All three inputs are index stages, never the conflict markers in the file, so nobody can hand the merge a chosen ancestor or force it onto a two-way path by writing `vault.enc`. What remains is that whoever can push chooses the *branch point*, and so the ancestor: a branch taken before a secret was first set makes their side read as **adding** it, which is an ordinary conflict-free merge, and a branch taken before the vault existed produces an add/add with no ancestor at all. Both are indistinguishable from a teammate legitimately adding that name. `resolve` therefore names every secret a merge adds, changes or removes, and warns whenever it has no ancestor. Closing it needs a monotonic vault version or deletion tombstones in the signed payload (§4.4). |
 | A **roster member** re-encrypting the vault to their own extra key, so someone with no seat can read every value | Partially | A signature says who wrote a file, not who can open it, so every read also checks that the ciphertext carries exactly as many recipient stanzas as the roster it was written for has members (§4.4). Only the size of the audience is checkable - a stanza does not name its recipient - and a member who can read the values can pass them on by other means; the check catches the file that quietly stays readable to an outsider. |
@@ -467,9 +467,24 @@ sibling file means a vault without one is not representable.
   repeats a version that a later commit in HEAD's history replaced is refused by every read
   and write, and `verify` and `status` report it, with or without an identity: the version is
   the hash of the age file inside the armor, which needs no key to read, so a CI gate with no
-  identity, or one with no seat, sees it too. Only a commit that holds a version none of its
-  ancestors held counts as replacing a version, so a commit that put an older file back replaces
-  nothing, and restoring the version it undid reads again. A `set` never writes the same version
+  identity, or one with no seat, sees it too. A later commit replaces a version only by holding
+  one that no ancestor of the commit holding the older version held, so a commit that put an
+  older file back replaces nothing, and restoring the version it undid reads again. The ancestors
+  are those of the commit holding the older version, fixed once it is made, never those of the
+  later commit, which a merge can give any line it likes: a line that never held the older
+  version (an orphan branch, or one forked before it) can hold a copy of the rotated vault, taken
+  from the pull request before it merges, and be merged with `-s ours`, which changes nothing;
+  the rotation, squash- or rebase-merged after it, would then hold a version an ancestor of it
+  held and replace nothing, and the leaked vault put back after it would pass. So a merge that
+  leaves a line's version out replaces that version, and the version committed later is refused,
+  a copy of the rotated vault merged that way included: after such a merge the rotation itself is
+  refused, with no version to restore, until `rotate` re-signs it. The file ends at a commit that
+  holds no vault at its path, and what is written there later is another file: a version held
+  before that commit is not held before the later one. Else the vault moved to another folder
+  first, so that its path holds nothing when the merge leaves the line's copy out, makes the older
+  vault written back at the path after the merge one that the rotated vault came before. A version
+  is never named as the one to restore when every commit that holds the refused one descends from
+  a commit that holds it: it is older, though it can pass. A `set` never writes the same version
   twice (each encryption is fresh), so ordinary use never repeats a version; a `git revert` of a
   secret change does, and is refused too, since the commit that put the file back says nothing
   about who chose it. The commit graph decides, not commit dates or first parents, which the
@@ -492,8 +507,9 @@ sibling file means a vault without one is not representable.
   History is read at every path the project was committed at, as the roster ceiling reads
   `keys.json` (§4.3): the `vault.enc` beside each committed `keys.json` whose roster names this
   project and environment, at any path, in the repository that holds the project and in each one
-  that holds it as a submodule. A version is new only if no ancestor held it where the file was
-  in that ancestor: at the same path, or where a move took it from. A copy in another folder is
+  that holds it as a submodule. A version is new only if no ancestor of the commit holding the
+  older version held it where the file was in that ancestor: at the same path, or where a move
+  took it from. A copy in another folder is
   another file, so a copy of a rotated vault committed before the rotation does not make the
   rotation a version put back. A replacement at any of these paths counts: a version replaced
   in the folder the project was in is not new in the folder it moved to, or in a submodule put
@@ -504,9 +520,13 @@ sibling file means a vault without one is not representable.
   place is. So an older vault put back in the commit that moves the folder is refused, and the
   version that commit undid can be restored: the refusal names it, with the `git cat-file blob`
   command that writes it from the old path to the new one (`git checkout` of a commit that
-  holds the file at another path would fail). One honest history reads as a replacement, and
-  `rotate` is its repair: a project folder made into a submodule, since the repository around it
-  shows the vault removed and the submodule's history starts with a copy. What a commit holds at
+  holds the file at another path would fail). Two honest histories read as a replacement, and
+  `rotate` is their repair: a project folder made into a submodule, since the repository around
+  it shows the vault removed and the submodule's history starts with a copy; and a version that a
+  merge took from a branch forked before the main line's version (`git checkout --theirs`, not
+  `bitfort resolve`), restored after that main line version was put back, since the branch never
+  held the version put back, so the commit that put it back reads as a change of the branch's
+  version. What a commit holds at
   each path is read from its tree, and each file by its blob id, as the roster ceiling reads its
   files: a commit chooses its paths, and git cannot be asked about one with a newline in it by
   name (`cat-file --batch` reads a newline as the end of a request). These queries run with
@@ -522,12 +542,24 @@ sibling file means a vault without one is not representable.
   followed only to a file in the work tree being read, so a committed link cannot lead the read to
   `/dev/fd/0`, which macOS opens as the command's own input, or to a file whose read never ends; a
   copy whose `config.toml` leads out of the tree is not looked at. Every `config.toml` that BitFort
-  reads, the project's own included, must be a regular file of at most 64 KiB.
+  reads, the project's own included, must be a regular file of at most 64 KiB. A copy of
+  `keys.json` and `vault.enc` with no `config.toml` is not refused: it is no project, so every
+  command run in its folder stops on the missing `config.toml`, and its vault is read as one more
+  path of the project's history. Such a copy is also a way to move the vault out of sight (below).
   `rotate` re-signs a repeated version with a warning, the repair when that older version is the
-  one wanted. Not seen: versions from a branch never merged into HEAD, a limit that holds after such
-  a branch is merged too (`git merge -s ours`, then the branch's vault checked out and committed: a
-  version the merge holds and an ancestor on the branch held, which no commit replaced; squash and
-  rebase merges leave such versions on pull request refs); old values a member re-signs, since a
+  one wanted. Not seen: versions that HEAD's history does not hold, from a branch never merged
+  into HEAD (squash and rebase merges leave a pull request's earlier versions on its ref, out of
+  HEAD's history); a vault moved out of sight, since the history follows the file across a move:
+  a pusher who moves the older vault into another folder (a copy of the environment folder, or a
+  folder no `keys.json` of the project was ever committed in, which is never read) can have the
+  rotation land on another line of the file, or in that folder, where a merge follows the move,
+  then move the older vault back, and no rule that reads only the tree and its history tells such a
+  move from a folder the project really moved to, or from another project made later in the folder
+  it left. In such a history the refusal of the rotated vault can also name the older vault as the
+  one to restore: a pusher who commits a copy of the rotated vault on a line that never held the
+  older one makes the rotated vault no longer later than the older one for every commit that
+  holds it, and the history then reads exactly as an honest one in which the older vault was put
+  back, with the two versions swapped. Old values a member re-signs are not seen either, since a
   member may write any values; and an older signed payload encrypted again by any holder of a
   decryption key, a read-only agent included, since the new version is in no commit (§7.2). Anyone
   can encrypt to the roster's public keys, so a non-member can also commit a new age file: every

@@ -2899,7 +2899,7 @@ impl VaultState {
                 }
                 match vault.drift(&verified.roster) {
                     Drift::Current => {
-                        let replaced = project.vault_replaced_by(env, verified, &vault);
+                        let replaced = project.vault_replaced_by(verified, &vault);
                         Self::Unlocked(Box::new(vault)).or_replayed(replaced)
                     }
                     drift => Self::Drifted(drift),
@@ -3065,7 +3065,7 @@ impl VaultState {
             Self::Conflicted(_) => Some(
                 "a merge or rebase stopped on the vault - run `bitfort resolve` to merge its two sides",
             ),
-            Self::Replayed(Replacement::Newer(_)) => Some(
+            Self::Replayed(Replacement::Newer(_) | Replacement::Moved { .. }) => Some(
                 "the vault repeats an older version that a later commit replaced - restore the newer one from git history, or re-sign this one with `bitfort rotate` if it is the one you want",
             ),
             Self::Replayed(Replacement::Removed(_) | Replacement::Replaced(_)) => Some(
@@ -3124,6 +3124,14 @@ impl VaultState {
             }
             Self::Replayed(Replacement::Newer(commit)) => {
                 json!({ "unlocked": false, "reason": "replayed", "newer_in": commit })
+            }
+            Self::Replayed(Replacement::Moved { commit, from }) => {
+                json!({
+                    "unlocked": false,
+                    "reason": "replayed",
+                    "newer_in": commit,
+                    "newer_at": String::from_utf8_lossy(from),
+                })
             }
             Self::Replayed(Replacement::Removed(commit)) => {
                 json!({ "unlocked": false, "reason": "replayed", "removed_in": commit })
@@ -3591,7 +3599,7 @@ fn open_vault(
     check_replay(
         project,
         env,
-        project.vault_replaced_by(env, verified, &vault)?,
+        project.vault_replaced_by(verified, &vault)?,
         intent,
     )?;
     Ok(vault)
@@ -3603,7 +3611,9 @@ fn open_vault(
 /// git history shows it, and its values may be ones changed since. Refused like a vault behind
 /// the roster; `rotate` re-signs it with a warning, the repair when that older version is the
 /// one wanted. Only a commit that holds a version has one to restore: `git checkout` of a
-/// commit that removed the file fails.
+/// commit that removed the file fails. A version held only in another folder (the one the
+/// project moved from, or a copy) is read from there with `git cat-file`, which writes the bytes
+/// the commit holds.
 fn check_replay(
     project: &bitfort_core::Project,
     env: &str,
@@ -3626,12 +3636,30 @@ fn check_replay(
             // The absolute path, quoted: git resolves a relative one against the current
             // folder, and bitfort runs from any folder of the project.
             let path = dotenv::shell_word(project.vault_path(env).as_os_str());
+            let from_history = " Restore the newer one from git history.";
             let restore = match (&replacement, path) {
                 (Replacement::Newer(commit), Some(path)) => format!(
                     " Restore the newer one with `git checkout {} -- {path}`.",
                     bitfort_core::git::short(commit)
                 ),
-                (Replacement::Newer(_), None) => " Restore the newer one from git history.".into(),
+                (Replacement::Moved { commit, from }, Some(path)) => {
+                    let mut object =
+                        std::ffi::OsString::from(format!("{}:", bitfort_core::git::short(commit)));
+                    object.push(bitfort_core::git::path_from_bytes(from));
+                    // Git on macOS composes the Unicode of an argument, and a commit can hold
+                    // the name decomposed.
+                    let git = if from.is_ascii() {
+                        "git"
+                    } else {
+                        "git -c core.precomposeunicode=false"
+                    };
+                    dotenv::shell_word(&object).map_or(from_history.into(), |object| {
+                        format!(
+                            " Restore the newer one with `{git} cat-file blob {object} > {path}`."
+                        )
+                    })
+                }
+                (Replacement::Newer(_) | Replacement::Moved { .. }, None) => from_history.into(),
                 (Replacement::Removed(_) | Replacement::Replaced(_), Some(path)) => {
                     format!(" See `git log -- {path}` before you re-sign it.")
                 }
@@ -3661,6 +3689,11 @@ fn replaced(replacement: &Replacement) -> String {
                 bitfort_core::git::short(commit)
             )
         }
+        // Not the path: a commit chose it, and it can hold control characters.
+        Replacement::Moved { commit, .. } => format!(
+            "commit {} holds a newer one in another folder",
+            bitfort_core::git::short(commit)
+        ),
         Replacement::Removed(commit) => format!(
             "commit {} removed it or replaced it with a file that is no vault, and no later \
              version would pass this check",

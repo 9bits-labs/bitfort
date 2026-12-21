@@ -43,6 +43,20 @@ holds the newer vault, and the command that restores it:
 git checkout <commit> -- .bitfort/environments/<env>/vault.enc
 ```
 
+If the newer vault is in another folder, for example the folder the project was in before a
+move, `git checkout` cannot put it at this path. The message then prints a command that copies it
+from that folder:
+
+```bash
+git cat-file blob '<commit>:<old folder>/.bitfort/environments/<env>/vault.enc' > '<path to vault.enc>'
+```
+
+For a path that is not ASCII, the command starts with `git -c core.precomposeunicode=false`.
+
+If you made the project folder into a submodule, the repository around it shows the vault
+removed, and every command refuses the vault. Check the values, then run `bitfort rotate` in the
+project folder and commit.
+
 If you want the older values, re-sign them, then commit:
 
 ```bash

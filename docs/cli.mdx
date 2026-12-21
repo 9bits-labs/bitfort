@@ -319,6 +319,8 @@ whenever the check cannot run in full. Use `--strict` in CI, with the full histo
 `verify` also checks that the vault is not an older one put back. It fails when `vault.enc`
 repeats a version that a later commit replaced, and names the commit that holds a newer one.
 This check reads only the encrypted file and the Git history, so it runs with no identity too.
+It reads the history at every path where the project was committed, so a commit that moves
+the project folder does not hide an older vault.
 
 `verify` also checks that a member of the roster signed the vault. The signature is inside the
 encrypted vault, so this check needs an identity that can open it. A read-only identity is

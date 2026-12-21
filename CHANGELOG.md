@@ -58,6 +58,17 @@ into that version's GitHub release notes.
   the repository's `node_modules` there. dotenvx before 1.55.0 put the file's path into a shell
   command line, where a folder name could run a command, and dotenvx 1.55 took the file's private
   key from dotenvx Ops whatever the environment said, so a command in an encrypted value ran.
+- An older `vault.enc` put back in the commit that moves or renames the project folder, or that
+  replaces the folder with a submodule, is refused. bitfort reads the vault's history at every
+  path where the project was committed, in the repository and in each one that holds it as a
+  submodule. 0.2.1 read it only at the project's current path, so `get` printed the older values
+  and `verify --strict` passed.
+- When you make a project folder into a submodule, every command refuses its vault until you run
+  `bitfort rotate`, because the repository around the submodule shows the vault removed.
+- bitfort reads the vault's history from git's trees, so a path with a newline in it is read
+  too, and on macOS so is a folder name that a commit holds decomposed (as a commit made on
+  Linux can). Commands such as `set`, `get`, `run` and `verify` now work in a project folder
+  whose path holds a newline; 0.2.1 refused them. `resolve` still refuses there.
 
 ## 0.2.1 - 2026-12-20
 

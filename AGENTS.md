@@ -155,6 +155,10 @@ Load-bearing. A change that breaks one is a regression even if tests pass. Detai
    folded into a zero. The witness `git` comes from an absolute `PATH` entry only
    (`crates/core/src/search_path.rs`): a relative entry such as `node_modules/.bin` is a folder
    of the repository, which would then choose the `git` that answers.
+   The trust anchor has a witness too: `config.toml` is unsigned, so every path that verifies the
+   roster refuses one whose anchor or `project_id` is not the first committed in HEAD's history, or
+   does not match `BITFORT_ANCHOR` when that is set. Never decide from `config.toml` which project a
+   commit's vault belongs to: one put beside a rotated vault would hide the rotation.
 4. **Deterministic signing bytes.** Roster and vault signatures are over RFC 8785 JCS with a
    per-payload domain tag, never ad-hoc key sorting - a byte-for-byte mismatch silently breaks
    verification. A signed field is never conditionally serialized: presence must not depend on

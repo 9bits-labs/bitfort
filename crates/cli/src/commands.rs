@@ -203,7 +203,7 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
         "one maintainer - a lost key loses the vault; add a second before relying on it",
     )?;
     ui.blank()?;
-    ui.hint("publish the anchor out-of-band (README/Slack) - the one human trust step")?;
+    ui.hint("publish the anchor out-of-band (README/Slack), and pin it in CI with BITFORT_ANCHOR")?;
     if !to_commit.is_empty() {
         let why = if committed {
             "the instructions for coding agents"
@@ -1108,6 +1108,7 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
             "environment": env,
             "anchor": config.trust_anchor_fingerprint,
             "anchor_words": wordlist::anchor_words(&config.trust_anchor_fingerprint),
+            "anchor_pinned": verified.as_ref().ok().map(|v| v.anchor_pinned),
             "rollback_enforced": enforced,
             "strict": strict,
             "exit_code": code,
@@ -1132,11 +1133,14 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
         }
         outln!("(compare the anchor against the value published out-of-band, e.g. the README)")?;
         match &verified {
-            Ok(v) => outln!(
-                "OK: roster v{} verified, {} member(s).",
-                v.roster.roster_version,
-                v.roster.members.len()
-            )?,
+            Ok(v) => {
+                outln!("anchor pin:   {}", anchor_pin_line(v))?;
+                outln!(
+                    "OK: roster v{} verified, {} member(s).",
+                    v.roster.roster_version,
+                    v.roster.members.len()
+                )?
+            }
             // The way out that every other command gives, under this command's `FAILED:`.
             Err(e @ bitfort_core::Error::Conflicted { .. }) => {
                 ui.report_as("FAILED:", &roster_conflict(project, env, e));
@@ -1170,15 +1174,23 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
     }
     ui.hint("compare the anchor with the value published out-of-band (e.g. the README)")?;
     match &verified {
-        Ok(v) => ui.status(
-            Level::Ok,
-            "roster",
-            &format!(
-                "v{} verified · {} member(s)",
-                v.roster.roster_version,
-                v.roster.members.len()
-            ),
-        )?,
+        Ok(v) => {
+            let level = if v.anchor_pinned {
+                Level::Ok
+            } else {
+                Level::Info
+            };
+            ui.status(level, "pin", anchor_pin_line(v))?;
+            ui.status(
+                Level::Ok,
+                "roster",
+                &format!(
+                    "v{} verified · {} member(s)",
+                    v.roster.roster_version,
+                    v.roster.members.len()
+                ),
+            )?
+        }
         Err(e @ bitfort_core::Error::Conflicted { .. }) => {
             ui.report(&roster_conflict(project, env, e));
             return Ok(code);
@@ -1210,6 +1222,16 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
         }
     }
     Ok(code)
+}
+
+/// Whether `BITFORT_ANCHOR` was there to compare the anchor with, for `verify`. A pin that does not
+/// match is a failed verification.
+fn anchor_pin_line(verified: &Verified) -> &'static str {
+    if verified.anchor_pinned {
+        "matches BITFORT_ANCHOR"
+    } else {
+        "not set - set BITFORT_ANCHOR to the published anchor, so CI compares it"
+    }
 }
 
 /// `bitfort get KEY`: decrypt and print one value (read path). Guarded: it warns on

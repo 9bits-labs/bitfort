@@ -15,6 +15,7 @@ against. Read [Not defended](#not-defended) before you rely on BitFort.
 | A tool or a person scraping a plain-text `.env` at rest | No such file exists in the tree. `.env*` stays ignored by Git. |
 | Someone with write access adding their own key to the roster, to receive the next update | The roster is signed by a maintainer. An unsigned change is rejected before anything is encrypted. |
 | Someone with write access replacing `vault.enc` with their own values | The payload is signed inside the ciphertext. Every read verifies it against the roster and refuses a vault no member wrote. |
+| Someone with write access replacing the whole `.bitfort` folder with a project of their own | Every command compares the trust anchor and the project id in `config.toml` with the first ones committed in the Git history, and refuses another project. A change of the folder's path in the same commit does not hide it. Where the history does not show the change, only a pinned anchor finds it. See [Check the anchor on a fresh clone](#check-the-anchor-on-a-fresh-clone). |
 | Replaying a valid vault from another environment or another project | The signed payload names the project and the environment. Both are checked on decrypt. |
 | Reverting `keys.json` to an older signed roster, to re-add a removed member | `roster_version` must be at least the highest ever committed, so downgrades are rejected. This check needs the full Git history of the roster. [Defended partially](#defended-partially) lists when that history is missing. |
 | A dev-environment member reading production secrets | Each environment has its own roster and vault. Production is encrypted only to its own members. |
@@ -95,8 +96,23 @@ find it is to compare the trust anchor with a value published outside the reposi
 bitfort anchor
 ```
 
-Publish that value. Ask every new contributor to run `bitfort verify` and compare it. This is
-the only check a person must do, and BitFort does not do it for you.
+Publish that value. Ask every new contributor to run `bitfort verify` and compare it, or to set it
+as `BITFORT_ANCHOR`. This is the only check a person must do. After it, BitFort refuses a project
+that does not match the variable. See [Pin the trust anchor](/docs/cli#pin-the-trust-anchor).
+
+With no `BITFORT_ANCHOR`, BitFort compares the anchor with the first one committed in the history of
+the checked-out commit. That finds a replaced project in a merged pull request. It does not find one
+in these cases:
+
+- A shallow clone, which does not hold the first commit of the project. BitFort warns that it cannot
+  enforce rollback protection there, and `verify --strict` fails.
+- A fresh clone of a rewritten history, or a branch that shares no history with yours.
+- A new `.bitfort` in a folder below the project, or in another folder after a separate commit
+  removed the first one. A repository can hold several projects, so BitFort takes it for a new one,
+  and a command run in that folder uses it.
+
+Set `BITFORT_ANCHOR` in CI, where no person compares the anchor. See
+[CI and headless use](/docs/ci).
 
 ## The cryptography
 

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use crate::chain::Chain;
-use crate::config::Config;
+use crate::config::{AnchorPin, Config, ProjectKey, ENV_ANCHOR};
 use crate::dotenv;
 use crate::error::{Error, Result};
 use crate::git;
@@ -124,6 +124,9 @@ pub struct Verified {
     pub roster: Roster,
     pub chain: Chain,
     pub guard: RollbackGuard,
+    /// Whether [`ENV_ANCHOR`] pins the project from outside the repository. It matched, or there
+    /// would be no `Verified`.
+    pub anchor_pinned: bool,
     /// The vault's path relative to the git root, for reading its history (see
     /// [`Project::history_rel`]). `None` outside a repository.
     pub(crate) own_vault: Option<String>,
@@ -1798,8 +1801,9 @@ impl Project {
         Ok(HookInstall::Installed(hook))
     }
 
-    /// Every committed `keys.json` and `chain.json` of every environment in the repositories of
-    /// `tips` (each with the commits its history is read from), from one history walk in each,
+    /// Every committed `config.toml`, and `keys.json` and `chain.json` of every environment, in the
+    /// repositories of `tips` (each with the commits its history is read from), from one history
+    /// walk in each,
     /// kept for later runs ([`crate::history`]). A pattern that can match any path lets git skip
     /// no commit, so each walk reads all of history, and `status` and `env list` verify every
     /// environment: one walk serves them all.
@@ -1807,15 +1811,15 @@ impl Project {
         &self,
         tips: &[(PathBuf, Vec<String>)],
     ) -> Result<Vec<(PathBuf, Vec<u8>, String)>> {
-        // Any name three folders below a `.bitfort`: which of them are this environment's files
-        // is decided by what the disk folds them to (see [`signed_name`]), not by a pattern.
-        let pattern = format!(":(top,glob,icase)**/{DIR_NAME}/*/*/*");
+        // Any name below a `.bitfort`: which of them are the project's files is decided by what
+        // the disk folds them to (see [`signed_name`], [`config_name`]), not by a pattern.
+        let pattern = format!(":(top,glob,icase)**/{DIR_NAME}/**");
         let mut files = Vec::new();
         for (repository, from) in tips {
             let found = self
                 .histories
                 .signed_files(repository, from, &pattern, |path| {
-                    signed_name(path).is_some()
+                    signed_name(path).is_some() || config_name(path)
                 })?;
             files.extend(
                 found
@@ -1856,11 +1860,14 @@ impl Project {
     /// The same walk finds where the vault's history is ([`VaultHistory`]): the folder of every
     /// committed roster of this project and environment is one the vault was in, and each full
     /// history read is returned with the `vault.enc` paths of those folders.
+    ///
+    /// It also finds every committed `config.toml`, which [`Self::refuse_another_project`] judges
+    /// in each repository whose history is full.
     fn rollback_guard(
         &self,
         env: &str,
         current: &Roster,
-        config: &Config,
+        (config, pin): (&Config, Option<&AnchorPin>),
         root: Option<(&Path, &str)>,
         own: &git::RepoState,
         outers: &[PathBuf],
@@ -1985,6 +1992,19 @@ impl Project {
                 highest = current.roster_version + 1;
             }
         }
+        // Decided before a cut history is reported, as the ceiling is, so a shallow submodule put
+        // in place of the project folder cannot hide what the repository around it shows.
+        let current_project = ProjectKey::of(config);
+        for ((repository, _), head) in repositories.iter().zip(&heads) {
+            if let Some(head) = head {
+                let committed: Vec<(&[u8], &String)> = files
+                    .iter()
+                    .filter(|(held_in, path, _)| held_in == repository && config_name(path))
+                    .map(|(_, path, id)| (path.as_slice(), id))
+                    .collect();
+                self.refuse_another_project(&current_project, pin, repository, head, &committed)?;
+            }
+        }
         // Past a shallow history's cut a newer roster can hide, so a ceiling that does not refuse
         // is not enforced. This is decided after every repository is read, so a shallow submodule
         // in place of the project folder (`shallow = true` in `.gitmodules`) cannot hide the
@@ -2021,6 +2041,90 @@ impl Project {
             return Ok((RollbackGuard::Uncommitted, vault_histories));
         }
         Ok((RollbackGuard::Enforced { highest }, vault_histories))
+    }
+
+    /// Refuse while `config.toml` names another project (`current`), by its trust anchor or its
+    /// project id, than the first one committed in the history of `head` in `repository`.
+    ///
+    /// Nothing signs `config.toml`, and a roster is checked against the anchor it holds. So someone
+    /// with no key who can push can replace the whole `.bitfort` with one of their own, and every
+    /// signature in it is good. The project id counts because one identity gives every project it
+    /// starts the same anchor. The first project is the one to compare with, not any earlier one,
+    /// or a replacement that was found and taken out would refuse the real project for good. Where
+    /// two lines of history that each began a project were merged, git cannot tell which of them
+    /// came first, so both are first and one of them refuses.
+    ///
+    /// `committed` are the path and blob id of every `config.toml` in that history, those of other
+    /// projects in the repository too: the folder may have been moved from any of these paths.
+    /// Where no other project was ever committed this asks git nothing.
+    ///
+    /// The vaults that a replacement committed still count as newer ones after it is taken out
+    /// ([`Self::vault_replaced_by`]), so the real vault is refused until `rotate`. Which project a
+    /// commit's vault belongs to cannot be read without a key: its `config.toml` is unsigned, and
+    /// one of another project put beside a rotated vault would hide the rotation.
+    fn refuse_another_project(
+        &self,
+        current: &ProjectKey,
+        pin: Option<&AnchorPin>,
+        repository: &Path,
+        head: &str,
+        committed: &[(&[u8], &String)],
+    ) -> Result<()> {
+        let ids: BTreeSet<&String> = committed.iter().map(|(_, id)| *id).collect();
+        let ids: Vec<String> = ids.into_iter().cloned().collect();
+        let only_current = self
+            .histories
+            .blobs(repository, &ids)?
+            .iter()
+            .filter_map(|bytes| ProjectKey::from_committed(bytes))
+            .all(|project| project == *current);
+        if only_current {
+            return Ok(());
+        }
+
+        // The path built from the project's, then every other, of which some can be the same file
+        // as git spells it.
+        let config_path = self.config_path();
+        let lexical = relativize_under_root(repository, &config_path)?.into_bytes();
+        let others: BTreeSet<&[u8]> = committed
+            .iter()
+            .map(|(path, _)| *path)
+            .filter(|path| *path != lexical)
+            .collect();
+        let mut paths = vec![lexical];
+        paths.extend(others.into_iter().map(<[u8]>::to_vec));
+        let own = (0..paths.len())
+            .filter(|&at| {
+                at == 0
+                    || same_file(
+                        &repository.join(git::path_from_bytes(&paths[at])),
+                        &config_path,
+                    )
+            })
+            .collect();
+        for first in self
+            .histories
+            .first_projects(repository, head, paths, own)?
+        {
+            if first != *current && !pin.is_some_and(|pin| pin.accepts_change_from(&first)) {
+                // Unsigned fields, so any character can be in them.
+                let shown = |field: &str| dotenv::escaped(field.as_bytes());
+                return Err(Error::Verification(format!(
+                    "config.toml names another project than the first one committed in this \
+                     history: that one has trust anchor {} and project id {}, and this one has \
+                     trust anchor {} and project id {}. Someone who can push can replace the \
+                     whole `.bitfort` with their own, so every command refuses. If your team did \
+                     not start the project again, take the change out with `git revert`. If a \
+                     maintainer confirms the new values outside the repository, set {ENV_ANCHOR} \
+                     to `<trust anchor>/<project id>` with those values.",
+                    shown(&first.anchor),
+                    shown(&first.project_id),
+                    shown(&current.anchor),
+                    shown(&current.project_id),
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Every index entry below a `.bitfort` folder, in any ASCII case and under any folder of
@@ -2464,6 +2568,10 @@ impl Project {
         let index = self.indexed_files(root.as_deref())?;
         self.refuse_redirected_paths(env, root.as_deref(), &index)?;
         let config = self.load_config()?;
+        let pin = AnchorPin::from_env()?;
+        if let Some(pin) = &pin {
+            pin.check(&ProjectKey::of(&config))?;
+        }
         let outers = match &root {
             Some(root) => {
                 self.refuse_converted_files(env, root, &index)?;
@@ -2505,7 +2613,7 @@ impl Project {
             self.rollback_guard(
                 env,
                 &roster,
-                &config,
+                (&config, pin.as_ref()),
                 root.as_deref().zip(own_vault.as_deref()),
                 &own,
                 &outers,
@@ -2522,6 +2630,7 @@ impl Project {
             roster,
             chain,
             guard,
+            anchor_pinned: pin.is_some(),
             own_vault,
             vault_histories,
         })
@@ -5804,6 +5913,7 @@ mod tests {
             roster: now,
             chain: Chain::new(),
             guard: RollbackGuard::NoRepository,
+            anchor_pinned: false,
             own_vault: None,
             vault_histories: Vec::new(),
         };

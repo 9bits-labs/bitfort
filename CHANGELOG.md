@@ -4,6 +4,23 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## Unreleased
+
+- A `.bitfort` replaced by another project is refused. Someone who could push and had no key could
+  delete `.bitfort`, run `init` with a key of their own, add your CI identity from the public keys
+  in `keys.json`, and set their own values. After a merge, `run` gave those values and
+  `verify --strict` passed. Every command that reads the roster now compares the trust anchor and
+  the project id in `config.toml` with the first ones committed in the Git history. After you take
+  such a change out with `git revert`, the vault check says that the vault repeats an older version:
+  a maintainer checks the values and runs `bitfort rotate`.
+- `BITFORT_ANCHOR` pins the trust anchor from outside the repository, also in a shallow clone.
+  Set it to the anchor, or to `<trust anchor>/<project id>`, and every command that reads the
+  roster refuses a project that does not match. An empty value is an error. `verify` prints
+  whether the pin is set, and `verify --json` has `anchor_pinned`.
+- A project that your team started again in the same folder is refused too, and so is one that two
+  branches each started before they were merged. Set `BITFORT_ANCHOR` to the
+  `<trust anchor>/<project id>` you want, on each machine and in CI.
+
 ## 0.2.3 - 2026-12-21
 
 - `verify` gives the way out for a `keys.json` with Git conflict markers, as the other commands

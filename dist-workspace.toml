@@ -20,6 +20,7 @@ github-attestations-phase = "host"
 tap = "9bits-labs/homebrew-tap"
 publish-jobs = ["homebrew"]
 # Each pull request builds every target, so a broken platform shows before a release tag.
+# release.yml skips the ones that change only documents.
 pr-run-mode = "upload"
 # No build cache: a release binary is built from a clean checkout only.
 cache-builds = false

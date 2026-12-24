@@ -65,11 +65,11 @@ build). `lint.yml` lints
 the workflows. `mutants.yml` runs cargo-mutants on the lines each pull request changes, and on
 the whole scope each week; `.cargo/mutants.toml` sets the scope and says what to do with a
 missed mutant. `release.yml` builds the release archives (macOS and static-musl Linux, arm64 and
-x86_64) and the Homebrew formula with dist (`dist-workspace.toml`) on each pull request, and
-publishes them on a version tag; its header lists the hand edits that `dist generate` would
-undo. The formula job runs only for a stable tag, so `formula-rehearsal.yml` runs its commit step
-against a branch of the tap, then installs from it, for each pull request that changes
-release.yml.
+x86_64) and the Homebrew formula with dist (`dist-workspace.toml`) on each pull request
+that changes more than documents (`paths-ignore` lists them), and publishes them on a version tag;
+its header lists the hand edits that `dist generate` would undo. The formula job runs only for a
+stable tag, so `formula-rehearsal.yml` runs its commit step against a branch of the tap, then
+installs from it, for each pull request that changes release.yml.
 CI does not replace this loop: it does not drive the command you changed, and it runs no
 review.
 

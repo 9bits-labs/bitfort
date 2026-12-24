@@ -255,6 +255,9 @@ fn resolve_names_a_secret_the_merge_brings_back() {
         f.dir.path(),
         &["checkout", "-q", "-b", "old", before_secret.trim()],
     );
+    // Later than the date of the first `set`, which is up to a second ahead of the clock when it
+    // follows `init` at once: the same values signed with that date are the same payload.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
     bf(f.dir.path(), &f.id)
         .args(["set", "SECRET=leaked"])
         .assert()

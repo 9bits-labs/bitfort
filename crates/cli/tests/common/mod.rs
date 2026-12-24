@@ -17,7 +17,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
-use bitfort_core::{clock, Identity, Member, Project, Role, Roster, Vault};
+use bitfort_core::{clock, Chain, Identity, Member, Project, Role, Roster, Vault};
 use tempfile::TempDir;
 
 /// Make a pipe (FIFO) at `path`. A read of it waits for a writer.
@@ -278,6 +278,45 @@ pub fn write_vault(
         vault.set(key, *value).unwrap();
     }
     std::fs::write(vault_path(dir, env), vault.encrypt(roster, signer).unwrap()).unwrap();
+}
+
+/// Two files that hold one payload `signer` signed, encrypted to the first of `rosters` and to the
+/// second: an older vault, and what someone who can open it makes by encrypting it again. A
+/// payload holds its date in whole seconds and Ed25519 signs the same bytes the same way, so two
+/// vaults written in one second are that pair.
+pub fn encrypted_twice(
+    rosters: [&Roster; 2],
+    signer: &Identity,
+    vars: &[(&str, &str)],
+) -> (String, String) {
+    let write = |roster: &Roster| {
+        let mut vault = Vault::new(roster.env.as_str());
+        for (key, value) in vars {
+            vault.set(key, *value).unwrap();
+        }
+        let file = vault.encrypt(roster, signer).unwrap();
+        let vault = Vault::decrypt(&file, signer, roster, &Chain::new(), &roster.env).unwrap();
+        (vault.provenance().unwrap().written_at.clone(), file)
+    };
+    loop {
+        let [(first_date, first), (again_date, again)] = rosters.map(write);
+        if first_date == again_date {
+            assert_ne!(first, again);
+            return (first, again);
+        }
+    }
+}
+
+/// The path of the environment's vault from the project root, as git names it.
+pub fn vault_rel(dir: &Path, env: &str) -> String {
+    let project = project(dir);
+    let vault = project.vault_path(env);
+    vault
+        .strip_prefix(project.root())
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string()
 }
 
 /// Put the vault into a git merge conflict: edit it on `main`, edit it again on a `feature`

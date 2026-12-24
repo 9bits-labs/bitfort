@@ -20,6 +20,18 @@ into that version's GitHub release notes.
 - A project that your team started again in the same folder is refused too, and so is one that two
   branches each started before they were merged. Set `BITFORT_ANCHOR` to the
   `<trust anchor>/<project id>` you want, on each machine and in CI.
+- An older vault that someone decrypted and encrypted again is now refused. Anyone who can open the
+  vault, a read-only agent included, could take an older `vault.enc` from the history, encrypt the
+  same signed contents to the same members, and commit the result: `run` and `get` gave the older
+  values, and `verify --strict` passed. A command that opens the vault now also opens the earlier
+  vaults in the Git history, and refuses one whose signed contents a later commit replaced. The
+  first read after a vault changes opens the earlier vaults once. Later reads use what it kept in
+  the git directory: hashes of the encrypted files, never of their contents.
+- `verify` and `status` say when no identity opened the vault that they did not check for such a
+  file, and `--json` gives `"encrypted_again_checked": false`. `verify --strict` still passes there.
+  In `--json`, a vault refused as an older one has a new field, `"encrypted_again"`.
+- A vault is dated at least one second after the vault it was changed from, so two changes in one
+  second do not get the same signature.
 
 ## 0.2.3 - 2026-12-21
 

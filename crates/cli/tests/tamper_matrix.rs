@@ -54,6 +54,10 @@ const BY_DESIGN: &[(&str, &str)] = &[
         "rotate",
         "vault.enc from before a later change, same roster",
     ),
+    (
+        "rotate",
+        "vault.enc from before a later change, encrypted again",
+    ),
 ];
 
 /// Which signed files a command reads. Each level includes the one before it.
@@ -168,6 +172,14 @@ struct Tamper {
     hits: Reads,
     /// Change the project copy at the path; the identity is the project's maintainer.
     apply: fn(&Path, &Identity),
+}
+
+/// Commit the vault alone: the staged file that `scan --staged` reads stays staged.
+fn commit_vault(dir: &Path) {
+    git(
+        project(dir).root(),
+        &["commit", "-q", "-m", "a vault", "--", &vault_rel(dir, ENV)],
+    );
 }
 
 fn tampers() -> Vec<Tamper> {
@@ -444,14 +456,28 @@ fn tampers() -> Vec<Tamper> {
                     .args(["--yes", "set", "API_KEY=changed-value"])
                     .assert()
                     .success();
-                let root = project(dir).root().to_path_buf();
-                let relative = vault.strip_prefix(&root).unwrap().to_str().unwrap();
-                // Only the vault: the staged file `scan --staged` reads stays staged.
-                git(
-                    &root,
-                    &["commit", "-q", "-m", "change API_KEY", "--", relative],
-                );
+                commit_vault(dir);
                 fs::write(&vault, before).unwrap();
+            },
+        },
+        Tamper {
+            // The same older vault, encrypted again by someone who can open it: a file no commit
+            // holds, with a member's signature. Only its payload shows what it repeats.
+            name: "vault.enc from before a later change, encrypted again",
+            hits: RosterAndVault,
+            apply: |dir, maintainer| {
+                let roster = project(dir).load_roster(ENV).unwrap();
+                let (older, again) =
+                    encrypted_twice([&roster; 2], maintainer, &[("API_KEY", SECRET)]);
+                let vault = vault_path(dir, ENV);
+                fs::write(&vault, older).unwrap();
+                commit_vault(dir);
+                bf(dir, maintainer)
+                    .args(["--yes", "set", "API_KEY=changed-value"])
+                    .assert()
+                    .success();
+                commit_vault(dir);
+                fs::write(&vault, again).unwrap();
             },
         },
         Tamper {

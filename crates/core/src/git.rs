@@ -980,7 +980,7 @@ pub fn ignores_case(repo_dir: &Path) -> Result<bool> {
 /// never the file. The caller has already established [`RepoState::Full`], so a failure is
 /// surfaced, and a blob the tree names that this clone cannot read is an error, for the reason
 /// [`committed_files`] gives. Plumbing only, for the same reason. `identify` also gets the
-/// file's blob id, for a caller that reads the file again later ([`each_vault`]).
+/// file's blob id, for a caller that reads the file again later ([`each_file`]).
 ///
 /// What a commit holds at each path is read from its tree, and each file by its id, never by
 /// path, as [`committed_files`] reads them: a commit chooses its paths, and git cannot be asked
@@ -1104,7 +1104,7 @@ pub fn path_history<I: Clone>(
         .into_iter()
         .collect();
     let mut versions = std::collections::HashMap::with_capacity(ids.len());
-    each_vault(repo_dir, &ids, |id, blob| {
+    each_file(repo_dir, &ids, |id, blob| {
         versions.insert(id, identify(id, &blob));
     })?;
     for (revision, tree) in history.iter_mut().zip(&trees) {
@@ -1179,9 +1179,9 @@ pub fn first_versions<I: Clone + Ord + std::hash::Hash>(
         .collect()
 }
 
-/// Give `visit` each vault file in `ids`, blob ids that committed trees name, in order. One this
+/// Give `visit` each file in `ids`, blob ids that committed trees name, in order. One this
 /// clone does not have is an error, for the reason [`committed_files`] gives.
-pub fn each_vault<'a>(
+pub fn each_file<'a>(
     repo_dir: &Path,
     ids: &'a [String],
     mut visit: impl FnMut(&'a str, Vec<u8>),
@@ -1190,7 +1190,7 @@ pub fn each_vault<'a>(
     cat_file_each(repo_dir, ids, |blob| {
         let (Some(id), Some(blob)) = (names.next(), blob) else {
             return Err(Error::Git(
-                "a vault committed in this history is not available in this clone; fetch it (a \
+                "a file committed in this history is not available in this clone; fetch it (a \
                  partial clone needs its remote) or clone the repository in full"
                     .into(),
             ));

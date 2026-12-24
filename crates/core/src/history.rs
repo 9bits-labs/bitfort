@@ -632,7 +632,7 @@ fn payload_ids(
             })
             .collect();
         drop(receive);
-        let read = git::each_vault(repo_dir, ids, |_, blob| {
+        let read = git::each_file(repo_dir, ids, |_, blob| {
             // Fails only when every thread panicked, which the joins below report.
             let _ = send.send(blob);
         });

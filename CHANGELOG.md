@@ -4,7 +4,7 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
-## Unreleased
+## 0.3.0 - 2026-12-25
 
 - A `.bitfort` replaced by another project is refused. Someone who could push and had no key could
   delete `.bitfort`, run `init` with a key of their own, add your CI identity from the public keys

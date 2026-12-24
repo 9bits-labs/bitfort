@@ -1,4 +1,4 @@
-# BitFort
+# <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg"><img src="docs/images/logo-light.svg" alt="" width="32" height="32" align="absmiddle"></picture> BitFort
 
 [![ci](https://github.com/9bits-labs/bitfort/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/9bits-labs/bitfort/actions/workflows/ci.yml?query=branch%3Amain)
 

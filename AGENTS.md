@@ -116,6 +116,9 @@ CLI e2e suite. `crates/cli/tests/snapshots.rs` keeps `insta` snapshots of the fi
 and of command output, piped and on a terminal. A change of format or wording fails it until
 the snapshot changes in the same commit:
 `INSTA_UPDATE=always cargo test -p bitfort --test snapshots`, then read the `.snap` diff.
+`crates/cli/tests/histories.rs` generates attacks on the git history and checks that `get` never
+gives a replaced value or one of another project. A defect found in the history checks gets its
+steps in the named list there.
 `crates/cli/tests/tamper_matrix.rs` runs every command against every kind of tampered signed
 file. A new command gets a row there (the test fails until it has one), and a new way to tamper
 with a signed file gets a `Tamper` entry.

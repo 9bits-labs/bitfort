@@ -98,6 +98,13 @@ someone merged a copy of a new vault with `git merge -s ours` before the change 
 the branch: the new vault is then refused too. Run `git log -- .bitfort/environments/<env>/vault.enc`
 to find the merge, check the values, then run `bitfort rotate` and commit.
 
+If the message says `repeats an older version, encrypted again`, someone who can open the vault
+decrypted an older one and encrypted it again. The file is new, but a member signed its contents
+before a later commit replaced them. Find out who committed the file. Run the command that the
+message gives to restore the newer vault, then `bitfort rotate`, and commit. Without
+`bitfort rotate`, `verify` in a CI job with no identity still fails, because it cannot see that
+the file in the history is the older one.
+
 If you want the older values, re-sign them, then commit:
 
 ```bash

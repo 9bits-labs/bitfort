@@ -228,17 +228,6 @@ fn a_vault_that_predates_a_revocation_is_refused() {
         .stdout(predicate::str::contains("bob-knows-this"));
 }
 
-/// The environment's `vault.enc` relative to the project folder, for a git command or a
-/// `.gitattributes` line.
-fn vault_rel(dir: &Path) -> String {
-    vault_path(dir, ENV)
-        .strip_prefix(project(dir).root())
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string()
-}
-
 /// Commit a vault holding `DB_PASSWORD=leaked`, with the project at `dir`, and return the file.
 /// `git add -A` stages the whole repository, so `dir` can be a folder inside it.
 fn commit_leaked(dir: &Path, id: &Identity) -> Vec<u8> {
@@ -271,7 +260,7 @@ fn a_vault_put_back_after_a_deletion_is_refused_with_rotate_as_the_repair() {
     let f = init_git_project();
     let dir = f.dir.path();
     let leaked = commit_leaked(dir, &f.id);
-    git(dir, &["rm", "-q", &vault_rel(dir)]);
+    git(dir, &["rm", "-q", &vault_rel(dir, ENV)]);
     git(dir, &["commit", "-q", "-m", "remove the vault"]);
     fs::create_dir_all(vault_path(dir, ENV).parent().unwrap()).unwrap();
     fs::write(vault_path(dir, ENV), &leaked).unwrap();
@@ -348,7 +337,7 @@ fn squash_merge_rotate(dir: &Path) -> String {
 /// Commit `rotated` at the vault's path on a branch from `from`, or on an orphan branch, and
 /// merge that branch into `main` with `-s ours`, which changes nothing there.
 fn merge_a_decoy_with_ours(dir: &Path, rotated: &[u8], from: Option<&str>) {
-    let (vault, rel) = (vault_path(dir, ENV), vault_rel(dir));
+    let (vault, rel) = (vault_path(dir, ENV), vault_rel(dir, ENV));
     match from {
         Some(from) => git(dir, &["checkout", "-q", "-b", "decoy", from]),
         None => {
@@ -393,7 +382,7 @@ fn assert_refused_until_rotate(dir: &Path, id: &Identity, rotation: &str) {
         .assert()
         .failure()
         .stderr(predicate::str::contains("repeats an older version"));
-    git(dir, &["checkout", rotation, "--", &vault_rel(dir)]);
+    git(dir, &["checkout", rotation, "--", &vault_rel(dir, ENV)]);
     bf(dir, id).arg("rotate").assert().success();
     bf(dir, id)
         .args(["get", "DB_PASSWORD"])
@@ -426,7 +415,7 @@ fn the_restore_target_is_the_merge_that_kept_the_newer_vault() {
             );
         } else {
             assert!(!git_try(dir, &["merge", "--no-edit", "feature"]));
-            git(dir, &["checkout", "--ours", "--", &vault_rel(dir)]);
+            git(dir, &["checkout", "--ours", "--", &vault_rel(dir, ENV)]);
             git_commit_all(dir, "merge");
         }
         let merge = short_head(dir);
@@ -439,7 +428,7 @@ fn the_restore_target_is_the_merge_that_kept_the_newer_vault() {
             .stderr(predicate::str::contains(format!(
                 "commit {merge} holds a newer one"
             )));
-        git(dir, &["checkout", &merge, "--", &vault_rel(dir)]);
+        git(dir, &["checkout", &merge, "--", &vault_rel(dir, ENV)]);
         bf(dir, &f.id)
             .args(["get", "KEY"])
             .assert()
@@ -464,9 +453,9 @@ fn a_deletion_after_a_merge_that_held_a_version_is_named_as_the_removal() {
     set_and_commit(dir, &f.id, "KEY=v2");
     let main_line = fs::read(vault_path(dir, ENV)).unwrap();
     assert!(!git_try(dir, &["merge", "--no-edit", "side"]));
-    git(dir, &["checkout", "--theirs", "--", &vault_rel(dir)]);
+    git(dir, &["checkout", "--theirs", "--", &vault_rel(dir, ENV)]);
     git_commit_all(dir, "merge");
-    git(dir, &["rm", "-q", &vault_rel(dir)]);
+    git(dir, &["rm", "-q", &vault_rel(dir, ENV)]);
     git(dir, &["commit", "-q", "-m", "delete"]);
     let deletion = short_head(dir);
     fs::create_dir_all(vault_path(dir, ENV).parent().unwrap()).unwrap();
@@ -547,7 +536,7 @@ fn a_vault_put_back_under_the_same_roster_is_refused() {
     // The exact old bytes, committed under an encoding rule: git stores them converted, so their
     // converted hash is one no other commit holds, while every checkout holds the old file.
     let vault = vault_path(dir, ENV);
-    let relative = vault_rel(dir);
+    let relative = vault_rel(dir, ENV);
     fs::write(
         project(dir).root().join(".gitattributes"),
         format!("{relative} working-tree-encoding=CP037\n"),
@@ -1013,7 +1002,7 @@ fn a_decoy_merged_while_the_vault_was_in_a_copy_folder_does_not_hide_the_rotatio
     // restore.
     let f = init_git_project();
     let dir = f.dir.path();
-    let (vault, rel) = (vault_path(dir, ENV), vault_rel(dir));
+    let (vault, rel) = (vault_path(dir, ENV), vault_rel(dir, ENV));
     let leaked = commit_leaked(dir, &f.id);
     let rotated = rotate_on_a_branch(dir, &f.id);
     copy_tree(
@@ -1165,6 +1154,250 @@ fn resolve_refuses_a_side_that_repeats_an_older_version() {
     git(dir, &["rebase", "--abort"]);
 }
 
+/// Commits a vault whose `DB_PASSWORD` is `leaked`, then one that changes it. Returns the first
+/// one's payload encrypted again, which no commit holds, and the second one's commit.
+fn commit_changed_and_encrypt_leaked_again(dir: &Path, id: &Identity) -> (String, String) {
+    let roster = project(dir).load_roster(ENV).unwrap();
+    let (leaked, again) = encrypted_twice([&roster; 2], id, &[("DB_PASSWORD", "leaked")]);
+    fs::write(vault_path(dir, ENV), leaked).unwrap();
+    git_commit_all(dir, "the leaked password");
+    set_and_commit(dir, id, "DB_PASSWORD=changed");
+    (again, short_head(dir))
+}
+
+#[test]
+fn an_older_vault_encrypted_again_is_refused() {
+    // Someone who can open the vault, a read-only agent included, decrypts the vault of an older
+    // commit and encrypts it to the same recipients: a new file with a member's signature on the
+    // values from before the change. `get` printed the leaked password and `verify --strict`
+    // passed.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let (again, changed) = commit_changed_and_encrypt_leaked_again(dir, &f.id);
+    let refused = format!("repeats an older version, encrypted again: commit {changed} holds");
+    let assert_refused = || {
+        for args in [
+            vec!["run", "--", "printenv", "DB_PASSWORD"],
+            vec!["get", "DB_PASSWORD"],
+            vec!["set", "NEW=1"],
+        ] {
+            bf(dir, &f.id)
+                .args(&args)
+                .assert()
+                .failure()
+                .stdout(predicate::str::contains("leaked").not())
+                .stderr(predicate::str::contains(&refused))
+                .stderr(predicate::str::contains(format!(
+                    "try  git checkout {changed} -- "
+                )));
+        }
+        bf(dir, &f.id)
+            .args(["verify", "--strict"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "repeats an older version, encrypted again - commit {changed} holds a newer one"
+            )));
+        bf(dir, &f.id)
+            .arg("status")
+            .assert()
+            .stdout(predicate::str::contains("someone encrypted again"));
+        let out = bf(dir, &f.id).args(["--json", "verify"]).output().unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["vault"]["reason"], "replayed");
+        assert_eq!(json["vault"]["encrypted_again"], true);
+    };
+    // In the work tree, and then committed, where the second read finds the comparison kept.
+    fs::write(vault_path(dir, ENV), again).unwrap();
+    assert_refused();
+    git_commit_all(dir, "the leaked vault, encrypted again");
+    assert_refused();
+
+    // The way out that the refusal gives. With an identity the restored vault is read at once.
+    // Without one, the replayed file counts as a newer version until `rotate` signs a new one.
+    git(dir, &["checkout", &changed, "--", &vault_rel(dir, ENV)]);
+    let reads_changed = || {
+        bf(dir, &f.id)
+            .args(["get", "DB_PASSWORD"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("changed"));
+    };
+    reads_changed();
+    let stranger = Identity::generate().unwrap();
+    bf(dir, &stranger)
+        .arg("verify")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("repeats an older version - "));
+    bf(dir, &f.id).arg("rotate").assert().success();
+    git_commit_all(dir, "restore the vault");
+    reads_changed();
+    bf(dir, &stranger).arg("verify").assert().success();
+}
+
+#[test]
+fn a_vault_of_an_older_roster_does_not_hide_an_older_vault_encrypted_again() {
+    // The roster version a vault names cannot end the read of the history: whoever commits the
+    // replayed vault chooses what is committed before it.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let before_bob = fs::read(vault_path(dir, ENV)).unwrap();
+    project_with_bob(&f);
+    git_commit_all(dir, "add bob");
+    let (again, changed) = commit_changed_and_encrypt_leaked_again(dir, &f.id);
+    fs::write(vault_path(dir, ENV), before_bob).unwrap();
+    git_commit_all(dir, "a vault of roster v1");
+    fs::write(vault_path(dir, ENV), again).unwrap();
+    git_commit_all(dir, "the leaked vault, encrypted again");
+
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("leaked").not())
+        .stderr(predicate::str::contains(format!(
+            "encrypted again: commit {changed} holds"
+        )));
+}
+
+#[test]
+fn a_vault_of_another_roster_with_the_same_version_is_seen_when_encrypted_again() {
+    // Two branches each sign a roster of the next version, with different numbers of members. A
+    // merge keeps one of them, and the vault of the other stays in the history. Its payload
+    // names only the version, so encrypted to the members of the kept roster it reads as current.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    git(dir, &["branch", "-M", "main"]);
+    project_with_bob(&f);
+    git_commit_all(dir, "add bob");
+    git(dir, &["checkout", "-q", "-b", "feature"]);
+    let carol = invite_for(&Identity::generate().unwrap(), "carol");
+    bf(dir, &f.id)
+        .args(["member", "add", &carol])
+        .assert()
+        .success();
+    let feature = project(dir).load_roster(ENV).unwrap();
+    git_commit_all(dir, "add carol");
+    git(dir, &["checkout", "-q", "main"]);
+    bf(dir, &f.id)
+        .args(["member", "rm", "bob", "--yes"])
+        .assert()
+        .success();
+    let main = project(dir).load_roster(ENV).unwrap();
+    assert_eq!(feature.roster_version, main.roster_version);
+    assert_ne!(feature.members.len(), main.members.len());
+    // Other values than on `feature`: the same ones signed in one second are one payload.
+    set_and_commit(dir, &f.id, "API_KEY=main");
+
+    let vars = [("DB_PASSWORD", "leaked")];
+    let (leaked, again) = encrypted_twice([&feature, &main], &f.id, &vars);
+    git(dir, &["checkout", "-q", "feature"]);
+    fs::write(vault_path(dir, ENV), leaked).unwrap();
+    git_commit_all(dir, "the leaked password");
+    git(dir, &["checkout", "-q", "main"]);
+    git(
+        dir,
+        &[
+            "merge",
+            "-q",
+            "-s",
+            "ours",
+            "feature",
+            "-m",
+            "keep main's roster",
+        ],
+    );
+    set_and_commit(dir, &f.id, "DB_PASSWORD=changed");
+    fs::write(vault_path(dir, ENV), again).unwrap();
+    git_commit_all(dir, "the leaked vault, encrypted again");
+
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("leaked").not())
+        .stderr(predicate::str::contains("encrypted again: commit"));
+}
+
+#[test]
+fn rotate_keeps_an_older_vault_encrypted_again_with_a_warning() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let (again, _) = commit_changed_and_encrypt_leaked_again(dir, &f.id);
+    fs::write(vault_path(dir, ENV), again).unwrap();
+    bf(dir, &f.id)
+        .arg("rotate")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "repeats an older version, encrypted again",
+        ));
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("leaked"));
+}
+
+#[test]
+fn a_member_may_sign_older_values_again() {
+    // In the second of the first `set` too: each vault is dated after the one it was changed from.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    commit_leaked_then_changed(dir, &f.id);
+    set_and_commit(dir, &f.id, "DB_PASSWORD=leaked");
+    bf(dir, &f.id)
+        .args(["get", "DB_PASSWORD"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("leaked"));
+}
+
+#[test]
+fn a_read_that_opens_no_vault_says_what_it_did_not_check() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let (again, _) = commit_changed_and_encrypt_leaked_again(dir, &f.id);
+    fs::write(vault_path(dir, ENV), again).unwrap();
+    git_commit_all(dir, "the leaked vault, encrypted again");
+    let not_checked = "; not checked for an older vault encrypted again";
+
+    let stranger = Identity::generate().unwrap();
+    bf(dir, &stranger)
+        .args(["verify", "--strict"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(not_checked));
+    let json = json_ok(bf(dir, &stranger).args(["--json", "verify"]).assert());
+    assert_eq!(json["vault"]["encrypted_again_checked"], false);
+    #[cfg(target_os = "macos")]
+    without_identity(dir, &["verify", "--strict"])
+        .success()
+        .stdout(predicate::str::contains(not_checked));
+}
+
+#[test]
+fn resolve_refuses_a_side_that_is_an_older_vault_encrypted_again() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    git(dir, &["branch", "-M", "main"]);
+    let (again, _) = commit_changed_and_encrypt_leaked_again(dir, &f.id);
+    git(dir, &["checkout", "-q", "-b", "attacker"]);
+    fs::write(vault_path(dir, ENV), again).unwrap();
+    git_commit_all(dir, "the leaked vault, encrypted again");
+    git(dir, &["checkout", "-q", "main"]);
+    set_and_commit(dir, &f.id, "KEY2=v");
+
+    assert!(!git_try(dir, &["merge", "--no-edit", "attacker"]));
+    bf(dir, &f.id)
+        .arg("resolve")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("their side"))
+        .stderr(predicate::str::contains("encrypted again"));
+}
+
 #[test]
 fn a_newer_vault_where_the_project_is_now_is_restored_with_a_checkout() {
     // The history is read at every path the project was in, its own path first: a newer
@@ -1266,7 +1499,7 @@ fn a_vault_tracked_under_another_case_is_refused() {
         return;
     }
     commit_leaked_then_changed(dir, &f.id);
-    let lower = vault_rel(dir);
+    let lower = vault_rel(dir, ENV);
     let upper = lower.replace("vault.enc", "VAULT.ENC");
     git(dir, &["mv", &lower, &upper]);
     git(dir, &["commit", "-q", "-m", "rename"]);
@@ -1393,7 +1626,7 @@ fn a_vault_stored_converted_replaces_the_version_before_it() {
     let root = project(dir).root().to_path_buf();
     fs::write(
         root.join(".gitattributes"),
-        format!("{} working-tree-encoding=CP037\n", vault_rel(dir)),
+        format!("{} working-tree-encoding=CP037\n", vault_rel(dir, ENV)),
     )
     .unwrap();
     git_commit_all(dir, "pull the rule and commit everything");

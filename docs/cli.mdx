@@ -332,6 +332,9 @@ whenever the check cannot run in full. Use `--strict` in CI, with the full histo
 `verify` also checks that the vault is not an older one put back. It fails when `vault.enc`
 repeats a version that a later commit replaced, and names the commit that holds a newer one.
 This check reads only the encrypted file and the Git history, so it runs with no identity too.
+With an identity that can open the vault, `verify` also finds an older vault that someone
+decrypted and encrypted again. Without one, the `vault:` line says that this was not checked, and
+`--json` gives `"encrypted_again_checked": false`.
 It reads the history at every path where the project was committed, so a commit that moves
 the project folder does not hide an older vault.
 
@@ -404,8 +407,9 @@ a terminal without `--force`, and you can use the output file as `BITFORT_IDENTI
 Put the value in the secret store of the agent platform, then delete the file. The agent can read
 the secrets of its environment, but it cannot sign a vault. `member add --agent` does not print or
 keep the signing key of the agent. bitfort refuses a vault that no member signed, so a vault that
-the agent writes fails `verify`. The agent can still put back an older `vault.enc` that a member
-signed for the current roster version, and that file passes `verify`. Reject a change to
+the agent writes fails `verify`. bitfort also refuses an older `vault.enc` from the Git history that
+the agent puts back, as it is or encrypted again. `verify` needs an identity that can open the
+vault to find the second one, so a CI job with no identity passes it. Reject a change to
 `vault.enc` from the agent that you did not ask for.
 
 `--read-write` also prints `BITFORT_SIGN_IDENTITY`, and with `--json` it prints

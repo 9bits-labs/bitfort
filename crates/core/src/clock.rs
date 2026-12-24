@@ -24,6 +24,16 @@ pub fn now_rfc3339() -> String {
     format_rfc3339(now_unix())
 }
 
+/// [`now_rfc3339`], or up to a minute later so that it is after `earlier`, a date in the same form
+/// (or empty). A date further ahead than that comes from a wrong clock and is not followed.
+pub fn now_rfc3339_after(earlier: &str) -> String {
+    let now = now_unix();
+    (now..now + 60)
+        .map(format_rfc3339)
+        .find(|date| date.as_str() > earlier)
+        .unwrap_or_else(|| format_rfc3339(now))
+}
+
 /// Format seconds-since-the-Unix-epoch as RFC 3339 UTC (`YYYY-MM-DDThh:mm:ssZ`).
 pub fn format_rfc3339(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
@@ -51,6 +61,20 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_date_is_after_an_earlier_one_a_minute_ahead_at_most() {
+        let now = now_unix();
+        assert_eq!(
+            now_rfc3339_after(&format_rfc3339(now + 30)),
+            format_rfc3339(now + 31)
+        );
+        for earlier in ["", "2026-01-01T00:00:00Z", "9999-01-01T00:00:00Z"] {
+            let date = now_rfc3339_after(earlier);
+            assert!(date >= format_rfc3339(now), "{date}");
+            assert!(date < format_rfc3339(now + 30), "{date}");
+        }
+    }
 
     #[test]
     fn known_epochs_format_correctly() {

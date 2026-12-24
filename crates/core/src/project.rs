@@ -15,9 +15,10 @@ use crate::config::{AnchorPin, Config, ProjectKey, ENV_ANCHOR};
 use crate::dotenv;
 use crate::error::{Error, Result};
 use crate::git;
+use crate::history::VaultListing;
 use crate::identity::{DecryptionKey, Identity};
 use crate::roster::Roster;
-use crate::vault::Vault;
+use crate::vault::{Vault, VaultFile};
 
 /// Whether Git could serve as the anti-rollback witness for a verification, and with what
 /// ceiling. Verification itself never degrades - the chain is read from the working tree -
@@ -147,6 +148,15 @@ pub(crate) struct VaultHistory {
     repo: PathBuf,
     head: String,
     paths: Vec<Vec<u8>>,
+}
+
+/// An older version of a vault put back: what replaced it, and how it was put back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replay {
+    pub by: git::Replacement,
+    /// The file is new, and the signed payload in it is the older version's: someone who can open
+    /// the vault decrypted that version and encrypted it again. Only a read with a key sees it.
+    pub encrypted_again: bool,
 }
 
 /// The `.bitfort` directory name, found by walking up from the working directory.
@@ -499,7 +509,7 @@ fn relativize_under_root(root: &Path, target: &Path) -> Result<String> {
 /// named as the one that replaced this version.
 fn first_replacement(
     histories: &[VaultHistory],
-    listings: &[Vec<git::Revision<[u8; 32]>>],
+    listings: &[&[git::Revision<[u8; 32]>]],
     version: &[u8; 32],
 ) -> Option<git::Replacement> {
     histories
@@ -708,8 +718,8 @@ pub enum VaultConflict {
         theirs: Box<Vault>,
         /// The commit that replaced the version each side repeats, when it repeats one (see
         /// [`Project::vault_replaced_by`]).
-        ours_replaced_by: Option<git::Replacement>,
-        theirs_replaced_by: Option<git::Replacement>,
+        ours_replaced_by: Option<Replay>,
+        theirs_replaced_by: Option<Replay>,
     },
     /// Git has an unmerged entry, but not two versions to merge - one or both branches
     /// deleted `vault.enc`, or only one branch ever had it. The three flags say exactly what
@@ -1317,51 +1327,114 @@ impl Project {
     /// witness is the one the roster ceiling uses, so where `verified.guard` says git cannot
     /// serve, there is nothing to ask, and that is already reported. The version is the one of
     /// the file `vault` was decrypted from, so the file is judged as it was read.
+    ///
+    /// Versions that hold the same signed payload are one version here. Every holder of a
+    /// decryption key can decrypt an older vault and encrypt it again, which makes a file no
+    /// commit holds, so the committed files are opened with `key` and compared by what a member
+    /// signed ([`Histories::same_payloads`]). A member who signs older values again wrote a new
+    /// version.
     pub fn vault_replaced_by(
         &self,
         verified: &Verified,
         vault: &Vault,
-    ) -> Result<Option<git::Replacement>> {
-        self.version_replaced_by(verified, || Ok(vault.version()))
+        key: &impl AsRef<DecryptionKey>,
+    ) -> Result<Option<Replay>> {
+        let Some(current) = vault.file() else {
+            return Ok(None);
+        };
+        let replay = self.vault_listings(verified).and_then(|listings| {
+            listings.map_or(Ok(None), |listings| {
+                self.replay_of(verified, &listings, &current, key.as_ref())
+            })
+        });
+        self.histories.flush();
+        replay
+    }
+
+    /// What replaced the version `current` has, or any version that holds the same signed payload,
+    /// in `listings`, the history at each place in [`Verified::vault_histories`].
+    fn replay_of(
+        &self,
+        verified: &Verified,
+        listings: &[VaultListing],
+        current: &VaultFile,
+        key: &DecryptionKey,
+    ) -> Result<Option<Replay>> {
+        let histories = &verified.vault_histories;
+        let as_committed = listings
+            .iter()
+            .map(|l| &l.revisions[..])
+            .collect::<Vec<_>>();
+        let file_replaced = first_replacement(histories, &as_committed, &current.version);
+        let same = histories
+            .iter()
+            .zip(listings)
+            .map(|(history, listing)| {
+                self.histories.same_payloads(
+                    &history.repo,
+                    &history.paths[0],
+                    listing,
+                    current,
+                    key,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if same.iter().all(Vec::is_empty) {
+            return Ok(file_replaced.map(|by| Replay {
+                by,
+                encrypted_again: false,
+            }));
+        }
+        let united: Vec<_> = listings
+            .iter()
+            .zip(&same)
+            .map(|(listing, same)| listing.united(same, &current.version))
+            .collect();
+        let united = united.iter().map(|l| &l[..]).collect::<Vec<_>>();
+        Ok(
+            first_replacement(histories, &united, &current.version).map(|by| Replay {
+                by,
+                encrypted_again: file_replaced.is_none(),
+            }),
+        )
     }
 
     /// [`Self::vault_replaced_by`] for the environment's `vault.enc` as it is on disk, with no
     /// key: the version is the hash of the age file inside the armor, which needs no key to
     /// read, so `verify` and `status` without an identity, a CI gate's usual state, still see
-    /// an older file put back. The file is not authenticated here. A file that is not a vault,
-    /// or no file, repeats nothing.
-    pub fn vault_file_replaced_by(
-        &self,
-        env: &str,
-        verified: &Verified,
-    ) -> Result<Option<git::Replacement>> {
-        self.version_replaced_by(verified, || {
-            let path = self.vault_path(env);
-            match std::fs::read(&path) {
-                Ok(armored) => Ok(crate::vault::version(&armored)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(Error::file("read", &path, e)),
-            }
-        })
+    /// an older file put back. It does not see an older payload encrypted again, which only a
+    /// key shows. The file is not authenticated here. A file that is not a vault, or no file,
+    /// repeats nothing.
+    pub fn vault_file_replaced_by(&self, env: &str, verified: &Verified) -> Result<Option<Replay>> {
+        let listings = self.vault_listings(verified);
+        self.histories.flush();
+        let Some(listings) = listings? else {
+            return Ok(None);
+        };
+        let listings: Vec<_> = listings.iter().map(|l| &l.revisions[..]).collect();
+        let path = self.vault_path(env);
+        let armored = match std::fs::read(&path) {
+            Ok(armored) => armored,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::file("read", &path, e)),
+        };
+        let replaced = crate::vault::version(&armored)
+            .and_then(|version| first_replacement(&verified.vault_histories, &listings, &version));
+        Ok(replaced.map(|by| Replay {
+            by,
+            encrypted_again: false,
+        }))
     }
 
-    /// The commit that replaced the vault version `version` gives (`None` for no vault) in the
-    /// history of the commit HEAD named when the roster was verified, at every path the vault
-    /// was committed at, in the repository that holds the project and in each that holds it as a
-    /// submodule (see [`Self::vault_replaced_by`], [`VaultHistory`]). `version` runs only where git
-    /// can witness one. A repository with no commits has no history, so nothing in it was
-    /// replaced. See [`first_replacement`] for which commit is named.
-    fn version_replaced_by(
-        &self,
-        verified: &Verified,
-        version: impl FnOnce() -> Result<Option<[u8; 32]>>,
-    ) -> Result<Option<git::Replacement>> {
+    /// The history of the vault from the commit HEAD named when the roster was verified, at every
+    /// path the vault was committed at, in the repository that holds the project and in each that
+    /// holds it as a submodule, in the order of [`Verified::vault_histories`]. `None` where git
+    /// cannot witness a version: a repository with no commits has no history, so nothing in it
+    /// was replaced.
+    fn vault_listings(&self, verified: &Verified) -> Result<Option<Vec<VaultListing>>> {
         if verified.vault_histories.is_empty() || !verified.guard.can_witness_replays() {
             return Ok(None);
         }
-        let Some(version) = version()? else {
-            return Ok(None);
-        };
         let read = |history: &VaultHistory| {
             self.histories
                 .vault_history(&history.repo, &history.head, &history.paths)
@@ -1381,12 +1454,7 @@ impl Project {
                 }))
                 .collect()
         });
-        self.histories.flush();
-        Ok(first_replacement(
-            &verified.vault_histories,
-            &listings?,
-            &version,
-        ))
+        listings.map(Some)
     }
 
     /// The path of this environment's `vault.enc` relative to the git root, for reading its
@@ -1492,15 +1560,15 @@ impl Project {
                     if at == 0 {
                         from.extend(in_progress.iter().cloned());
                     }
-                    git::path_history(&history.repo, &history.paths, &from, crate::vault::version)
+                    VaultListing::read(&history.repo, &history.paths, &from)
                 })
                 .collect::<Result<Vec<_>>>()?;
             let replaced = |side: &Vault| {
-                side.version().and_then(|version| {
-                    first_replacement(&verified.vault_histories, &listings, &version)
+                side.file().map_or(Ok(None), |current| {
+                    self.replay_of(verified, &listings, &current, key.as_ref())
                 })
             };
-            (replaced(&ours), replaced(&theirs))
+            (replaced(&ours)?, replaced(&theirs)?)
         } else {
             (None, None)
         };
@@ -4737,13 +4805,13 @@ mod tests {
             paths: vec![VAULT_FILE.as_bytes().to_vec()],
         };
         assert_eq!(
-            first_replacement(&[history("own")], &[listing()], &older),
+            first_replacement(&[history("own")], &[&listing()], &older),
             Some(git::Replacement::Newer("b".into()))
         );
         assert_eq!(
             first_replacement(
                 &[history("own"), history("outer")],
-                &[unchanged, listing()],
+                &[&unchanged, &listing()],
                 &older
             ),
             Some(git::Replacement::Replaced("b".into()))

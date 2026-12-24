@@ -13,8 +13,8 @@ use zeroize::Zeroizing;
 use bitfort_core::git::{Operation, Replacement};
 use bitfort_core::keystore::LocalKey;
 use bitfort_core::project::{
-    read_capped, read_capped_text, AgentFile, DotenvFile, HookInstall, MergeBase, VaultConflict,
-    Verified, FILE_LIMIT,
+    read_capped, read_capped_text, AgentFile, DotenvFile, HookInstall, MergeBase, Replay,
+    VaultConflict, Verified, FILE_LIMIT,
 };
 use bitfort_core::vault::{Drift, VALUE_SIZE_WARN};
 use bitfort_core::{
@@ -2374,7 +2374,9 @@ pub fn resolve(start: Option<&Path>, env: Option<&str>, side: Option<Side>) -> R
         }
     }
 
-    let vault = Vault::with_vars(env, outcome.merged)?;
+    let mut vault = Vault::with_vars(env, outcome.merged)?;
+    vault.date_after(ours);
+    vault.date_after(theirs);
     warn_oversized(&vault);
     project.save_vault(env, &vault, &verified.roster, &identity)?;
 
@@ -2838,8 +2840,9 @@ enum VaultState {
     NotAddressed(String),
     /// The file repeats a version that a later commit replaced: an older file put back. With a
     /// key it is found after the file is authenticated, and without one from the encrypted file
-    /// alone. Carries the [`Replacement`] that says which commit.
-    Replayed(Replacement),
+    /// alone. A key also finds that version's signed payload encrypted again. The [`Replay`]
+    /// says which commit replaced it.
+    Replayed(Replay),
     /// The file is missing or damaged - not a key problem.
     Unreadable(String),
     /// The file holds git conflict markers: a merge or rebase stopped on it. Kept apart from
@@ -2893,9 +2896,9 @@ impl VaultState {
     /// vault was not opened, the check needs no key
     /// ([`bitfort_core::Project::vault_file_replaced_by`]), so a gate with no identity, or with
     /// one that holds no seat, still refuses an older vault put back.
-    fn or_replayed(self, replaced: bitfort_core::Result<Option<Replacement>>) -> Self {
+    fn or_replayed(self, replaced: bitfort_core::Result<Option<Replay>>) -> Self {
         match replaced {
-            Ok(Some(replacement)) => Self::Replayed(replacement),
+            Ok(Some(replay)) => Self::Replayed(replay),
             Ok(None) => self,
             Err(e) => Self::Unreadable(e.to_string()),
         }
@@ -2931,7 +2934,7 @@ impl VaultState {
                 }
                 match vault.drift(&verified.roster) {
                     Drift::Current => {
-                        let replaced = project.vault_replaced_by(verified, &vault);
+                        let replaced = project.vault_replaced_by(verified, &vault, key);
                         Self::Unlocked(Box::new(vault)).or_replayed(replaced)
                     }
                     drift => Self::Drifted(drift),
@@ -2993,8 +2996,39 @@ impl VaultState {
         matches!(self, Self::IdentityUnusable(_))
     }
 
+    /// Whether no key opened the vault, so it was not checked for an older payload encrypted
+    /// again ([`bitfort_core::project::Replay::encrypted_again`]).
+    fn is_unopened(&self) -> bool {
+        match self {
+            Self::Locked
+            | Self::NoIdentity
+            | Self::NoKeyring { .. }
+            | Self::IdentityUnusable(_) => true,
+            // Opened, or refused for a reason the line gives.
+            Self::Unlocked(_)
+            | Self::Drifted(_)
+            | Self::ProcessControl(_)
+            | Self::Unauthentic(_)
+            | Self::WrongAudience(_)
+            | Self::NotAddressed(_)
+            | Self::Replayed(_)
+            | Self::Unreadable(_)
+            | Self::Conflicted(_)
+            | Self::NoRoster => false,
+        }
+    }
+
     /// The one-line readout: severity and message, shared by `status` and `verify`.
     fn line(&self) -> (Level, String) {
+        let (level, mut line) = self.finding();
+        if self.is_unopened() {
+            line.push_str("; not checked for an older vault encrypted again");
+        }
+        (level, line)
+    }
+
+    /// What was found, for [`Self::line`].
+    fn finding(&self) -> (Level, String) {
         match self {
             Self::Unlocked(vault) => {
                 let mut msg = format!("{} secret(s)", vault.vars().len());
@@ -3040,11 +3074,12 @@ impl VaultState {
             Self::Unauthentic(why) => (Level::Fail, why.clone()),
             Self::WrongAudience(why) => (Level::Fail, why.clone()),
             Self::NotAddressed(why) => (Level::Fail, why.clone()),
-            Self::Replayed(replacement) => (
+            Self::Replayed(replay) => (
                 Level::Fail,
                 format!(
-                    "repeats an older version - {}; refused by every read path",
-                    replaced(replacement)
+                    "{} - {}; refused by every read path",
+                    repeats(replay),
+                    replaced(&replay.by)
                 ),
             ),
             Self::Unreadable(why) => (Level::Fail, format!("unreadable - {why}")),
@@ -3097,10 +3132,19 @@ impl VaultState {
             Self::Conflicted(_) => Some(
                 "a merge or rebase stopped on the vault - run `bitfort resolve` to merge its two sides",
             ),
-            Self::Replayed(Replacement::Newer(_) | Replacement::Moved { .. }) => Some(
+            Self::Replayed(replay) if restores_before_rotate(replay) => Some(
+                "the vault repeats an older version that someone encrypted again - restore the newer one from git history, then re-sign it with `bitfort rotate`; `bitfort verify` names the commit",
+            ),
+            Self::Replayed(Replay {
+                by: Replacement::Newer(_) | Replacement::Moved { .. },
+                ..
+            }) => Some(
                 "the vault repeats an older version that a later commit replaced - restore the newer one from git history, or re-sign this one with `bitfort rotate` if it is the one you want",
             ),
-            Self::Replayed(Replacement::Removed(_) | Replacement::Replaced(_)) => Some(
+            Self::Replayed(Replay {
+                by: Replacement::Removed(_) | Replacement::Replaced(_),
+                ..
+            }) => Some(
                 "check `git log` for the vault file to see what became of it, then re-sign it with `bitfort rotate` if this older version is the one you want",
             ),
             Self::Drifted(Drift::Behind { .. }) => Some(
@@ -3121,6 +3165,15 @@ impl VaultState {
 
     /// The `--json` payload, one shape for both commands.
     fn json(&self) -> serde_json::Value {
+        let mut state = self.state_json();
+        if self.is_unopened() {
+            state["encrypted_again_checked"] = json!(false);
+        }
+        state
+    }
+
+    /// What was found, for [`Self::json`].
+    fn state_json(&self) -> serde_json::Value {
         match self {
             Self::Unlocked(vault) => {
                 let provenance = vault.provenance();
@@ -3154,22 +3207,20 @@ impl VaultState {
             Self::NotAddressed(why) => {
                 json!({ "unlocked": false, "reason": "not-addressed", "error": why })
             }
-            Self::Replayed(Replacement::Newer(commit)) => {
-                json!({ "unlocked": false, "reason": "replayed", "newer_in": commit })
-            }
-            Self::Replayed(Replacement::Moved { commit, from }) => {
-                json!({
-                    "unlocked": false,
-                    "reason": "replayed",
-                    "newer_in": commit,
-                    "newer_at": String::from_utf8_lossy(from),
-                })
-            }
-            Self::Replayed(Replacement::Removed(commit)) => {
-                json!({ "unlocked": false, "reason": "replayed", "removed_in": commit })
-            }
-            Self::Replayed(Replacement::Replaced(commit)) => {
-                json!({ "unlocked": false, "reason": "replayed", "replaced_in": commit })
+            Self::Replayed(replay) => {
+                let mut state = match &replay.by {
+                    Replacement::Newer(commit) => json!({ "newer_in": commit }),
+                    Replacement::Moved { commit, from } => json!({
+                        "newer_in": commit,
+                        "newer_at": String::from_utf8_lossy(from),
+                    }),
+                    Replacement::Removed(commit) => json!({ "removed_in": commit }),
+                    Replacement::Replaced(commit) => json!({ "replaced_in": commit }),
+                };
+                state["unlocked"] = json!(false);
+                state["reason"] = json!("replayed");
+                state["encrypted_again"] = json!(replay.encrypted_again);
+                state
             }
             Self::Unreadable(why) => {
                 json!({ "unlocked": false, "reason": "unreadable", "error": why })
@@ -3631,7 +3682,7 @@ fn open_vault(
     check_replay(
         project,
         env,
-        project.vault_replaced_by(verified, &vault)?,
+        project.vault_replaced_by(verified, &vault, key)?,
         intent,
     )?;
     Ok(vault)
@@ -3649,17 +3700,18 @@ fn open_vault(
 fn check_replay(
     project: &bitfort_core::Project,
     env: &str,
-    replaced_by: Option<Replacement>,
+    replay: Option<Replay>,
     intent: Use,
 ) -> Result<()> {
-    let Some(replacement) = replaced_by else {
+    let Some(replay) = replay else {
         return Ok(());
     };
-    let what = replaced(&replacement);
+    let repeats = repeats(&replay);
+    let what = replaced(&replay.by);
     match intent {
         Use::Resign => {
             eprintln!(
-                "warning: re-signing the '{env}' vault, which repeats an older version ({what}); \
+                "warning: re-signing the '{env}' vault, which {repeats} ({what}); \
                  check that it holds the values you want"
             );
             Ok(())
@@ -3668,12 +3720,12 @@ fn check_replay(
             // The absolute path, quoted: git resolves a relative one against the current
             // folder, and bitfort runs from any folder of the project.
             let path = dotenv::shell_word(project.vault_path(env).as_os_str());
-            let from_history = " Restore the newer one from git history.";
-            let restore = match (&replacement, path) {
-                (Replacement::Newer(commit), Some(path)) => format!(
-                    " Restore the newer one with `git checkout {} -- {path}`.",
+            // The command that restores the newer version, where there is one to restore.
+            let restore = match (&replay.by, &path) {
+                (Replacement::Newer(commit), Some(path)) => Some(format!(
+                    "git checkout {} -- {path}",
                     bitfort_core::git::short(commit)
-                ),
+                )),
                 (Replacement::Moved { commit, from }, Some(path)) => {
                     let mut object =
                         std::ffi::OsString::from(format!("{}:", bitfort_core::git::short(commit)));
@@ -3685,30 +3737,61 @@ fn check_replay(
                     } else {
                         "git -c core.precomposeunicode=false"
                     };
-                    dotenv::shell_word(&object).map_or(from_history.into(), |object| {
-                        format!(
-                            " Restore the newer one with `{git} cat-file blob {object} > {path}`."
-                        )
-                    })
+                    dotenv::shell_word(&object)
+                        .map(|object| format!("{git} cat-file blob {object} > {path}"))
                 }
-                (Replacement::Newer(_) | Replacement::Moved { .. }, None) => from_history.into(),
-                (Replacement::Removed(_) | Replacement::Replaced(_), Some(path)) => {
-                    format!(" See `git log -- {path}` before you re-sign it.")
-                }
-                (Replacement::Removed(_) | Replacement::Replaced(_), None) => {
-                    " See `git log` for the file.".into()
-                }
+                _ => None,
             };
+            let advice = match (&restore, &replay.by, &path) {
+                (Some(restore), ..) => format!("Restore the newer one with `{restore}`."),
+                (None, Replacement::Newer(_) | Replacement::Moved { .. }, _) => {
+                    "Restore the newer one from git history.".into()
+                }
+                (None, _, Some(path)) => {
+                    format!("See `git log -- {path}` before you re-sign it.")
+                }
+                (None, _, None) => "See `git log` for the file.".into(),
+            };
+            let who = if replay.encrypted_again {
+                "anyone who can open the vault can encrypt an older one again"
+            } else {
+                "anyone who can commit can put an older file back"
+            };
+            let refused = format!(
+                "the '{env}' vault {repeats}: {what}.\nIts values may have been changed since - a \
+                 rotated credential, say - and {who}, so it is refused. {advice}"
+            );
+            if restores_before_rotate(&replay) {
+                let refused = format!(
+                    "{refused} Then run `bitfort rotate`: a check with no identity, as in CI, \
+                     cannot see that this file is the older one."
+                );
+                return Err(match restore {
+                    Some(restore) => Failure::hinted(refused, restore),
+                    None => anyhow!(refused),
+                });
+            }
             Err(Failure::hinted(
-                format!(
-                    "the '{env}' vault repeats an older version: {what}.\nIts values may have \
-                     been changed since - a rotated credential, say - and anyone who can commit \
-                     can put an older file back, so it is refused.{restore} If this older \
-                     version is the one you want, re-sign it."
-                ),
+                format!("{refused} If this older version is the one you want, re-sign it."),
                 "bitfort rotate",
             ))
         }
+    }
+}
+
+/// Whether someone encrypted an older version again and there is a newer one to restore. Nobody
+/// makes such a file by accident, so the way out starts with the newer version, never with
+/// `rotate`, which would sign the older values again.
+fn restores_before_rotate(replay: &Replay) -> bool {
+    replay.encrypted_again && matches!(replay.by, Replacement::Newer(_) | Replacement::Moved { .. })
+}
+
+/// How a replayed vault repeats an older one, for the messages about it.
+fn repeats(replay: &Replay) -> &'static str {
+    if replay.encrypted_again {
+        "repeats an older version, encrypted again"
+    } else {
+        "repeats an older version"
     }
 }
 

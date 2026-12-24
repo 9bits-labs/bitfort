@@ -194,8 +194,9 @@ bitfort --env agents verify
 
 The `vault:` line names the member that signed the vault, for example `signed by copilot`. A
 person's name there does not make the change safe. Every agent holds a decryption key, so it can
-decrypt an older `vault.enc` that a member signed and encrypt it again. No commit holds that new
-ciphertext, so `verify` passes it. Reject any change to `.bitfort/` that you did not ask for,
+decrypt an older `vault.enc` that a member signed and encrypt it again. `verify` fails on that file
+when your identity can open the vault and the Git history holds the older one. With no identity,
+as in some CI jobs, `verify` passes it and says that this was not checked. Reject any change to `.bitfort/` that you did not ask for,
 whoever signed it.
 
 ## Remove an agent

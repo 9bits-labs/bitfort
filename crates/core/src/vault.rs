@@ -123,9 +123,20 @@ pub struct Vault {
     /// because of the *other* one and the vault could never be repaired. Recording what was
     /// already there lets the guard refuse only names a write would *add*.
     admitted: BTreeSet<String>,
-    /// The [`version`] of the file this vault was decrypted from. `None` for one built in
-    /// memory.
-    version: Option<[u8; 32]>,
+    /// What identifies the file this vault was decrypted from. `None` for one built in memory.
+    file: Option<VaultFile>,
+    /// The latest date of the vaults this one was made from ([`Vault::date_after`]), empty when
+    /// it was made from none.
+    written_after: String,
+}
+
+/// What a check of git history compares the file a vault was decrypted from by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VaultFile {
+    /// Its [`version`].
+    pub version: [u8; 32],
+    /// The [`payload_id`] of what it holds.
+    pub payload: [u8; 32],
 }
 
 /// Names only. A derived `Debug` puts every secret into whatever prints it - a panic
@@ -233,6 +244,31 @@ impl Document<'_> {
     fn signing_bytes(&self) -> Result<Vec<u8>> {
         crate::roster::signing_bytes(SIGNING_DOMAIN, &self.signing_view())
     }
+
+    /// The hash of the signed content (`signing_bytes`), the signing key and the 64 bytes of the
+    /// signature, which two files share only when they hold the same signed payload. `None` when
+    /// the signature is not 64 bytes. It tells whoever holds it whether a guess of a value is
+    /// right, so it stays in memory.
+    fn payload_id(&self, signing_bytes: &[u8]) -> Option<[u8; 32]> {
+        let mut hasher = Sha256::new();
+        hasher.update(self.signature.bytes()?);
+        hasher.update(Sha256::digest(self.signature.sign_pubkey.as_bytes()));
+        hasher.update(signing_bytes);
+        Some(hasher.finalize().into())
+    }
+}
+
+/// What identifies the signed payload that the `armored` file holds, whatever file it was
+/// encrypted into: [`Document::payload_id`]. `None` for a file `key` does not open, or one that
+/// holds no payload.
+///
+/// The signature is not verified here. An answer is only compared with another: a payload equal
+/// to one [`Vault::decrypt`] accepted holds the same content under the same signature, so it was
+/// verified there.
+pub(crate) fn payload_id(armored: &[u8], key: &DecryptionKey) -> Option<[u8; 32]> {
+    let plaintext = armor_decrypt(std::str::from_utf8(armored).ok()?, key).ok()?;
+    let document: Document = serde_json::from_slice(&plaintext).ok()?;
+    document.payload_id(&Zeroizing::new(document.signing_bytes().ok()?))
 }
 
 /// What identifies a version of a vault: the hash of the age file inside the armor. The parser
@@ -363,7 +399,8 @@ impl Vault {
             vars: Secrets::default(),
             provenance: None,
             admitted: BTreeSet::new(),
-            version: None,
+            file: None,
+            written_after: String::new(),
         }
     }
 
@@ -382,7 +419,8 @@ impl Vault {
             vars,
             provenance: None,
             admitted: BTreeSet::new(),
-            version: None,
+            file: None,
+            written_after: String::new(),
         })
     }
 
@@ -392,10 +430,20 @@ impl Vault {
         self.provenance.as_ref()
     }
 
-    /// The [`version`] of the file this vault was decrypted from, so a check of that file judges
-    /// the bytes that were decrypted, not a second read. `None` for a vault built in memory.
-    pub fn version(&self) -> Option<[u8; 32]> {
-        self.version
+    /// What identifies the file this vault was decrypted from, so a check of that file judges the
+    /// bytes that were decrypted, not a second read. `None` for a vault built in memory.
+    pub(crate) fn file(&self) -> Option<VaultFile> {
+        self.file
+    }
+
+    /// Date this vault, when it is written, after `source`, a vault its values come from, as one
+    /// that was read is dated after itself. A date has whole seconds and a signature depends only
+    /// on what it signs, so two vaults with the same values and the same date are one payload:
+    /// after `set` and `unset` in one second, or `rotate` of a replayed vault, the next read would
+    /// find it in the history as an older version.
+    pub fn date_after(&mut self, source: &Vault) {
+        let own = std::mem::take(&mut self.written_after);
+        self.written_after = own.max(source.written_after.clone());
     }
 
     /// This vault's secrets, by name.
@@ -491,7 +539,7 @@ impl Vault {
             env: Cow::Borrowed(&self.env),
             roster_version: roster.roster_version,
             vars: Cow::Borrowed(&self.vars),
-            written_at: Cow::Owned(crate::clock::now_rfc3339()),
+            written_at: Cow::Owned(crate::clock::now_rfc3339_after(&self.written_after)),
             signature: Signature::placeholder(),
         };
         document.signature =
@@ -590,7 +638,8 @@ impl Vault {
                     roster.roster_version
                 ))
             })?;
-        if !document.signature.verifies(&document.signing_bytes()?) {
+        let signing_bytes = Zeroizing::new(document.signing_bytes()?);
+        if !document.signature.verifies(&signing_bytes) {
             return Err(Error::VaultOrigin(format!(
                 "the '{expected_env}' vault's signature does not verify; its contents were \
                  modified after '{}' signed it",
@@ -622,6 +671,9 @@ impl Vault {
             crate::dotenv::check_key(key)?;
         }
 
+        let file = version(armored.as_bytes())
+            .zip(document.payload_id(&signing_bytes))
+            .map(|(version, payload)| VaultFile { version, payload });
         let vars = document.vars.into_owned();
         let admitted = vars
             .keys()
@@ -633,7 +685,8 @@ impl Vault {
             env: document.env.into_owned(),
             vars,
             admitted,
-            version: version(armored.as_bytes()),
+            file,
+            written_after: document.written_at.to_string(),
             provenance: Some(Provenance {
                 signer: member.name.clone(),
                 sign_pubkey: document.signature.sign_pubkey,
@@ -1367,6 +1420,60 @@ mod tests {
 
     fn reseal<R: age::Recipient>(document: &Document, recipients: &[R]) -> String {
         armor_encrypt(&serde_jcs::to_vec(document).unwrap(), recipients).unwrap()
+    }
+
+    #[test]
+    fn a_payload_encrypted_again_keeps_its_payload_id() {
+        let alice = Identity::generate().unwrap();
+        let roster = Roster::new_v1("proj-1", "development", vec![member(&alice, "alice")]);
+        let mut vault = Vault::new("development");
+        vault.set("A", "one").unwrap();
+        let armored = vault.encrypt(&roster, &alice).unwrap();
+        let key = alice.as_ref();
+        let mut plaintext = armor_decrypt(&armored, key).unwrap();
+        let again = armor_encrypt(&plaintext, &roster.recipients().unwrap()).unwrap();
+        // The signer's name is outside the signature, and white space outside the payload.
+        let text = std::str::from_utf8(&plaintext).unwrap();
+        let renamed = text.replacen("\"alice\"", "\"bob\" ", 1);
+        assert_ne!(text, renamed);
+        plaintext = Zeroizing::new(renamed.into_bytes());
+        let edited = armor_encrypt(&plaintext, &roster.recipients().unwrap()).unwrap();
+
+        let read = open(&armored, &alice, &roster, "development").unwrap();
+        let file = read.file().unwrap();
+        for copy in [&armored, &again, &edited] {
+            assert_eq!(payload_id(copy.as_bytes(), key), Some(file.payload));
+        }
+        assert_ne!(version(again.as_bytes()), Some(file.version));
+
+        // The same values signed again are another payload, in the same second too.
+        let signed_again = read.encrypt(&roster, &alice).unwrap();
+        assert_ne!(payload_id(signed_again.as_bytes(), key), Some(file.payload));
+        // A key it is not encrypted to reads nothing.
+        let stranger = Identity::generate().unwrap();
+        assert_eq!(payload_id(armored.as_bytes(), stranger.as_ref()), None);
+    }
+
+    #[test]
+    fn a_vault_is_dated_after_each_one_it_was_made_from() {
+        let alice = Identity::generate().unwrap();
+        let roster = Roster::new_v1("proj-1", "development", vec![member(&alice, "alice")]);
+        let write = |vault: &Vault| {
+            let armored = vault.encrypt(&roster, &alice).unwrap();
+            open(&armored, &alice, &roster, "development").unwrap()
+        };
+        let date = |vault: &Vault| vault.provenance().unwrap().written_at.clone();
+        let first = write(&Vault::new("development"));
+        let second = write(&first);
+        assert!(date(&second) > date(&first));
+        // A vault built from two others, as `resolve` builds one.
+        for sources in [[&first, &second], [&second, &first]] {
+            let mut merged = Vault::new("development");
+            for source in sources {
+                merged.date_after(source);
+            }
+            assert!(date(&write(&merged)) > date(&second));
+        }
     }
 
     #[test]

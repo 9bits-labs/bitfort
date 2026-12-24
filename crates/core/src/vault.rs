@@ -442,9 +442,8 @@ impl Vault {
     /// after `set` and `unset` in one second, or `rotate` of a replayed vault, the next read would
     /// find it in the history as an older version.
     pub fn date_after(&mut self, source: &Vault) {
-        if source.written_after > self.written_after {
-            self.written_after.clone_from(&source.written_after);
-        }
+        let own = std::mem::take(&mut self.written_after);
+        self.written_after = own.max(source.written_after.clone());
     }
 
     /// This vault's secrets, by name.

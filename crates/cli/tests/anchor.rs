@@ -197,13 +197,45 @@ fn a_replacement_in_two_commits_and_in_a_moved_folder_is_refused() {
     refuses(&service, &ci);
 }
 
+/// Git holds the name of a link's target, which names no project, so a `config.toml` that is a link
+/// cannot be compared itself. The project it takes the place of still is, whether the link is the
+/// new file or the old one just before the move.
+#[cfg(unix)]
+#[test]
+fn a_replacement_moved_behind_a_linked_config_is_refused() {
+    let link = |bitfort: &Path| {
+        fs::rename(bitfort.join("config.toml"), bitfort.join("c.toml")).unwrap();
+        std::os::unix::fs::symlink("c.toml", bitfort.join("config.toml")).unwrap();
+    };
+    for link_the_new_file in [true, false] {
+        // The project begins in `app`: the root never held one.
+        let ci = Identity::generate().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        let app = dir.join("app");
+        git(dir, &["init", "-q", "-b", "main"]);
+        start_project(&app, &Identity::generate().unwrap(), &ci, "real");
+        git_commit_all(dir, "add bitfort");
+        if !link_the_new_file {
+            link(&app.join(".bitfort"));
+            git_commit_all(dir, "link");
+        }
+        fs::remove_dir_all(app.join(".bitfort")).unwrap();
+        start_project(dir, &Identity::generate().unwrap(), &ci, "evil");
+        if link_the_new_file {
+            link(&dir.join(".bitfort"));
+        }
+        git_commit_all(dir, "move and swap");
+        refuses(&app, &ci);
+    }
+}
+
 /// Other projects in one repository, in use or removed, are not replacements.
 #[test]
 fn projects_beside_each_other_are_not_compared() {
     let (f, ci) = project_on_main();
     for name in ["app", "service"] {
         let folder = f.dir.path().join(name);
-        fs::create_dir(&folder).unwrap();
         start_project(&folder, &Identity::generate().unwrap(), &ci, name);
         git_commit_all(f.dir.path(), name);
     }
@@ -212,7 +244,6 @@ fn projects_beside_each_other_are_not_compared() {
     git(f.dir.path(), &["rm", "-rq", "app"]);
     git(f.dir.path(), &["commit", "-q", "-m", "retire app"]);
     let worker = f.dir.path().join("worker");
-    fs::create_dir(&worker).unwrap();
     start_project(&worker, &Identity::generate().unwrap(), &ci, "worker");
     git_commit_all(f.dir.path(), "worker");
     reads(&f.dir.path().join("service"), &ci, "service");

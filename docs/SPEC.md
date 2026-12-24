@@ -698,6 +698,9 @@ update. BitFort signs the roster.
     cannot tell which came first, so the project is refused until it is pinned.
   - The file is read at the path the project is at, in its repository and in each that holds it as a
     submodule, and at a path it was moved from: one that a parent held and the same commit removed.
+    That includes a file that names no project as git stores it, such as a link or a converted file.
+    A project whose own `config.toml` is stored so is therefore refused once a commit removes
+    another project of the repository, until it is pinned.
     Other projects in the repository are not compared.
   - It needs a full history. A cut one can hold a replacement as its first commit, so a shallow
     clone is not judged; the anti-rollback guard reports it and `--strict` fails (§5.5).
@@ -708,7 +711,8 @@ update. BitFort signs the roster.
   - Not seen: a branch with unrelated history; a rewritten history in a fresh clone; a new project in
     another folder, below this one, or committed before or after a separate commit removed this one
     or made its folder a link to the other, which is what a repository with several projects looks
-    like.
+    like; a new project in a submodule in another folder, whose files the repository around it does
+    not hold.
 - **`BITFORT_ANCHOR` pins the anchor from outside the repository**: `<anchor>` or
   `<anchor>/<project id>`. Every path that verifies the roster compares it, with or without git. A
   pin that does not match, is empty or is malformed is a refusal; empty is one because a CI platform

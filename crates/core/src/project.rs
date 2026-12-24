@@ -1803,10 +1803,9 @@ impl Project {
 
     /// Every committed `config.toml`, and `keys.json` and `chain.json` of every environment, in the
     /// repositories of `tips` (each with the commits its history is read from), from one history
-    /// walk in each,
-    /// kept for later runs ([`crate::history`]). A pattern that can match any path lets git skip
-    /// no commit, so each walk reads all of history, and `status` and `env list` verify every
-    /// environment: one walk serves them all.
+    /// walk in each, kept for later runs ([`crate::history`]). A pattern that can match any path
+    /// lets git skip no commit, so each walk reads all of history, and `status` and `env list`
+    /// verify every environment: one walk serves them all.
     fn committed_signed_files(
         &self,
         tips: &[(PathBuf, Vec<String>)],
@@ -1993,16 +1992,19 @@ impl Project {
             }
         }
         // Decided before a cut history is reported, as the ceiling is, so a shallow submodule put
-        // in place of the project folder cannot hide what the repository around it shows.
-        let current_project = ProjectKey::of(config);
-        for ((repository, _), head) in repositories.iter().zip(&heads) {
-            if let Some(head) = head {
-                let committed: Vec<(&[u8], &String)> = files
-                    .iter()
-                    .filter(|(held_in, path, _)| held_in == repository && config_name(path))
-                    .map(|(_, path, id)| (path.as_slice(), id))
-                    .collect();
-                self.refuse_another_project(&current_project, pin, repository, head, &committed)?;
+        // in place of the project folder cannot hide what the repository around it shows. A pin
+        // that names the project says which one is right, so the history is not asked.
+        if !pin.is_some_and(AnchorPin::names_the_project) {
+            let current_project = ProjectKey::of(config);
+            for ((repository, _), head) in repositories.iter().zip(&heads) {
+                if let Some(head) = head {
+                    let committed: Vec<(&[u8], &String)> = files
+                        .iter()
+                        .filter(|(held_in, path, _)| held_in == repository && config_name(path))
+                        .map(|(_, path, id)| (path.as_slice(), id))
+                        .collect();
+                    self.refuse_another_project(&current_project, repository, head, &committed)?;
+                }
             }
         }
         // Past a shallow history's cut a newer roster can hide, so a ceiling that does not refuse
@@ -2065,7 +2067,6 @@ impl Project {
     fn refuse_another_project(
         &self,
         current: &ProjectKey,
-        pin: Option<&AnchorPin>,
         repository: &Path,
         head: &str,
         committed: &[(&[u8], &String)],
@@ -2102,27 +2103,25 @@ impl Project {
                     )
             })
             .collect();
-        for first in self
+        let firsts = self
             .histories
-            .first_projects(repository, head, paths, own)?
-        {
-            if first != *current && !pin.is_some_and(AnchorPin::names_the_project) {
-                // Unsigned fields, so any character can be in them.
-                let shown = |field: &str| dotenv::escaped(field.as_bytes());
-                return Err(Error::Verification(format!(
-                    "config.toml names another project than the first one committed in this \
-                     history: that one has trust anchor {} and project id {}, and this one has \
-                     trust anchor {} and project id {}. Someone who can push can replace the \
-                     whole `.bitfort` with their own, so every command refuses. If your team did \
-                     not start the project again, take the change out with `git revert`. If a \
-                     maintainer confirms the new values outside the repository, set {ENV_ANCHOR} \
-                     to `<trust anchor>/<project id>` with those values.",
-                    shown(&first.anchor),
-                    shown(&first.project_id),
-                    shown(&current.anchor),
-                    shown(&current.project_id),
-                )));
-            }
+            .first_projects(repository, head, paths, own)?;
+        if let Some(first) = firsts.iter().find(|first| *first != current) {
+            // Unsigned fields, so any character can be in them.
+            let shown = |field: &str| dotenv::escaped(field.as_bytes());
+            return Err(Error::Verification(format!(
+                "config.toml names another project than the first one committed in this \
+                 history: that one has trust anchor {} and project id {}, and this one has \
+                 trust anchor {} and project id {}. Someone who can push can replace the \
+                 whole `.bitfort` with their own, so every command refuses. If your team did \
+                 not start the project again, take the change out with `git revert`. If a \
+                 maintainer confirms the new values outside the repository, set {ENV_ANCHOR} \
+                 to `<trust anchor>/<project id>` with those values.",
+                shown(&first.anchor),
+                shown(&first.project_id),
+                shown(&current.anchor),
+                shown(&current.project_id),
+            )));
         }
         Ok(())
     }

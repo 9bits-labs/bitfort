@@ -179,31 +179,26 @@ impl AnchorPin {
     /// Refuse a project that is not the pinned one.
     pub(crate) fn check(&self, current: &ProjectKey) -> Result<()> {
         let refuse = |what: &str, found: &str, pinned: &str| {
+            let found = crate::dotenv::escaped(found.as_bytes());
             Err(Error::Verification(format!(
                 "config.toml has the {what} {found}, and {ENV_ANCHOR} pins {pinned}: this \
                  `.bitfort` is not the one your team published, or the pin is out of date"
             )))
         };
         if self.anchor != current.anchor {
-            return refuse(
-                "trust anchor",
-                &crate::dotenv::escaped(current.anchor.as_bytes()),
-                &self.anchor,
-            );
+            return refuse("trust anchor", &current.anchor, &self.anchor);
         }
         match &self.project_id {
-            Some(pinned) if *pinned != current.project_id => refuse(
-                "project id",
-                &crate::dotenv::escaped(current.project_id.as_bytes()),
-                pinned,
-            ),
+            Some(pinned) if *pinned != current.project_id => {
+                refuse("project id", &current.project_id, pinned)
+            }
             _ => Ok(()),
         }
     }
 
-    /// Whether this pin, which matches the project in use, says that this project was meant to replace
-    /// the one committed first. The anchor alone does not: it is the same for every project of one
-    /// identity.
+    /// Whether this pin, which matches the project in use, says that this project was meant to
+    /// replace the one committed first. The anchor alone does not: it is the same for every
+    /// project of one identity.
     pub(crate) fn names_the_project(&self) -> bool {
         self.project_id.is_some()
     }

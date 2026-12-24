@@ -36,7 +36,7 @@ pub fn anchor_words(anchor: &str) -> Option<String> {
 }
 
 /// Parse the 8 raw bytes out of a `bf1:<16 hex>` anchor string.
-fn anchor_bytes(anchor: &str) -> Option<[u8; 8]> {
+pub(crate) fn anchor_bytes(anchor: &str) -> Option<[u8; 8]> {
     let hex = anchor.strip_prefix(ANCHOR_PREFIX)?;
     hex::decode(hex).ok()?.try_into().ok()
 }

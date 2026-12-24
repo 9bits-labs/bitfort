@@ -1129,6 +1129,52 @@ pub fn path_history<I: Clone>(
     Ok(history)
 }
 
+/// The first versions of the file at each path in `own` (places in the `held` of each revision),
+/// in `history` as [`path_history`] lists it: those that a commit wrote where no ancestor of it
+/// held one. More than one where lines of history that each began the file were merged. A file
+/// that was removed and written again is the same file here. One written at a new path by a commit
+/// that removed the file from another path, which a parent held, began there: the folder moved.
+pub fn first_versions<I: Clone + Ord + std::hash::Hash>(
+    history: &[Revision<I>],
+    own: &[usize],
+) -> std::collections::BTreeSet<I> {
+    use std::collections::BTreeSet;
+    let graph = Graph::new(history);
+    // The first versions at each path, by place in `history`. Parents are read first.
+    let mut firsts: Vec<Vec<BTreeSet<&I>>> = vec![Vec::new(); history.len()];
+    for (place, revision) in history.iter().enumerate().rev() {
+        let parents = &graph.parents[place];
+        let at_each = (0..revision.held.len())
+            .map(|at| {
+                let inherited = |from: usize| {
+                    parents
+                        .iter()
+                        .flat_map(|&parent| firsts[parent][from].iter().copied())
+                        .collect::<BTreeSet<_>>()
+                };
+                let mut first = inherited(at);
+                if let (true, Held::Version(written)) = (first.is_empty(), &revision.held[at]) {
+                    for from in graph.sources(revision, at) {
+                        first.extend(inherited(from));
+                    }
+                    if first.is_empty() {
+                        first.insert(written);
+                    }
+                }
+                first
+            })
+            .collect();
+        firsts[place] = at_each;
+    }
+    firsts
+        .iter()
+        .flat_map(|at_each| {
+            own.iter()
+                .flat_map(|&at| at_each[at].iter().copied().cloned())
+        })
+        .collect()
+}
+
 /// [`git_command`] for a command given [`literal`] pathspecs of paths as git spells them. On macOS
 /// git composes the Unicode of its arguments (`core.precomposeunicode`), so a path that a tree
 /// holds decomposed, as a commit made on another system can, matched nothing and its history was
@@ -4216,5 +4262,99 @@ mod tests {
         assert!(err.contains("bare repository"), "{err}");
         assert!(!marker.exists(), "git ran the planted core.fsmonitor");
         assert_eq!(tracked(root, &[]).unwrap().len(), 1);
+    }
+
+    /// A history of `(commit, parents, held)`, children first; `-` is no file, `?` another kind.
+    fn listed(commits: &[(&str, &[&str], &[&str])]) -> Vec<Revision<String>> {
+        commits
+            .iter()
+            .map(|(commit, parents, held)| Revision {
+                commit: commit.to_string(),
+                parents: parents.iter().map(|p| p.to_string()).collect(),
+                held: held
+                    .iter()
+                    .map(|held| match *held {
+                        "-" => Held::Absent,
+                        "?" => Held::Other,
+                        version => Held::Version(version.to_string()),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn first_versions_are_the_ones_no_ancestor_held_a_file_before() {
+        type Case<'a> = (
+            &'a str,
+            &'a [(&'a str, &'a [&'a str], &'a [&'a str])],
+            &'a [&'a str],
+        );
+        let cases: &[Case] = &[
+            ("no history", &[], &[]),
+            (
+                "replaced",
+                &[("b", &["a"], &["B"]), ("a", &[], &["A"])],
+                &["A"],
+            ),
+            (
+                "removed, then written again",
+                &[
+                    ("c", &["b"], &["B"]),
+                    ("b", &["a"], &["-"]),
+                    ("a", &[], &["A"]),
+                ],
+                &["A"],
+            ),
+            (
+                "a file that names nothing comes first",
+                &[("b", &["a"], &["B"]), ("a", &[], &["?"])],
+                &["B"],
+            ),
+            (
+                "two lines that each began it",
+                &[
+                    ("m", &["b", "a"], &["B"]),
+                    ("b", &[], &["B"]),
+                    ("a", &[], &["A"]),
+                ],
+                &["A", "B"],
+            ),
+            (
+                "moved here and replaced in one commit",
+                &[("b", &["a"], &["B", "-"]), ("a", &[], &["-", "A"])],
+                &["A"],
+            ),
+            (
+                "written while another stays",
+                &[("b", &["a"], &["B", "A"]), ("a", &[], &["-", "A"])],
+                &["B"],
+            ),
+            (
+                "written after another was removed",
+                &[
+                    ("c", &["b"], &["B", "-"]),
+                    ("b", &["a"], &["-", "-"]),
+                    ("a", &[], &["-", "A"]),
+                ],
+                &["B"],
+            ),
+            (
+                "another removed beside it later",
+                &[
+                    ("c", &["b"], &["B", "-"]),
+                    ("b", &["a"], &["B", "A"]),
+                    ("a", &[], &["-", "A"]),
+                ],
+                &["B"],
+            ),
+        ];
+        for (name, commits, first) in cases {
+            let found = first_versions(&listed(commits), &[0]);
+            assert!(
+                found.iter().map(String::as_str).eq(first.iter().copied()),
+                "{name}: {found:?}"
+            );
+        }
     }
 }

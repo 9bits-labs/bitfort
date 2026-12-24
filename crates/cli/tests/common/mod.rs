@@ -127,7 +127,9 @@ pub fn with_identity(
     cmd.current_dir(dir)
         // The developer's shell may set these; a test that wants color sets them itself.
         .env_remove("CLICOLOR_FORCE")
-        .env_remove("NO_COLOR");
+        .env_remove("NO_COLOR")
+        // A pin in the developer's shell is for another project.
+        .env_remove("BITFORT_ANCHOR");
     identity_env(&mut cmd, id);
     cmd
 }

@@ -24,6 +24,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::config::ProjectKey;
 use crate::error::{Error, Result};
 use crate::git::{self, Held, Revision, Written};
 use crate::identity::B64;
@@ -55,6 +56,9 @@ struct Saved {
     /// keeps the walk of the signed files from either.
     #[serde(default)]
     vault_listings: Vec<Vault>,
+    /// The first projects of each `config.toml` read so far, at the paths it was last read at.
+    #[serde(default)]
+    first_projects: Vec<FirstProjects>,
 }
 
 impl Saved {
@@ -66,6 +70,7 @@ impl Saved {
             signed: None,
             blobs: BTreeMap::new(),
             vault_listings: Vec::new(),
+            first_projects: Vec::new(),
         }
     }
 }
@@ -92,6 +97,16 @@ struct Vault {
 
 /// A revision as it is kept: commit, parents, and what it holds at each path, a version in hex.
 type KeptRevision = (String, Vec<String>, Vec<Held<String>>);
+
+/// The projects that [`Histories::first_projects`] found: those a `config.toml` named first in the
+/// history of `head`, read at `paths`, of which `own` are the places of that file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FirstProjects {
+    head: String,
+    paths: Vec<Vec<u8>>,
+    own: Vec<usize>,
+    first: BTreeSet<ProjectKey>,
+}
 
 /// Where one repository keeps what its walks found, and the inputs besides the tips that decide
 /// what a walk finds.
@@ -386,6 +401,54 @@ impl Histories {
             kept.changed = true;
         });
         Ok(history)
+    }
+
+    /// The projects a `config.toml` named first ([`git::first_versions`]) in the history of `head`,
+    /// read at `paths`, of which `own` are the places of that file. Kept as [`Self::vault_history`]
+    /// keeps a listing, and read again under the same rule.
+    pub(crate) fn first_projects(
+        &self,
+        repo_dir: &Path,
+        head: &str,
+        paths: Vec<Vec<u8>>,
+        own: Vec<usize>,
+    ) -> Result<BTreeSet<ProjectKey>> {
+        let kept = self.with(repo_dir, |kept| {
+            kept.saved
+                .first_projects
+                .iter()
+                .find(|kept| kept.paths == paths && kept.own == own)
+                .cloned()
+        });
+        let first = match kept {
+            Some(kept) if kept.head == head => return Ok(kept.first),
+            Some(kept) if unchanged_since(repo_dir, &kept.head, head, &paths).unwrap_or(false) => {
+                kept.first
+            }
+            _ => git::first_versions(
+                &git::path_history(
+                    repo_dir,
+                    &paths,
+                    &[head.to_string()],
+                    ProjectKey::from_committed,
+                )?,
+                &own,
+            ),
+        };
+        // One entry per file, named by its own path: one read at other paths is out of date.
+        self.with(repo_dir, |kept| {
+            kept.saved
+                .first_projects
+                .retain(|other| other.paths.first() != paths.first());
+            kept.saved.first_projects.push(FirstProjects {
+                head: head.to_string(),
+                paths,
+                own,
+                first: first.clone(),
+            });
+            kept.changed = true;
+        });
+        Ok(first)
     }
 
     /// The paths the history of the vault at `rel_path` was last read at, `rel_path` first:

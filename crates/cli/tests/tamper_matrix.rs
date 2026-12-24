@@ -361,6 +361,28 @@ fn tampers() -> Vec<Tamper> {
             },
         },
         Tamper {
+            // Started by somebody else, with the members' public keys: every signature is good.
+            name: "the whole .bitfort replaced by another project",
+            hits: Roster,
+            apply: |dir, _| {
+                let mallory = Identity::generate().unwrap();
+                let real = project(dir).load_roster(ENV).unwrap();
+                let made = tempfile::tempdir().unwrap();
+                bf(made.path(), &mallory).arg("init").assert().success();
+                let other = project(made.path());
+                let mut roster = other.load_roster(ENV).unwrap();
+                roster.members.extend(real.members);
+                roster.signatures.clear();
+                let owner = roster.members[0].name.clone();
+                roster.sign(&mallory, &owner).unwrap();
+                other.save_roster(ENV, &roster).unwrap();
+                write_vault(made.path(), ENV, &roster, &mallory, &[("API_KEY", FORGED)]);
+                let bitfort = dir.join(".bitfort");
+                fs::remove_dir_all(&bitfort).unwrap();
+                copy_tree(&made.path().join(".bitfort"), &bitfort);
+            },
+        },
+        Tamper {
             name: "vault.enc signed by a non-member",
             hits: RosterAndVault,
             apply: |dir, _| {

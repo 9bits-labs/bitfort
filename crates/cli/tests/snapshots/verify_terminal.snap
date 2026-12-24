@@ -6,6 +6,7 @@ $ bitfort verify
     anchor      bf1:b2ef9d3c874d8377
     words       real language execute attend subway romance
 ␛[2m→ compare the anchor with the value published out-of-band (e.g. the README)␛[0m
+  ␛[2m·␛[0m pin         not set - set BITFORT_ANCHOR to the published anchor, so CI compares it
   ␛[32m✓␛[0m roster      v2 verified · 2 member(s)
   ␛[32m✓␛[0m vault       2 secret(s) · signed by ada for roster v2 on [time]
 --- exit 0

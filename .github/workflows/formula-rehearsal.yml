@@ -93,6 +93,12 @@ jobs:
           repository: ${{ needs.read.outputs.tap-repo }}
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap
+      # An orphan branch starts empty. The tap holds the formula of the newest stable release, so
+      # on a branch from it the download refuses to overwrite the file, and an overwrite leaves the
+      # commit step with no change to commit.
+      - name: Start an empty branch
+        working-directory: tap
+        run: git switch --orphan "$BRANCH"
       - name: Fetch the formula and the manifest
         env:
           GH_TOKEN: ${{ github.token }}
@@ -111,7 +117,6 @@ jobs:
           PLAN=$(cat "$RUNNER_TEMP/dist-manifest.json")
           export PLAN
           cd tap
-          git switch -c "$BRANCH"
           # The step ends with a bare `git push`, which this sends to a branch of the same name.
           git config push.default current
           # The shell a `run:` step gets by default.

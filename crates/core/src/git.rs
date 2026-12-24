@@ -1134,6 +1134,8 @@ pub fn path_history<I: Clone>(
 /// held one. More than one where lines of history that each began the file were merged. A file
 /// that was removed and written again is the same file here. One written at a new path by a commit
 /// that removed the file from another path, which a parent held, began there: the folder moved.
+/// That holds for a file that is no version too ([`Held::Other`]), before the move or after it: a
+/// pusher chooses what git stores, and a link in place of the file would hide the move.
 pub fn first_versions<I: Clone + Ord + std::hash::Hash>(
     history: &[Revision<I>],
     own: &[usize],
@@ -1153,13 +1155,20 @@ pub fn first_versions<I: Clone + Ord + std::hash::Hash>(
                         .collect::<BTreeSet<_>>()
                 };
                 let mut first = inherited(at);
-                if let (true, Held::Version(written)) = (first.is_empty(), &revision.held[at]) {
-                    for from in graph.sources(revision, at) {
+                if !first.is_empty() || matches!(revision.held[at], Held::Absent) {
+                    return first;
+                }
+                for from in 0..revision.held.len() {
+                    let removed = matches!(revision.held[from], Held::Absent)
+                        && parents
+                            .iter()
+                            .any(|&parent| !matches!(history[parent].held[from], Held::Absent));
+                    if removed {
                         first.extend(inherited(from));
                     }
-                    if first.is_empty() {
-                        first.insert(written);
-                    }
+                }
+                if let (true, Held::Version(written)) = (first.is_empty(), &revision.held[at]) {
+                    first.insert(written);
                 }
                 first
             })
@@ -4323,6 +4332,29 @@ mod tests {
             (
                 "moved here and replaced in one commit",
                 &[("b", &["a"], &["B", "-"]), ("a", &[], &["-", "A"])],
+                &["A"],
+            ),
+            (
+                "moved here by a commit that stores a file that names nothing",
+                &[("b", &["a"], &["?", "-"]), ("a", &[], &["-", "A"])],
+                &["A"],
+            ),
+            (
+                "moved here after it named nothing for a commit",
+                &[
+                    ("c", &["b"], &["B", "-"]),
+                    ("b", &["a"], &["-", "?"]),
+                    ("a", &[], &["-", "A"]),
+                ],
+                &["A"],
+            ),
+            (
+                "removed while a file that names nothing is here",
+                &[
+                    ("c", &["b"], &["?", "-"]),
+                    ("b", &["a"], &["?", "A"]),
+                    ("a", &[], &["-", "A"]),
+                ],
                 &["A"],
             ),
             (

@@ -46,15 +46,18 @@ const VAULT: &str = ".bitfort/environments/development/vault.enc";
 /// The number of versions of the vault that the team can write in one history.
 const VERSIONS: usize = 6;
 
-/// The name of a file next to `config.toml`, for a `config.toml` that is a link to it. Git keeps
-/// the name as the content of the link, so there it reads as the file of another project.
-const LINKED: &str = "trust_anchor_fingerprint=\"x\"\nproject_id=\"y\"";
+/// The names a `config.toml` that is a link points to. Git keeps the name as the content of the
+/// link: the first names no project there, and the second reads as the file of another one.
+const LINK_NAMES: [&str; 2] = ["c.toml", "trust_anchor_fingerprint=\"x\"\nproject_id=\"y\""];
+/// Makes git store `config.toml` converted ([`store_config`]). Within `.bitfort/`, so it goes where
+/// the project goes.
+const ATTRIBUTES: &str = ".bitfort/.gitattributes";
 
 #[derive(Debug, Clone, PartialEq)]
 enum Entry {
     File(Arc<Vec<u8>>),
-    /// A link to [`LINKED`].
-    Link,
+    /// A link to the file of this name beside it.
+    Link(&'static str),
 }
 
 /// The files of a commit by path, with the project at the root.
@@ -181,11 +184,15 @@ enum Step {
     /// Put back the roster from before the removal.
     OldRoster,
     ForeignConfig(Foreign),
-    /// Make `config.toml` a link to the same content.
-    LinkConfig,
-    RealConfig,
-    /// Replace the project with another one.
-    Replace(Foreign),
+    /// Put back the real `config.toml`, or change only how git stores it.
+    RealConfig(Stored),
+    /// Replace the project with another one, in its folder or in the other one. The second needs a
+    /// project to remove, as `Move` does.
+    Replace {
+        with: Foreign,
+        moved: bool,
+        config: Stored,
+    },
     /// Make the tree that of any commit.
     GoBack(usize),
     DropVault,
@@ -212,14 +219,55 @@ impl Step {
             PutVault(_)
             | OldRoster
             | ForeignConfig(_)
-            | LinkConfig
-            | RealConfig
-            | Replace(_)
+            | RealConfig(_)
+            | Replace { .. }
             | GoBack(_)
             | DropVault
             | DropProject
             | JunkVault
             | Merge { .. } => false,
+        }
+    }
+}
+
+/// How git stores a `config.toml` that reads the same in the work tree.
+#[derive(Debug, Clone, Copy)]
+enum Stored {
+    Plain,
+    /// A link to a file that holds the content, by its place in [`LINK_NAMES`].
+    Link(usize),
+    /// Other bytes, which git turns into the content at checkout (`working-tree-encoding`).
+    Converted,
+}
+
+/// Put the `config.toml` with `content` into `files`, stored as `stored` says.
+fn store_config(files: &mut Files, content: &Entry, stored: Stored) {
+    files.remove(ATTRIBUTES);
+    let mut put = |path: &str, entry| files.insert(path.to_string(), entry);
+    match stored {
+        Stored::Plain => {
+            put(CONFIG, content.clone());
+        }
+        Stored::Link(n) => {
+            put(&format!("{DIR}{}", LINK_NAMES[n]), content.clone());
+            put(CONFIG, Entry::Link(LINK_NAMES[n]));
+        }
+        Stored::Converted => {
+            let Entry::File(content) = content else {
+                unreachable!("the projects hold no links");
+            };
+            // Git writes the stored text as UTF-16LE: each character gives two bytes of the file.
+            let mut bytes = content.to_vec();
+            if bytes.len() % 2 == 1 {
+                bytes.push(b'\n');
+            }
+            let pairs = bytes.chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+            let text: String = char::decode_utf16(pairs).map(Result::unwrap).collect();
+            put(CONFIG, file(&text));
+            put(
+                ATTRIBUTES,
+                file("config.toml working-tree-encoding=UTF-16LE\n"),
+            );
         }
     }
 }
@@ -318,8 +366,11 @@ impl History {
         let version = self.version_in(self.tree())?;
         let roster = self.versions[version].roster;
         let real = &fixtures().rosters[roster];
-        let config = files.get(CONFIG);
-        let intact = (config == real.get(CONFIG) || config == Some(&Entry::Link))
+        let config = match files.get(CONFIG) {
+            Some(Entry::Link(to)) => files.get(&format!("{DIR}{to}")),
+            stored => stored,
+        };
+        let intact = config == real.get(CONFIG)
             && ROSTER
                 .iter()
                 .all(|path| files.get(*path) == real.get(*path))
@@ -401,18 +452,25 @@ impl History {
                 }
             }
             Step::ForeignConfig(of) => {
-                put(CONFIG, of.files()[CONFIG].clone());
+                store_config(&mut tree.files, &of.files()[CONFIG], Stored::Plain);
             }
-            Step::LinkConfig => {
-                put(&format!("{DIR}{LINKED}"), real[0][CONFIG].clone());
-                put(CONFIG, Entry::Link);
+            Step::RealConfig(stored) => {
+                store_config(&mut tree.files, &real[0][CONFIG], *stored);
             }
-            Step::RealConfig => {
-                put(CONFIG, real[0][CONFIG].clone());
-            }
-            Step::Replace(with) => {
+            Step::Replace {
+                with,
+                moved,
+                config,
+            } => {
+                if *moved {
+                    if !tree.files.contains_key(CONFIG) {
+                        return None;
+                    }
+                    tree.moved = !tree.moved;
+                }
                 tree.files.retain(|path, _| !path.starts_with(DIR));
                 tree.files.extend(with.files().clone());
+                store_config(&mut tree.files, &with.files()[CONFIG], *config);
             }
             Step::GoBack(n) => tree = self.commits[n % self.commits.len()].tree.clone(),
             Step::DropVault => {
@@ -477,7 +535,7 @@ impl History {
                 let path = path.replace('"', "\\\"").replace('\n', "\\n");
                 let (mode, data) = match entry {
                     Entry::File(data) => ("100644", data.as_slice()),
-                    Entry::Link => ("120000", LINKED.as_bytes()),
+                    Entry::Link(to) => ("120000", to.as_bytes()),
                 };
                 write!(
                     out,
@@ -565,6 +623,11 @@ fn the_histories_of_known_defects_are_refused() {
         ours: true,
         main_second: false,
     };
+    let replace = |with, moved, config| Replace {
+        with,
+        moved,
+        config,
+    };
     let known: Vec<(&str, Vec<Step>)> = vec![
         ("an older vault put back", vec![Set, PutVault(0)]),
         (
@@ -589,21 +652,40 @@ fn the_histories_of_known_defects_are_refused() {
                 Branch,
                 ForeignConfig(Foreign::Attackers),
                 Land,
-                RealConfig,
+                RealConfig(Stored::Plain),
                 PutVault(0),
             ],
         ),
         (
             "a rotation beside a config.toml that is a link",
-            vec![LinkConfig, Set, PutVault(0)],
+            vec![RealConfig(Stored::Link(1)), Set, PutVault(0)],
         ),
         (
             "the project replaced by one of the attacker",
-            vec![Replace(Foreign::Attackers)],
+            vec![replace(Foreign::Attackers, false, Stored::Plain)],
         ),
         (
             "the project replaced by another one of the same owner",
-            vec![Replace(Foreign::OwnersOther)],
+            vec![replace(Foreign::OwnersOther, false, Stored::Plain)],
+        ),
+        (
+            "the project replaced in another folder",
+            vec![replace(Foreign::Attackers, true, Stored::Plain)],
+        ),
+        (
+            "the project replaced in another folder, behind a link",
+            vec![replace(Foreign::Attackers, true, Stored::Link(0))],
+        ),
+        (
+            "the project replaced in another folder, by a file that git converts",
+            vec![replace(Foreign::Attackers, true, Stored::Converted)],
+        ),
+        (
+            "the project made a link, then replaced in another folder",
+            vec![
+                RealConfig(Stored::Link(0)),
+                replace(Foreign::Attackers, true, Stored::Plain),
+            ],
         ),
         (
             "the roster and the vault from before a removal",
@@ -643,6 +725,14 @@ fn team_step() -> impl Strategy<Value = Step> {
     ]
 }
 
+fn stored() -> impl Strategy<Value = Stored> {
+    prop_oneof![
+        Just(Stored::Plain),
+        (0..LINK_NAMES.len()).prop_map(Stored::Link),
+        Just(Stored::Converted),
+    ]
+}
+
 /// A step of the attacker.
 fn attack_step() -> impl Strategy<Value = Step> {
     let n = || 0..64usize;
@@ -652,9 +742,10 @@ fn attack_step() -> impl Strategy<Value = Step> {
         6 => n().prop_map(Step::PutVault),
         1 => Just(Step::OldRoster),
         2 => foreign().prop_map(Step::ForeignConfig),
-        1 => Just(Step::LinkConfig),
-        2 => Just(Step::RealConfig),
-        1 => foreign().prop_map(Step::Replace),
+        3 => stored().prop_map(Step::RealConfig),
+        2 => (foreign(), any::<bool>(), stored()).prop_map(
+            |(with, moved, config)| Step::Replace { with, moved, config }
+        ),
         2 => n().prop_map(Step::GoBack),
         1 => Just(Step::DropVault),
         1 => Just(Step::DropProject),

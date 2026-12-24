@@ -1,6 +1,10 @@
 # BitFort
 
+[![ci](https://github.com/9bits-labs/bitfort/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/9bits-labs/bitfort/actions/workflows/ci.yml?query=branch%3Amain)
+
 Encrypted secrets for your team and your AI agents.
+
+Website: [bitfort.dev](https://bitfort.dev). Documentation: [bitfort.dev/docs](https://bitfort.dev/docs).
 
 BitFort™ encrypts your `.env` into a file that you commit. Each person and each agent has its own
 key. An agent's key reads one environment, and one command removes it. BitFort decrypts the file
@@ -84,6 +88,9 @@ crates.io, carry no stable API, and may change shape in any commit. Build agains
 the on-disk format, never against the crates.
 
 ## Documentation
+
+The user documentation is at [bitfort.dev/docs](https://bitfort.dev/docs). This repository
+holds these documents:
 
 - [`docs/SPEC.md`](docs/SPEC.md) is the design source of truth: the on-disk format, the signing
   bytes, the verification model, and the threat model with what each row does and does not cover.

@@ -301,6 +301,36 @@ fn only_a_pin_with_the_project_id_accepts_a_change() {
         .stderr(predicate::str::contains(format!("pins {restarted}")));
 }
 
+/// macOS can store the accent in a folder's name as a character of its own, where git tracks the
+/// composed letter. The history is then at git's spelling only.
+#[test]
+fn a_replacement_in_a_folder_that_git_spells_differently_is_refused() {
+    let (f, ci) = project_on_main();
+    let dir = f.dir.path();
+    let (tracked, on_disk) = (dir.join("caf\u{e9}"), dir.join("cafe\u{301}"));
+    fs::create_dir(&tracked).unwrap();
+    git(dir, &["mv", ".bitfort", "caf\u{e9}/.bitfort"]);
+    git_commit_all(dir, "move");
+    replace_project(&tracked, &Identity::generate().unwrap(), &ci, "evil");
+    git_commit_all(dir, "swap");
+    fs::rename(&tracked, &on_disk).unwrap();
+    if !tracked.exists() {
+        // Two names on this disk: a link makes both of them name the same file here too.
+        fs::create_dir_all(tracked.join(".bitfort")).unwrap();
+        fs::hard_link(
+            on_disk.join(".bitfort/config.toml"),
+            tracked.join(".bitfort/config.toml"),
+        )
+        .unwrap();
+    }
+    bf(&on_disk, &ci)
+        .args(["get", "API_KEY"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains(REFUSAL));
+}
+
 /// The project folder replaced by a submodule with another project in it: the repository around
 /// it holds the first one.
 #[test]

@@ -56,9 +56,11 @@ struct Saved {
     /// keeps the walk of the signed files from either.
     #[serde(default)]
     vault_listings: Vec<Vault>,
-    /// The first projects of each `config.toml` read so far, at the paths it was last read at.
+    /// The first projects of each `config.toml` read so far, at the paths it was last read at. Not
+    /// `first_projects`, which was kept by a rule that missed some moves: a build reads only what
+    /// its own rule found.
     #[serde(default)]
-    first_projects: Vec<FirstProjects>,
+    began_as: Vec<FirstProjects>,
 }
 
 impl Saved {
@@ -70,7 +72,7 @@ impl Saved {
             signed: None,
             blobs: BTreeMap::new(),
             vault_listings: Vec::new(),
-            first_projects: Vec::new(),
+            began_as: Vec::new(),
         }
     }
 }
@@ -415,7 +417,7 @@ impl Histories {
     ) -> Result<BTreeSet<ProjectKey>> {
         let kept = self.with(repo_dir, |kept| {
             kept.saved
-                .first_projects
+                .began_as
                 .iter()
                 .find(|kept| kept.paths == paths && kept.own == own)
                 .cloned()
@@ -438,9 +440,9 @@ impl Histories {
         // One entry per file, named by its own path: one read at other paths is out of date.
         self.with(repo_dir, |kept| {
             kept.saved
-                .first_projects
+                .began_as
                 .retain(|other| other.paths.first() != paths.first());
-            kept.saved.first_projects.push(FirstProjects {
+            kept.saved.began_as.push(FirstProjects {
                 head: head.to_string(),
                 paths,
                 own,
@@ -904,6 +906,18 @@ mod tests {
         assert_eq!(saved.format, FORMAT);
         assert_eq!(saved.blobs.len(), 1);
         assert!(saved.vault_listings.is_empty());
+    }
+
+    /// `first_projects` was kept by a rule that did not follow a move to a `config.toml` that names
+    /// no project, so what it holds is not read.
+    #[test]
+    fn first_projects_kept_by_the_earlier_rule_are_not_used() {
+        let record = r#"{"format":1,"shallow":"","grafts":"","signed":null,"blobs":{"id":"Yg=="},
+            "first_projects":[{"head":"h","paths":[[97]],"own":[0],"first":[]}]}"#;
+        let saved: Saved = serde_json::from_str(record).unwrap();
+        assert_eq!(saved.format, FORMAT);
+        assert_eq!(saved.blobs.len(), 1);
+        assert!(saved.began_as.is_empty());
     }
 
     #[test]

@@ -201,10 +201,11 @@ impl AnchorPin {
         }
     }
 
-    /// Whether this pin, which matches the project in use, says that the project was meant to
-    /// replace `first`. A pin with no project id says nothing about a project of the same anchor.
-    pub(crate) fn accepts_change_from(&self, first: &ProjectKey) -> bool {
-        self.project_id.is_some() || self.anchor != first.anchor
+    /// Whether this pin, which matches the project in use, says that this project was meant to replace
+    /// the one committed first. The anchor alone does not: it is the same for every project of one
+    /// identity.
+    pub(crate) fn names_the_project(&self) -> bool {
+        self.project_id.is_some()
     }
 }
 
@@ -352,15 +353,14 @@ trust_anchor_fingerprint = "bf1:0"
         let pin = AnchorPin::parse(&format!(" {anchor}\n")).unwrap();
         assert!(pin.check(&key(anchor, &id)).is_ok());
         assert!(pin.check(&key(other, &id)).is_err());
-        // It names no project id, so it accepts only a change of the anchor.
-        assert!(pin.accepts_change_from(&key(other, &id)));
-        assert!(!pin.accepts_change_from(&key(anchor, &other_id)));
+        assert!(pin.check(&key(anchor, &other_id)).is_ok());
+        assert!(!pin.names_the_project());
 
         let pin = AnchorPin::parse(&format!("{anchor}/{id}")).unwrap();
         assert!(pin.check(&key(anchor, &id)).is_ok());
         assert!(pin.check(&key(anchor, &other_id)).is_err());
         assert!(pin.check(&key(other, &id)).is_err());
-        assert!(pin.accepts_change_from(&key(anchor, &other_id)));
+        assert!(pin.names_the_project());
     }
 
     #[test]

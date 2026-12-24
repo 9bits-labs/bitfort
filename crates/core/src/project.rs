@@ -2106,7 +2106,7 @@ impl Project {
             .histories
             .first_projects(repository, head, paths, own)?
         {
-            if first != *current && !pin.is_some_and(|pin| pin.accepts_change_from(&first)) {
+            if first != *current && !pin.is_some_and(AnchorPin::names_the_project) {
                 // Unsigned fields, so any character can be in them.
                 let shown = |field: &str| dotenv::escaped(field.as_bytes());
                 return Err(Error::Verification(format!(

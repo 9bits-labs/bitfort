@@ -372,9 +372,9 @@ One identity has the same anchor in every project it starts. To pin one project,
 `project_id` from `config.toml`: `bf1:0123456789abcdef/0123456789abcdef0123456789abcdef`. Use this
 form when you can.
 
-The pin also accepts a project that your team started again. When it matches the new project, the
-check against the first committed anchor accepts the change. With no project id in the pin, it
-accepts only a new anchor, not a new project id under the same anchor.
+The form with the project id also accepts a project that your team started again: when it matches the
+new project, the check against the first committed anchor accepts the change. A pin with the anchor
+alone does not accept it.
 
 An empty value is an error, so a CI variable that does not exist cannot turn the check off. The
 value is not a secret, and `run` leaves it in the environment of the command. See

@@ -272,17 +272,33 @@ fn the_pin_finds_the_replacement_in_a_shallow_clone() {
         .stderr(predicate::str::contains("BITFORT_ANCHOR is set but empty"));
 }
 
-/// The way out for a project that was started again: the pin accepts the change.
+/// The way out for a project that was started again: a pin that names the new project accepts the
+/// change. The anchor alone does not, since the project can be swapped once more for another one of
+/// the same anchor.
 #[test]
-fn a_pin_of_the_new_anchor_accepts_the_change() {
+fn only_a_pin_with_the_project_id_accepts_a_change() {
     let m = merged();
     let dir = m.f.dir.path();
-    bf(dir, &m.ci)
-        .env("BITFORT_ANCHOR", m.mallory.anchor())
-        .args(["verify", "--strict"])
-        .assert()
+    let verify = |pin: &str| {
+        bf(dir, &m.ci)
+            .env("BITFORT_ANCHOR", pin)
+            .args(["verify", "--strict"])
+            .assert()
+    };
+    let (anchor, restarted) = anchor_and_id(dir);
+    let accepted = format!("{anchor}/{restarted}");
+    verify(&accepted)
         .success()
         .stdout(predicate::str::contains("matches BITFORT_ANCHOR"));
+
+    replace_project(dir, &m.mallory, &m.ci, "evil");
+    git_commit_all(dir, "swap");
+    verify(&anchor)
+        .failure()
+        .stderr(predicate::str::contains(REFUSAL));
+    verify(&accepted)
+        .failure()
+        .stderr(predicate::str::contains(format!("pins {restarted}")));
 }
 
 /// The project folder replaced by a submodule with another project in it: the repository around

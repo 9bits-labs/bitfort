@@ -714,8 +714,8 @@ update. BitFort signs the roster.
   pin that does not match, is empty or is malformed is a refusal; empty is one because a CI platform
   gives an empty string for a variable that does not exist. `verify` reports whether it is set, and
   `--strict` does not require it. A pin that matches is also the way out for a project that was
-  started again: it accepts a first project of another anchor, and one of the same anchor only when
-  it names the project id. `run` does not remove it from the child: it is public.
+  started again, but only when it names the project id: the anchor alone would also accept a later
+  swap for another project of the same identity. `run` does not remove it from the child: it is public.
 - Each environment has its own roster but shares the **same** `trust_anchor_fingerprint`; a new
   environment's roster v1 must be signed by an anchor-rooted maintainer.
 

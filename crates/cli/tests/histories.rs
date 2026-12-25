@@ -1,6 +1,7 @@
 //! Generated attacks on the git history of a project.
 //!
-//! A team writes one value after another. An attacker can push any commit, and holds no key.
+//! A team writes one value after another. An attacker can push any commit, and holds no key that
+//! signs for a member, but can have a vault encrypted again by someone who opens it.
 //! proptest generates a sequence of steps of both, each history is written with one
 //! `git fast-import`, and the real binary reads the secret at its end. The rule is stated
 //! without looking at how BitFort checks it: `get` refuses, or it gives a value that no value
@@ -27,8 +28,8 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
-use bitfort_core::{Identity, Vault};
-use common::{bf, files_under, git, git_command, invite_for, project, raw_bf};
+use bitfort_core::Identity;
+use common::{bf, encrypted_twice, files_under, git, git_command, invite_for, project, raw_bf};
 use proptest::prelude::*;
 use proptest::test_runner::{RngSeed, TestRunner};
 
@@ -80,8 +81,9 @@ struct Fixtures {
     reader: Identity,
     /// The project before and after the owner removes a member.
     rosters: [Files; 2],
-    /// The vault of each version, under each of the two rosters.
-    vaults: [Vec<Entry>; 2],
+    /// The vault of each version, under each of the two rosters: the file the team wrote, and the
+    /// same signed payload encrypted again.
+    vaults: [Vec<(Entry, Entry)>; 2],
     /// A project of the attacker, who made the reader a member of it.
     attackers: Files,
     /// Another project of the owner, with the same trust anchor and the same reader.
@@ -130,9 +132,9 @@ fn fixtures() -> &'static Fixtures {
             let roster = project(dir).load_roster(ENV).unwrap();
             let vaults = (0..VERSIONS)
                 .map(|version| {
-                    let mut vault = Vault::new(ENV);
-                    vault.set(KEY, value(version)).unwrap();
-                    Entry::File(Arc::new(vault.encrypt(&roster, &owner).unwrap().into()))
+                    let vars = [(KEY, &*value(version))];
+                    let (vault, again) = encrypted_twice([&roster; 2], &owner, &vars);
+                    (file(&vault), file(&again))
                 })
                 .collect();
             (read_project(dir), vaults)
@@ -181,6 +183,9 @@ enum Step {
     // The attacker.
     /// Put any version of the vault at its path, one that is only on the branch included.
     PutVault(usize),
+    /// The same, with the payload encrypted again by someone who can open it, such as a removed
+    /// member or a read-only agent.
+    PutVaultAgain(usize),
     /// Put back the roster from before the removal.
     OldRoster,
     ForeignConfig(Foreign),
@@ -217,6 +222,7 @@ impl Step {
         match self {
             Set | Branch | Land | Remove | Move | Noise(_) => true,
             PutVault(_)
+            | PutVaultAgain(_)
             | OldRoster
             | ForeignConfig(_)
             | RealConfig(_)
@@ -338,14 +344,22 @@ impl History {
         &self.commits[self.main()].tree
     }
 
+    /// The vault of `version`: the file the team wrote, and its payload encrypted again.
+    fn vaults(&self, version: usize) -> &'static (Entry, Entry) {
+        &fixtures().vaults[self.versions[version].roster][version]
+    }
+
     fn vault(&self, version: usize) -> Entry {
-        fixtures().vaults[self.versions[version].roster][version].clone()
+        self.vaults(version).0.clone()
     }
 
     /// The version that `tree` holds.
     fn version_in(&self, tree: &Tree) -> Option<usize> {
         let held = tree.files.get(VAULT)?;
-        (0..self.versions.len()).find(|&version| self.vault(version) == *held)
+        (0..self.versions.len()).find(|&version| {
+            let (vault, again) = self.vaults(version);
+            held == vault || held == again
+        })
     }
 
     /// A version that `main` held at some time and that was made from `version`, directly or not.
@@ -445,6 +459,9 @@ impl History {
             }
             Step::PutVault(n) => {
                 put(VAULT, self.vault(n % self.versions.len()));
+            }
+            Step::PutVaultAgain(n) => {
+                put(VAULT, self.vaults(n % self.versions.len()).1.clone());
             }
             Step::OldRoster => {
                 for path in ROSTER {
@@ -631,6 +648,14 @@ fn the_histories_of_known_defects_are_refused() {
     let known: Vec<(&str, Vec<Step>)> = vec![
         ("an older vault put back", vec![Set, PutVault(0)]),
         (
+            "an older vault encrypted again",
+            vec![Set, PutVaultAgain(0)],
+        ),
+        (
+            "an older vault encrypted again after one of an older roster",
+            vec![Remove, Set, PutVault(0), PutVaultAgain(1)],
+        ),
+        (
             "an older vault put back, then the folder moved",
             vec![Set, PutVault(0), Move],
         ),
@@ -692,6 +717,10 @@ fn the_histories_of_known_defects_are_refused() {
             vec![Remove, OldRoster, PutVault(0)],
         ),
         ("the vault from before a removal", vec![Remove, PutVault(0)]),
+        (
+            "the roster and the vault from before a removal, encrypted again",
+            vec![Remove, OldRoster, PutVaultAgain(0)],
+        ),
     ];
     // One thread for each history: each waits for git and bitfort most of the time.
     let broken: Vec<String> = std::thread::scope(|scope| {
@@ -740,6 +769,7 @@ fn attack_step() -> impl Strategy<Value = Step> {
     let from = prop_oneof![Just(0), n()];
     prop_oneof![
         6 => n().prop_map(Step::PutVault),
+        3 => n().prop_map(Step::PutVaultAgain),
         1 => Just(Step::OldRoster),
         2 => foreign().prop_map(Step::ForeignConfig),
         3 => stored().prop_map(Step::RealConfig),

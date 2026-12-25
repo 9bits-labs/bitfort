@@ -5,7 +5,9 @@
 mod common;
 
 use bitfort_core::{clock, Identity, Invite, Member, Project, Role};
-use common::{bf, git, git_command, git_commit_all, init_git_project, init_project, invite_for};
+use common::{
+    bf, copy_tree, git, git_command, git_commit_all, init_git_project, init_project, invite_for,
+};
 use predicates::prelude::*;
 
 #[test]
@@ -385,6 +387,60 @@ fn committed_downgrade_is_rejected_under_strict() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("downgrade"));
+}
+
+/// A removed maintainer who can still push commits the roster from before the removal and a vault
+/// they sign now, then more commits, all with old dates. A clone that had read the project before
+/// the push forgot the newer roster and gave their value.
+#[test]
+fn a_downgrade_under_commits_with_old_dates_is_refused_in_a_clone_that_read_before() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let bob = Identity::generate().unwrap();
+    bf(dir, &f.id).args(["set", "KEY=ours"]).assert().success();
+    bf(dir, &f.id)
+        .args(["member", "add", "--maintainer", "--yes"])
+        .arg(invite_for(&bob, "bob"))
+        .assert()
+        .success();
+    git_commit_all(dir, "bob joins");
+    // Outside git, bob's own commands have no history that refuses the older roster.
+    let bobs = tempfile::tempdir().unwrap();
+    copy_tree(&dir.join(".bitfort"), &bobs.path().join(".bitfort"));
+    bf(dir, &f.id)
+        .args(["member", "rm", "bob", "--yes"])
+        .assert()
+        .success();
+    git_commit_all(dir, "bob is removed");
+    bf(dir, &f.id)
+        .args(["get", "KEY"])
+        .assert()
+        .success()
+        .stdout("ours\n");
+
+    bf(bobs.path(), &bob)
+        .args(["set", "KEY=bobs", "--yes"])
+        .assert()
+        .success();
+    copy_tree(&bobs.path().join(".bitfort"), &dir.join(".bitfort"));
+    git(dir, &["add", "-A"]);
+    // Git misreads the history behind seven such commits, and not behind six.
+    for _ in 0..7 {
+        let committed = git_command(dir)
+            .env("GIT_COMMITTER_DATE", "1000000000 +0000")
+            .args(["commit", "-q", "--allow-empty", "-m", "work"])
+            .status()
+            .unwrap();
+        assert!(committed.success());
+    }
+
+    for args in [&["get", "KEY"][..], &["verify", "--strict"]] {
+        bf(dir, &f.id)
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("downgrade"));
+    }
 }
 
 #[test]

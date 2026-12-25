@@ -74,6 +74,8 @@ struct Tree {
 struct Commit {
     parents: Vec<usize>,
     tree: Tree,
+    /// The time that its date counts from, a minute for each commit before it.
+    era: usize,
 }
 
 /// The signed files, made once: the histories only put them in different orders.
@@ -179,6 +181,11 @@ enum Step {
     Move,
     /// Change a file that is not the project's.
     Noise(u8),
+    /// Read the secret in the clone that is read at the end too: it keeps what it found.
+    Read,
+    /// Commit this many times with no change, dated before the project began. A wrong clock does
+    /// it, and an attacker chooses the dates.
+    Backdate(usize),
 
     // The attacker.
     /// Put any version of the vault at its path, one that is only on the branch included.
@@ -220,7 +227,7 @@ impl Step {
     fn by_team(&self) -> bool {
         use Step::*;
         match self {
-            Set | Branch | Land | Remove | Move | Noise(_) => true,
+            Set | Branch | Land | Remove | Move | Noise(_) | Read | Backdate(_) => true,
             PutVault(_)
             | PutVaultAgain(_)
             | OldRoster
@@ -307,6 +314,8 @@ struct History {
     versions: Vec<Version>,
     /// The version on the branch that has not landed.
     branch: Option<usize>,
+    /// The commits that `main` was at when the clone was read before the end.
+    reads: Vec<usize>,
 }
 
 impl History {
@@ -319,6 +328,7 @@ impl History {
                 roster: 0,
             }],
             branch: None,
+            reads: Vec::new(),
         };
         // The first commit is from before the project existed.
         let mut tree = Tree::default();
@@ -332,7 +342,11 @@ impl History {
     }
 
     fn commit(&mut self, parents: Vec<usize>, tree: Tree) -> usize {
-        self.commits.push(Commit { parents, tree });
+        self.commits.push(Commit {
+            parents,
+            tree,
+            era: 1_700_000_000,
+        });
         self.commits.len() - 1
     }
 
@@ -457,6 +471,14 @@ impl History {
             Step::Noise(n) => {
                 put("README.md", file(&n.to_string()));
             }
+            Step::Read => self.reads.push(self.main()),
+            Step::Backdate(times) => {
+                for _ in 0..*times {
+                    let commit = self.commit(vec![self.main()], tree.clone());
+                    self.commits[commit].era = 1_000_000_000;
+                    self.mains.push(commit);
+                }
+            }
             Step::PutVault(n) => {
                 put(VAULT, self.vault(n % self.versions.len()));
             }
@@ -529,13 +551,14 @@ impl History {
     /// The history as `git fast-import` reads it. The last commit is the one `main` is at.
     fn stream(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        for (n, Commit { parents, tree }) in self.commits.iter().enumerate() {
+        for (n, commit) in self.commits.iter().enumerate() {
+            let Commit { parents, tree, era } = commit;
             write!(
                 out,
                 "commit refs/heads/main\nmark :{}\n\
                  committer t <t@example.invalid> {} +0000\ndata 0\n",
                 n + 1,
-                1_700_000_000 + n * 60,
+                era + n * 60,
             )
             .unwrap();
             for (nth, parent) in parents.iter().enumerate() {
@@ -585,6 +608,7 @@ fn check(steps: &[Step], shallow: bool) -> Result<(), String> {
     let mut import = git_command(dir)
         // One pack, not a file for each object, which takes most of the time of a history.
         .args(["-c", "fastimport.unpackLimit=1", "fast-import", "--quiet"])
+        .arg("--export-marks=.git/marks")
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -592,19 +616,36 @@ fn check(steps: &[Step], shallow: bool) -> Result<(), String> {
     stdin.write_all(&history.stream()).unwrap();
     drop(stdin);
     assert!(import.wait().unwrap().success(), "git fast-import failed");
-    git(dir, &["reset", "-q", "--hard", "main"]);
+    // A line for each commit: `:<mark> <id>`.
+    let marks = std::fs::read_to_string(dir.join(".git/marks")).unwrap();
+    let ids: BTreeMap<&str, &str> = marks
+        .lines()
+        .map(|line| line.split_once(' ').unwrap())
+        .collect();
+    let checkout = |commit: usize| {
+        let id = ids[format!(":{}", commit + 1).as_str()];
+        git(dir, &["reset", "-q", "--hard", id]);
+    };
+    let get = || {
+        let app = dir.join("app");
+        let folder = if app.is_dir() { &app } else { dir };
+        raw_bf(folder, &fixtures().reader)
+            .args(["get", KEY])
+            .output()
+            .unwrap()
+    };
+    for &commit in &history.reads {
+        checkout(commit);
+        get();
+    }
+    checkout(history.main());
     if shallow {
         // The file that `git clone --depth 1` writes: the history ends at this commit.
         let head = std::fs::read(dir.join(".git/refs/heads/main")).unwrap();
         std::fs::write(dir.join(".git/shallow"), head).unwrap();
     }
 
-    let app = dir.join("app");
-    let folder = if app.is_dir() { &app } else { dir };
-    let out = raw_bf(folder, &fixtures().reader)
-        .args(["get", KEY])
-        .output()
-        .unwrap();
+    let out = get();
     let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let said = String::from_utf8_lossy(&out.stderr);
 
@@ -721,6 +762,14 @@ fn the_histories_of_known_defects_are_refused() {
             "the roster and the vault from before a removal, encrypted again",
             vec![Remove, OldRoster, PutVaultAgain(0)],
         ),
+        (
+            "the project replaced after a read, under commits with old dates",
+            vec![
+                Read,
+                replace(Foreign::Attackers, false, Stored::Plain),
+                Backdate(7),
+            ],
+        ),
     ];
     // One thread for each history: each waits for git and bitfort most of the time.
     let broken: Vec<String> = std::thread::scope(|scope| {
@@ -751,6 +800,7 @@ fn team_step() -> impl Strategy<Value = Step> {
         1 => Just(Step::Remove),
         2 => Just(Step::Move),
         1 => any::<u8>().prop_map(Step::Noise),
+        2 => Just(Step::Read),
     ]
 }
 
@@ -780,6 +830,7 @@ fn attack_step() -> impl Strategy<Value = Step> {
         1 => Just(Step::DropVault),
         1 => Just(Step::DropProject),
         1 => Just(Step::JunkVault),
+        2 => (1..12usize).prop_map(Step::Backdate),
         5 => (from, prop::option::weighted(0.7, n()), any::<bool>(), any::<bool>()).prop_map(
             |(from, vault, ours, main_second)| Step::Merge { from, vault, ours, main_second }
         ),

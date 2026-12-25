@@ -363,7 +363,9 @@ is a folder of whatever repository the command runs in; one that holds the progr
   path of a long history is slow (12 s for 83,000 commits) and what a walk finds depends only on the
   commits it starts from, the `shallow` file and `info/grafts`: a later run with the same ones
   reads the kept result, and one whose tips moved walks only the commits that are new to it and
-  drops the files of commits the tips no longer reach. The vault's history (§4.4) is kept the same
+  drops the files of commits the tips no longer reach. Which ones those are is decided from the
+  whole history of the tips: whoever pushes chooses the commit dates, and behind commits dated
+  before their parents `git rev-list A --not B` can list commits that B reaches. The vault's history (§4.4) is kept the same
   way, walked from the commit HEAD named when the run began, never from `HEAD` itself, which a
   checkout can move during the walk; it is read again unless HEAD moved on to a commit whose
   history holds the old one and git lists no commit between them as changing the vault. Every

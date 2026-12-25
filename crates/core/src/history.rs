@@ -30,8 +30,8 @@ use crate::git::{self, Held, Revision, Written};
 use crate::identity::{DecryptionKey, B64};
 use crate::vault::VaultFile;
 
-/// Changed whenever what a saved walk means changes, so a file from another build is not read
-/// as this one's.
+/// Changed when nothing that an earlier build kept can be read as this one's. A change to the rule
+/// of one field of [`Saved`] renames that field instead, and the others are still read.
 const FORMAT: u32 = 1;
 
 /// The largest record kept on disk. Anyone who can push can commit as many files as they like at
@@ -47,15 +47,16 @@ struct Saved {
     /// the file is absent: either one changes which commits git reads as history.
     shallow: String,
     grafts: String,
-    /// The walk of every path the signed-file pattern matches.
-    signed: Option<Signed>,
+    /// The walk of every path the signed-file pattern matches. Not `signed`, from which builds up
+    /// to 0.3.0 could drop files that are still in the history: a build reads only the walk that
+    /// its own rule kept.
+    signed_walk: Option<Signed>,
     /// The content of each roster or chain blob read so far, base64, by blob id. An id names its
     /// content, so the kept bytes are the blob.
     blobs: BTreeMap<String, String>,
     /// The history of each vault read so far, at the paths it was last read at. Not `vaults`,
     /// which kept one path each up to 0.2.1, nor `vault_listings`, which kept no
-    /// [`Vault::files`] up to 0.2.3: a build reads only the listings it wrote, and keeps the walk
-    /// of the signed files from any of them.
+    /// [`Vault::files`] up to 0.2.3: a build reads only the listings it wrote.
     #[serde(default)]
     vault_histories: Vec<Vault>,
     /// The first projects of each `config.toml` read so far, at the paths it was last read at. Not
@@ -71,7 +72,7 @@ impl Saved {
             format: FORMAT,
             shallow: shallow.to_string(),
             grafts: grafts.to_string(),
-            signed: None,
+            signed_walk: None,
             blobs: BTreeMap::new(),
             vault_histories: Vec::new(),
             began_as: Vec::new(),
@@ -300,7 +301,7 @@ impl Histories {
         for kept in all.values_mut().filter(|kept| kept.changed) {
             let named: std::collections::HashSet<&String> = kept
                 .saved
-                .signed
+                .signed_walk
                 .iter()
                 .flat_map(|signed| signed.written.iter().map(|(_, _, id)| id))
                 .collect();
@@ -328,7 +329,7 @@ impl Histories {
         keep: impl Fn(&[u8]) -> bool,
     ) -> Result<Vec<(Vec<u8>, String)>> {
         let prior = self.with(repo_dir, |kept| {
-            let signed = kept.saved.signed.as_ref()?;
+            let signed = kept.saved.signed_walk.as_ref()?;
             (signed.pattern == pattern)
                 .then(|| Some((decode_written(&signed.written)?, signed.tips.clone())))?
         });
@@ -346,7 +347,7 @@ impl Histories {
                 };
                 let signed = encode_signed(pattern, tips, &written);
                 self.with(repo_dir, |kept| {
-                    kept.saved.signed = Some(signed);
+                    kept.saved.signed_walk = Some(signed);
                     kept.changed = true;
                 });
                 written
@@ -659,8 +660,9 @@ fn kept_files(written: Vec<Written>, keep: impl Fn(&[u8]) -> bool) -> Vec<Writte
 
 /// The files of the history of `tips`, from those of the history of `walked`: the ones whose
 /// commit `tips` do not reach are dropped, and the commits that `tips` reach and `walked` does not
-/// are walked. The two never share a commit. A file is kept or found again either way, since the
-/// first commit that held it is in one of the two.
+/// are walked. A file is kept or found again either way, since the first commit that held it is one
+/// of the two. Which commits `tips` do not reach is never read from a range, which can list ones
+/// that they do ([`git::all_in_history`]).
 fn moved_on(
     repo_dir: &Path,
     mut written: Vec<Written>,
@@ -669,12 +671,17 @@ fn moved_on(
     pattern: &str,
     keep: impl Fn(&[u8]) -> bool,
 ) -> Result<Vec<Written>> {
-    let dropped = git::commits_between(repo_dir, walked, tips)?;
-    written.retain(|(commit, _, _)| !dropped.contains(commit));
+    if !git::all_in_history(repo_dir, walked, tips)? {
+        let reached = git::history_of(repo_dir, tips)?;
+        written.retain(|(commit, _, _)| reached.contains(commit));
+    }
     written.extend(kept_files(
         git::written_files(repo_dir, tips, walked, pattern)?,
         keep,
     ));
+    // The range can hold commits walked before.
+    written.sort_unstable();
+    written.dedup();
     Ok(written)
 }
 
@@ -791,8 +798,8 @@ mod tests {
     }
 
     /// One commit of a random history: how far back its parents are (a second one makes it a
-    /// merge), what it does at each of [`PATHS`] (see [`Spec::file`]), and its date, which is
-    /// random so that nothing may depend on commit dates.
+    /// merge), what it does at each of [`PATHS`] (see [`Spec::file`]), and its date. Nothing may
+    /// depend on commit dates: see [`histories`].
     #[derive(Debug, Clone)]
     struct Spec {
         first: usize,
@@ -814,23 +821,29 @@ mod tests {
         }
     }
 
+    /// Random histories. Most have a long line of commits dated before the ones they are built on,
+    /// which misleads git's walk of a range ([`git::all_in_history`]).
     fn histories() -> impl Strategy<Value = Vec<Spec>> {
-        proptest::collection::vec(
+        let commits = proptest::collection::vec(
             (
-                any::<usize>(),
+                prop_oneof![3 => Just(0), 1 => any::<usize>()],
                 proptest::option::weighted(0.3, any::<usize>()),
                 (0u8..12, 0u8..12, 0u8..12, 0u8..12),
                 0u32..100_000,
             ),
-            2..20,
-        )
-        .prop_map(|raw| {
+            2..30,
+        );
+        (commits, proptest::option::weighted(0.7, 1usize..20)).prop_map(|(raw, older_from)| {
             raw.into_iter()
-                .map(|(first, second, (a, b, c, d), time)| Spec {
+                .enumerate()
+                .map(|(i, (first, second, (a, b, c, d), time))| Spec {
                     first,
                     second,
                     files: [a, b, c, d],
-                    time,
+                    time: match older_from {
+                        Some(from) if i < from => 100_000 + time,
+                        _ => time,
+                    },
                 })
                 .collect()
         })
@@ -1090,14 +1103,14 @@ mod tests {
         });
         histories.flush();
         let saved = Store::open(repo).unwrap().load();
-        assert!(saved.signed.is_some());
+        assert!(saved.signed_walk.is_some());
         assert_eq!(saved.vault_histories.len(), 1);
     }
 
-    /// A record that 0.2.1 wrote, whose `vaults` kept one path each, still serves its walk of
-    /// the signed files: only the vault listings are read again.
+    /// A record that 0.2.1 wrote, whose `vaults` kept one path each, still serves the content of
+    /// its blobs: only what the walks found is read again.
     #[test]
-    fn a_record_from_0_2_1_keeps_its_walk() {
+    fn a_record_from_0_2_1_keeps_its_blobs() {
         let record = format!(
             r#"{{"format":1,"shallow":"","grafts":"","signed":null,"blobs":{{"id":"Yg=="}},
                "vaults":[{{"path":"{VAULT}","head":"h","revisions":[["c",[],"00"]]}}]}}"#
@@ -1106,6 +1119,39 @@ mod tests {
         assert_eq!(saved.format, FORMAT);
         assert_eq!(saved.blobs.len(), 1);
         assert!(saved.vault_histories.is_empty());
+    }
+
+    /// `signed` was kept by a rule that dropped files still in the history, so what it holds is
+    /// not read.
+    #[test]
+    fn a_walk_kept_by_the_earlier_rule_is_not_used() {
+        let record = r#"{"format":1,"shallow":"","grafts":"","blobs":{"id":"Yg=="},
+            "signed":{"pattern":"p","tips":["h"],"written":[]}}"#;
+        let saved: Saved = serde_json::from_str(record).unwrap();
+        assert_eq!(saved.format, FORMAT);
+        assert_eq!(saved.blobs.len(), 1);
+        assert!(saved.signed_walk.is_none());
+    }
+
+    /// Seven or more commits with old dates, on top of the ones read before, made the kept walk
+    /// drop files that are still in the history, the newest roster among them.
+    #[test]
+    fn commits_with_older_dates_drop_no_file_from_the_kept_walk() {
+        let commit = |roster, time| Spec {
+            first: 0,
+            second: None,
+            files: [8, roster, 8, 8],
+            time,
+        };
+        for older in [1, 6, 7, 20] {
+            let mut specs = vec![commit(9, 1), commit(10, 1)];
+            specs.resize(2 + older, commit(0, 0));
+            let (dir, ids) = build(&specs);
+            for tip in [1, 1 + older] {
+                let files = signed_files(dir.path(), &ids[tip..=tip]);
+                assert_eq!(files.len(), 2, "{older} commits, read at {tip}");
+            }
+        }
     }
 
     /// [`Histories::same_payloads`] opens only files it did not compare before, keeps what it
@@ -1359,7 +1405,7 @@ mod tests {
         let kept = std::fs::read_to_string(&store.file).unwrap();
         let (digest, body) = kept.split_once('\n').unwrap();
         let mut saved: Saved = serde_json::from_str(body).unwrap();
-        saved.signed.as_mut().unwrap().written.clear();
+        saved.signed_walk.as_mut().unwrap().written.clear();
         let edited = format!("{digest}\n{}", serde_json::to_string(&saved).unwrap());
         std::fs::write(&store.file, edited).unwrap();
         assert_eq!(as_set(signed_files(repo, &tips)), full);

@@ -4,6 +4,17 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## Unreleased
+
+- Commits with old dates can no longer hide a newer `keys.json` or the first `config.toml` from a
+  clone that ran bitfort before. bitfort keeps what it read of the Git history in the git
+  directory. After a push of seven or more commits dated before the ones they were built on, it
+  dropped files that were still in the history. A removed maintainer who could still push could
+  put back the roster from before the removal with a vault they signed, and someone who was never
+  a member could replace the whole `.bitfort` with their own: `run` and `get` gave their values,
+  and `verify --strict` passed. A new clone refused both. What an earlier version kept of these
+  files is not used, so the first command in each clone reads them from the history again.
+
 ## 0.3.0 - 2026-12-25
 
 - A `.bitfort` replaced by another project is refused. Someone who could push and had no key could

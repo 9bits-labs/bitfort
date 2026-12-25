@@ -1,9 +1,9 @@
 # Builds the release archives and the Homebrew formula with dist (dist-workspace.toml).
 #
 # A pull request to main builds every target and keeps the archives, checksums and formula as
-# workflow artifacts. A pushed version tag (`v0.1.0`) also creates the GitHub Release and
-# commits the formula to the tap, which needs the HOMEBREW_TAP_TOKEN secret: a token that can
-# push to that repository.
+# workflow artifacts, unless it changes only the documents in `paths-ignore`. A pushed version
+# tag (`v0.1.0`) also creates the GitHub Release and commits the formula to the tap, which needs
+# the HOMEBREW_TAP_TOKEN secret: a token that can push to that repository.
 #
 # Derived from the workflow that `dist generate` writes for dist 0.33.1 (Copyright 2022-2024,
 # axodotdev; SPDX-License-Identifier: MIT or Apache-2.0), then edited by hand so that
@@ -22,7 +22,8 @@
 #   and `publish-homebrew-formula` downloads only the artifact that holds the formula;
 # - no `musl-tools` install: no dependency compiles C, and the Rust musl targets link without
 #   musl-gcc (add the step back with the first C dependency);
-# - pull requests to main only, and a newer push to a pull request cancels the older run;
+# - pull requests to main only, not those that change only documents, and a newer push to a pull
+#   request cancels the older run;
 # - the macOS jobs sign and notarize the binaries with scripts/sign-macos.sh and
 #   scripts/notarize-macos.sh, between `dist build` and the upload. dist-workspace.toml does not
 #   set `macos-sign`: dist 0.33.1 does not pass `--timestamp`, and notarization needs a secure
@@ -33,12 +34,22 @@
 # and for notarization an App Store Connect API key: NOTARY_KEY (the .p8 file, base64),
 # NOTARY_KEY_ID and NOTARY_ISSUER. A pre-release tag (`v0.1.0-rc.3`) without them keeps the
 # linker's ad-hoc signature; a stable tag without them fails before anything is released. A pull
-# request signs with a throwaway identity instead, so every pull request runs the signing steps.
+# request signs with a throwaway identity instead, so each of its builds runs the signing steps.
 name: release
 
 on:
   pull_request:
     branches: [main]
+    # No build result depends on the text of these; dist packs README.md as it is. CHANGELOG.md
+    # is not here: dist takes the release notes from it.
+    # The required checks are in other workflows, so a pull request without this one can merge.
+    paths-ignore:
+      - "docs/**"
+      - README.md
+      - CONTRIBUTING.md
+      - RELEASING.md
+      - SECURITY.md
+      - TRADEMARK.md
   push:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'

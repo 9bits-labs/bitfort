@@ -2,15 +2,18 @@
 # the code, such as a check that always passes; a mutant that every test survives is a check
 # that no test proves. .github/workflows/mutants.yml runs it on the lines each pull request
 # changes and, each week, on the whole scope below, and a missed mutant fails the job. Kill a
-# missed mutant with a test; only when no test can tell it apart from the code, add it to
-# `exclude_re` below with the reason.
+# missed mutant with a test; only when no test on Linux can tell it apart from the code, or when
+# it changes how fast a result comes and not the result, add it to `exclude_re` below with the
+# reason. A test that measures time fails at random.
 #
 # The scope is the code that enforces the security invariants in AGENTS.md: roster and chain
-# verification (2), the git anti-rollback witness (3), vault authentication (7), and the
-# environment filter of `run` (6).
+# verification (2), the git anti-rollback witness (3) with the history it keeps and the trust
+# anchor in `config.toml`, vault authentication (7), and the environment filter of `run` (6).
 examine_globs = [
   "crates/core/src/chain.rs",
+  "crates/core/src/config.rs",
   "crates/core/src/git.rs",
+  "crates/core/src/history.rs",
   "crates/core/src/search_path.rs",
   "crates/core/src/project.rs",
   "crates/core/src/roster.rs",
@@ -28,9 +31,10 @@ test_workspace = true
 # `TEST_TIMEOUT` in .github/workflows/mutants.yml, which CI passes as `--timeout`.
 minimum_test_timeout = 300
 
-# Mutants that no test can tell apart from the code, each with the reason. Names carry no line
-# numbers here, so an edit elsewhere in the file does not move them; check an entry again when
-# its function changes. A mutant that a test can catch gets the test instead.
+# Mutants that no test on Linux, where the jobs run, can tell apart from the code, and mutants
+# that change only the speed, each with the reason. Names carry no line numbers here, so an edit
+# elsewhere in the file does not move them; check an entry again when its function changes. Any
+# other mutant gets a test.
 exclude_re = [
   # `run` hands the terminal to the child from both sides of the fork, which is what removes
   # the race (see `enter_own_process_group`). Without the child's side, the parent's still
@@ -53,6 +57,48 @@ exclude_re = [
   # The directory fsync after a rename. Only a power loss between the rename and the fsync
   # shows its effect.
   'project\.rs:\d+:\d+: replace sync_dir with \(\)$',
+  # Speed only: whether and where a first walk of a long history is cut into ranges. The ranges
+  # hold the same commits together wherever the cuts are, as long as there is one (`split_ranges`).
+  'git\.rs:\d+:\d+: replace [<>] with \S+ in walk_ranges$',
+  'git\.rs:\d+:\d+: replace \* with \+ in walk_ranges$',
+  # This one leaves no range on a machine with 2 or 3 cores, and the runners have 4: a test
+  # cannot set the number of cores.
+  'git\.rs:\d+:\d+: replace \* with / in walk_ranges$',
+  # `MIN_PACKED_FOR_SPLIT`, for the same reason as the comparisons. A mutant in a constant does
+  # not carry its name, so this covers every `<<` of a constant in git.rs: check it for a new one.
+  'git\.rs:\d+:\d+: replace << with >>$',
+  'git\.rs:\d+:\d+: replace packed_size -> u64 with [01]$',
+  'git\.rs:\d+:\d+: replace == with != in packed_size$',
+  # The first cut is HEAD with these too, so the ranges still hold everything.
+  'git\.rs:\d+:\d+: replace (/ with %|\* with /) in split_ranges$',
+  # Speed only: the walk reads again the commits that an earlier walk read.
+  'git\.rs:\d+:\d+: delete ! in touching_commits$',
+  # Speed only: what was kept is not used, or not known to be complete, and the history is read
+  # again (`unchanged_since`, `moved_on`).
+  'git\.rs:\d+:\d+: replace all_in_history -> Result<bool> with Ok\(false\)$',
+  'history\.rs:\d+:\d+: replace unchanged_since -> Result<bool> with Ok\(false\)$',
+  # Speed only: when the tips moved, all of the history is walked and not only the new commits.
+  'history\.rs:\d+:\d+: delete match arm Some\(Ok\(written\)\) in Histories::signed_files$',
+  # Speed only: the kept projects of the same history are read again.
+  'history\.rs:\d+:\d+: replace match guard (kept\.head == head|unchanged_since\(.*\)) with false in Histories::first_projects$',
+  # Speed only: a record of exactly the largest size is not kept.
+  'history\.rs:\d+:\d+: replace > with >= in Store::save$',
+  # git gives no answer that these tell apart: a failed `rev-parse` with a full answer, or an
+  # answer of `cat-file --batch-check` with no space that is not an object id.
+  'git\.rs:\d+:\d+: replace match guard out\.status\.success\(\) && !root\.is_empty\(\) with true in locate$',
+  'git\.rs:\d+:\d+: replace && with \|\| in (locate|commits_named)$',
+  # The slice starts two bytes earlier, in the first field of the record, which is not read.
+  'git\.rs:\d+:\d+: replace \+ with - in path_history$',
+  # Compiled only where paths are not bytes, so on no platform that the tests run on.
+  'git\.rs:\d+:\d+: replace path_from_bytes -> PathBuf with Default::default\(\)$',
+  # Differs only when no maintainer of the current roster signed it. No command writes such a
+  # roster: a member cannot remove themselves, and none changes a role.
+  'project\.rs:\d+:\d+: replace > with >= in Project::rollback_guard$',
+  # The hint that names the file as the disk lists it, which needs a disk that opens a file by
+  # another name. a_vault_tracked_under_another_case_is_refused catches it on macOS.
+  'project\.rs:\d+:\d+: delete match arm \(Some\(other\), Some\(_\)\) in Project::refuse_redirected_paths$',
+  # Where git is no witness, the list of vault histories is empty, which gives the same answer.
+  'project\.rs:\d+:\d+: replace RollbackGuard::can_witness_replays -> bool with true$',
   # How many git processes a walk runs, and how many threads open vaults. With one, the result
   # is the same and only takes longer.
   'git\.rs:\d+:\d+: replace (walkers|processors) -> usize with 1$',

@@ -910,6 +910,16 @@ mod tests {
         (dir, ids)
     }
 
+    /// [`build`] for a history of one commit.
+    fn build_one(files: [u8; 4]) -> (tempfile::TempDir, Vec<String>) {
+        build(&[Spec {
+            first: 0,
+            second: None,
+            files,
+            time: 0,
+        }])
+    }
+
     /// Point HEAD (detached) and `main` at the given commits.
     fn point(repo: &Path, head: &str, main: &str) {
         run_git(repo, &["update-ref", "--no-deref", "HEAD", head]);
@@ -1281,6 +1291,110 @@ mod tests {
     }
 
     #[test]
+    fn a_vault_history_kept_for_one_path_or_commit_does_not_answer_for_another() {
+        let spec = |vault, copy| Spec {
+            first: 0,
+            second: None,
+            files: [vault, 8, copy, 8],
+            time: 0,
+        };
+        // Both files are written; then only the copy changes.
+        let (dir, ids) = build(&[spec(9, 9), spec(0, 10)]);
+        let repo = dir.path();
+        let histories = Histories::default();
+        let commits = |head: &String, path: &str| {
+            histories
+                .vault_history(repo, head, &[path.into()])
+                .unwrap()
+                .revisions
+                .into_iter()
+                .map(|revision| revision.commit)
+                .collect::<BTreeSet<_>>()
+        };
+        let first = BTreeSet::from([ids[0].clone()]);
+        let both = ids.iter().cloned().collect();
+        assert_eq!(commits(&ids[0], VAULT), first);
+        assert_eq!(commits(&ids[0], PATHS[2]), first);
+        // The vault's listing is used again, and is kept under the new commit from here on.
+        assert_eq!(commits(&ids[1], VAULT), first);
+        assert_eq!(commits(&ids[1], PATHS[2]), both);
+        histories.flush();
+        let kept = Store::open(repo).unwrap().load().vault_histories;
+        let kept: BTreeSet<(&[u8], &String)> = kept
+            .iter()
+            .map(|vault| (vault.paths[0].as_slice(), &vault.head))
+            .collect();
+        let expected = [VAULT, PATHS[2]].map(|path| (path.as_bytes(), &ids[1]));
+        assert_eq!(kept, BTreeSet::from(expected));
+    }
+
+    #[test]
+    fn the_paths_a_vault_was_read_at_are_found_by_its_own_path() {
+        let (dir, ids) = build_one([9, 8, 9, 8]);
+        let repo = dir.path();
+        let histories = Histories::default();
+        let paths: [Vec<u8>; 2] = [VAULT.into(), PATHS[2].into()];
+        histories.vault_history(repo, &ids[0], &paths).unwrap();
+        let read_at = |path: &str| histories.vault_paths(repo, path.as_bytes());
+        assert_eq!(read_at(VAULT), Some(paths.to_vec()));
+        assert_eq!(read_at(PATHS[2]), None);
+    }
+
+    #[test]
+    fn first_projects_kept_for_one_path_or_commit_do_not_answer_for_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        run_git(repo, &["init", "-q", "-b", "main"]);
+        let project = |id: &str| ProjectKey {
+            anchor: "anchor".into(),
+            project_id: id.into(),
+        };
+        // A commit with no parent that holds a project at `a` and another at `b`.
+        let commit = |a: &str, b: &str| {
+            for (path, id) in [("a", a), ("b", b)] {
+                std::fs::write(repo.join(path), toml::to_string(&project(id)).unwrap()).unwrap();
+            }
+            run_git(repo, &["add", "a", "b"]);
+            let tree = run_git(repo, &["write-tree"]);
+            run_git(
+                repo,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "commit-tree",
+                    "-m",
+                    "c",
+                    tree.trim(),
+                ],
+            )
+            .trim()
+            .to_string()
+        };
+        let (one, other) = (commit("1", "2"), commit("3", "4"));
+        let histories = Histories::default();
+        for (head, paths, own, id) in [
+            (&one, vec!["a"], 0, "1"),
+            (&one, vec!["b"], 0, "2"),
+            (&one, vec!["b", "a"], 0, "2"),
+            (&one, vec!["b", "a"], 1, "1"),
+            (&other, vec!["b", "a"], 1, "3"),
+        ] {
+            let read_at = paths.iter().map(|path| path.as_bytes().to_vec()).collect();
+            let first = histories
+                .first_projects(repo, head, read_at, vec![own])
+                .unwrap();
+            assert_eq!(first, BTreeSet::from([project(id)]), "{paths:?}, {own}");
+        }
+        // One entry for each file, the last one read.
+        histories.flush();
+        let kept = Store::open(repo).unwrap().load().began_as;
+        let kept: Vec<_> = kept.iter().map(|k| (&k.paths[0][..], &k.head)).collect();
+        assert_eq!(kept, [(&b"a"[..], &one), (&b"b"[..], &other)]);
+    }
+
+    #[test]
     fn a_vault_history_is_the_history_of_the_commit_it_is_kept_under() {
         // Found in review: the walk read HEAD while the listing was kept under the commit HEAD
         // named before, so a checkout during a long walk kept one commit's listing under
@@ -1314,12 +1428,7 @@ mod tests {
     fn a_record_larger_than_the_limit_is_not_written() {
         // Found in review: a pushed commit with 200,000 files at paths the walk reads made a
         // record of 50 MB, parsed on every command. Such a history is walked as before instead.
-        let (dir, _) = build(&[Spec {
-            first: 0,
-            second: None,
-            files: [8, 9, 8, 8],
-            time: 0,
-        }]);
+        let (dir, _) = build_one([8, 9, 8, 8]);
         let store = Store::open(dir.path()).unwrap();
         let mut saved = Saved::empty(&store.shallow, &store.grafts);
         saved.blobs.insert("id".into(), "x".repeat(MAX_RECORD));
@@ -1359,12 +1468,7 @@ mod tests {
     fn a_blob_no_walk_names_is_not_kept() {
         // Found in review: blobs read for a walk that later moved on were kept for good, and could
         // fill the record up to its limit.
-        let (dir, ids) = build(&[Spec {
-            first: 0,
-            second: None,
-            files: [8, 9, 8, 10],
-            time: 0,
-        }]);
+        let (dir, ids) = build_one([8, 9, 8, 10]);
         let repo = dir.path();
         point(repo, &ids[0], &ids[0]);
         let tips = git::history_tips(repo).unwrap();
@@ -1432,6 +1536,30 @@ mod tests {
         let cut = as_set(git::committed_files(repo, &tips, PATTERN).unwrap());
         assert_eq!(cut.len(), 2, "the cut history holds two versions");
         assert_eq!(as_set(signed_files(repo, &tips)), cut);
+    }
+
+    #[test]
+    fn nothing_is_kept_when_the_shallow_file_cannot_be_read() {
+        // Which commits git reads as history is then not known, so a record would have no key.
+        let (dir, _) = build_one([8, 9, 8, 8]);
+        assert!(Store::open(dir.path()).is_some());
+        // A folder, which fails to read for every user, root included.
+        std::fs::create_dir(dir.path().join(".git/shallow")).unwrap();
+        assert!(Store::open(dir.path()).is_none());
+    }
+
+    #[test]
+    fn a_walk_kept_for_another_pattern_is_not_used() {
+        let (dir, ids) = build_one([8, 9, 8, 10]);
+        let repo = dir.path();
+        let histories = Histories::default();
+        for (pattern, path) in [(PATTERN, PATHS[1]), (PATHS[3], PATHS[3])] {
+            let files = histories
+                .signed_files(repo, &ids, pattern, |_| true)
+                .unwrap();
+            let paths: Vec<&[u8]> = files.iter().map(|(path, _)| path.as_slice()).collect();
+            assert_eq!(paths, [path.as_bytes()]);
+        }
     }
 
     #[test]

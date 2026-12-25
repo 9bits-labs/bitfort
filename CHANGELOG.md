@@ -4,7 +4,7 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
-## Unreleased
+## 0.3.1 - 2026-12-25
 
 - Commits with old dates can no longer hide a newer `keys.json` or the first `config.toml` from a
   clone that ran bitfort before. bitfort keeps what it read of the Git history in the git

@@ -3606,6 +3606,54 @@ mod tests {
         assert_downgrade(put_back(&project, &v2, &v2_chain));
     }
 
+    #[test]
+    fn a_chain_with_a_successor_that_no_maintainer_signed_is_ignored() {
+        // Someone who can commit pushes a newer roster and a chain that holds it, both signed
+        // with their own key. If the chain counted, every command would refuse for good.
+        let (dir, project, _alice) = init_project();
+        let root = dir.path();
+        git_init(root);
+        let v1 = project.load_roster("development").unwrap();
+        let chain = project.load_chain("development").unwrap();
+        git_commit_all(root, "v1");
+        let mallory = Identity::generate().unwrap();
+        let forged = supersede_only(&project, &mallory, "mallory", |m| {
+            m.push(member(&mallory, "mallory", Role::Maintainer))
+        });
+        let mut forged_chain = project.load_chain("development").unwrap();
+        forged_chain.append(forged).unwrap();
+        project.save_chain("development", &forged_chain).unwrap();
+        git_commit_all(root, "mallory: a roster and a chain");
+
+        let verified = put_back(&project, &v1, &chain).unwrap();
+        assert_eq!(verified.guard, RollbackGuard::Enforced { highest: 1 });
+    }
+
+    #[test]
+    fn a_chain_does_not_lower_the_version_a_signed_roster_gives() {
+        // v3 is signed by alice, a maintainer of v1, and v4 is not. The chain shows a successor of
+        // v1, which counts as v2: less than what v3 shows.
+        let (dir, project, alice) = init_project();
+        let v1 = project.load_roster("development").unwrap();
+        let v1_chain = project.load_chain("development").unwrap();
+        git_init(dir.path());
+        git_commit_all(dir.path(), "v1");
+        let bob = Identity::generate().unwrap();
+        amend_roster(&project, &alice, "alice", |m| {
+            m.push(member(&bob, "bob", Role::Maintainer))
+        });
+        amend_roster(&project, &alice, "alice", |_| {});
+        git_commit_all(dir.path(), "v3 by alice");
+        amend_roster(&project, &bob, "bob", |_| {});
+        git_commit_all(dir.path(), "v4 by bob");
+
+        let err = refusal(put_back(&project, &v1, &v1_chain));
+        assert!(
+            matches!(&err, Error::Verification(m) if m.contains("highest seen version 3")),
+            "{err:?}"
+        );
+    }
+
     /// Copy the directory `from` to `to`, files only.
     fn copy_dir(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
@@ -4229,13 +4277,18 @@ mod tests {
         }
     }
 
+    /// Give `file` an old date, so git trusts its stat data for it once a rule is gone.
+    fn make_older_than_the_index(file: &Path) {
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let file = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+        file.set_modified(old).unwrap();
+    }
+
     /// Commit `.bitfort` while a rule has git store it converted, then drop the rule with every
     /// file's stat unchanged, so `git status` is clean while the index holds the converted copy.
     fn commit_converted_then_drop_the_rule(root: &Path) {
-        let epoch = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         let rule = root.join(".gitattributes");
         std::fs::write(&rule, ".bitfort/** working-tree-encoding=CP037\n").unwrap();
-        // Files older than the index, so git trusts its stat cache once the rule is gone.
         let mut stack = vec![root.join(DIR_NAME)];
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(dir).unwrap() {
@@ -4243,8 +4296,7 @@ mod tests {
                 if path.is_dir() {
                     stack.push(path);
                 } else {
-                    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-                    file.set_modified(epoch).unwrap();
+                    make_older_than_the_index(&path);
                 }
             }
         }
@@ -4277,9 +4329,12 @@ mod tests {
         amend_roster(&project, &alice, "alice", |m| m.retain(|m| m.name != "bob"));
         commit_converted_then_drop_the_rule(root);
 
+        // git lists `chain.json` first. It reads on disk and not as git stores it, so the message
+        // names one repair.
         let err = refusal(project.verify_roster("development"));
         assert!(
-            matches!(&err, Error::Verification(m) if m.contains("git add --renormalize")),
+            matches!(&err, Error::Verification(m) if m.contains("chain.json")
+                && m.contains("The file on disk reads and the stored copy does not: `git add --renormalize")),
             "{err:?}"
         );
         // The repair the message names.
@@ -4288,6 +4343,109 @@ mod tests {
         let verified = project.verify_roster("development").unwrap();
         assert_eq!(verified.guard, RollbackGuard::Enforced { highest: 3 });
         assert_downgrade(put_back(&project, &v2, &v2_chain));
+    }
+
+    #[test]
+    fn a_signed_file_checked_out_converted_is_refused_after_the_rule_is_gone() {
+        // The other way round: git stores the file as it is, and a rule converted the one on
+        // disk. The mark on the vault, which is not converted, is not what the message is about.
+        for name in [ROSTER_FILE, CHAIN_FILE] {
+            let (_dir, project, alice) = init_project();
+            let root = project.root();
+            amend_roster(&project, &alice, "alice", |_| {});
+            git_init(root);
+            git_commit_all(root, "v2");
+            let rule = root.join(".gitattributes");
+            std::fs::write(&rule, format!("{name} working-tree-encoding=CP037\n")).unwrap();
+            let converted = project.env_dir("development").join(name);
+            std::fs::remove_file(&converted).unwrap();
+            run_git(root, &["checkout", "--", DIR_NAME]);
+            make_older_than_the_index(&converted);
+            run_git(root, &["update-index", "--refresh"]);
+            std::fs::remove_file(&rule).unwrap();
+            assert_eq!(run_git(root, &["status", "--porcelain"]), "");
+            let vault = ".bitfort/environments/development/vault.enc";
+            run_git(root, &["update-index", "--assume-unchanged", vault]);
+
+            let err = refusal(project.verify_roster("development"));
+            assert!(
+                matches!(&err, Error::Verification(m) if m.contains(name) && m.contains(
+                    "The stored copy reads and the file on disk does not: `git checkout -- "
+                )),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_listed_under_another_name_is_named_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(ROSTER_FILE);
+        assert!(!named_otherwise(&["KEYS.json".into()], &file), "no file");
+        std::fs::write(&file, "").unwrap();
+        assert!(named_otherwise(&["KEYS.json".into()], &file));
+        assert!(!named_otherwise(&names_in(dir.path()), &file));
+    }
+
+    #[test]
+    fn a_path_is_found_under_the_case_git_tracks_it_in() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("VAULT.enc"), "").unwrap();
+        git_init(dir.path());
+        git_commit_all(dir.path(), "v1");
+        let tracked = |magic| tracked_as(dir.path(), magic, VAULT_FILE).unwrap();
+        assert_eq!(tracked("icase,literal"), Some("VAULT.enc".into()));
+        assert_eq!(tracked("literal"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signed_file_tracked_in_another_folder_too_is_refused_with_a_repair_from_the_top() {
+        // A hard link, so the disk opens the signed file by a second path that git tracks, as a
+        // disk that ignores case does. The project is not at the top of the repository.
+        let repo = tempfile::tempdir().unwrap();
+        let app = repo.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        let (project, _alice) = init_project_at(&app);
+        let other = project.env_dir("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::hard_link(project.roster_path("development"), other.join(ROSTER_FILE)).unwrap();
+        git_init(repo.path());
+        git_commit_all(repo.path(), "v1");
+
+        let err = refusal(project.verify_roster("development"));
+        assert!(
+            matches!(&err, Error::Verification(m)
+                if m.contains("\":(top,literal)app/.bitfort/environments/other\"")
+                    && m.contains("\":(top,literal)app/.bitfort/environments/development\"")),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rule_for_another_tracked_name_of_a_signed_file_is_refused() {
+        // git matches a rule against the path it tracks. Here that is a second name of the same
+        // files, made with hard links, as a disk that ignores case makes one; the rule does not
+        // match the exact paths.
+        let (dir, project, _alice) = init_project();
+        let root = dir.path();
+        let other = root.join("other/.bitfort/environments/development");
+        std::fs::create_dir_all(&other).unwrap();
+        for name in [ROSTER_FILE, VAULT_FILE] {
+            let exact = project.env_dir("development").join(name);
+            std::fs::hard_link(exact, other.join(name)).unwrap();
+        }
+        std::fs::write(root.join(".gitattributes"), "other/** ident\n").unwrap();
+        git_init(root);
+        git_commit_all(root, "v1");
+
+        let err = refusal(project.verify_roster("development"));
+        assert!(
+            matches!(&err, Error::Verification(m) if m.contains("a .gitattributes rule gives")
+                && m.contains("other/.bitfort")),
+            "{err:?}"
+        );
     }
 
     /// Rewrite every file of `development` with CRLF line endings, as a checkout under
@@ -4600,13 +4758,8 @@ mod tests {
         git_commit_all(repo, "v2");
         let rule = repo.join(".gitattributes");
         std::fs::write(&rule, "**/.bitfort/** working-tree-encoding=CP037\n").unwrap();
-        let epoch = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         for name in [ROSTER_FILE, CHAIN_FILE, VAULT_FILE] {
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .open(project.env_dir("development").join(name))
-                .unwrap();
-            file.set_modified(epoch).unwrap();
+            make_older_than_the_index(&project.env_dir("development").join(name));
         }
         run_git(
             repo,

@@ -93,7 +93,9 @@ jobs:
       # Every shard finishes, so one run reports every missed mutant.
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        # About 1,050 mutants at 45 to 50 s each: 8 shards take about 2 hours. 4 shards came near
+        # the limit above.
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -117,3 +119,30 @@ jobs:
           name: mutants-shard-${{ matrix.shard }}
           path: mutants.out
           if-no-files-found: ignore
+
+  # GitHub reports a failed scheduled run in one email. An issue stays open until somebody closes
+  # it.
+  report:
+    name: open an issue for a failed weekly run
+    needs: full
+    # Not `failure()`, which leaves out a shard that ran into its time limit.
+    if: always() && github.event_name == 'schedule' && needs.full.result != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      # One issue: a later failure adds a comment to the open one.
+      - run: |
+          body="The weekly mutation run failed: ${RUN_URL}. The artifact of each shard lists its missed mutants in missed.txt. .cargo/mutants.toml says what to do with one."
+          issue=$(gh issue list --state open --author "app/github-actions" --search "in:title \"${TITLE}\"" --json number --jq '.[0].number // empty')
+          if [ -n "${issue}" ]; then
+            gh issue comment "${issue}" --body "${body}"
+          else
+            gh issue create --title "${TITLE}" --body "${body}"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TITLE: Weekly mutation run failed

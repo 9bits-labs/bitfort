@@ -2443,6 +2443,24 @@ mod tests {
         assert_eq!(versions(repo.path()).into_iter().max(), Some(2));
     }
 
+    /// The same where the remote's default branch names an annotated tag: it counts as the commit
+    /// that the tag names.
+    #[test]
+    fn a_default_branch_that_names_a_tag_counts_as_its_commit() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        commit_version(repo.path(), 1);
+        let first = rev(repo.path(), "HEAD");
+        commit_version(repo.path(), 2);
+        run_git(repo.path(), &["tag", "-a", "-m", "v2", "v2"]);
+        let origin = ["update-ref", "refs/remotes/origin/HEAD", "refs/tags/v2"];
+        run_git(repo.path(), &origin);
+        // No local `main` that would count in its place.
+        run_git(repo.path(), &["branch", "-m", "old"]);
+        run_git(repo.path(), &["reset", "-q", "--hard", &first]);
+        assert_eq!(versions(repo.path()).into_iter().max(), Some(2));
+    }
+
     /// A newer roster waiting on an unmerged branch does not raise the default branch's ceiling.
     #[test]
     fn an_unmerged_branch_does_not_raise_the_ceiling_of_main() {
@@ -4093,6 +4111,16 @@ mod tests {
         );
         let raw = b":000000 100644 0000 1111 A\0a.json\0";
         assert_eq!(parse_raw_diff_records(raw).unwrap()[0].0, None);
+    }
+
+    #[test]
+    fn ignores_case_is_what_the_repository_sets() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        for (set, expected) in [("true", true), ("false", false)] {
+            run_git(repo.path(), &["config", "core.ignorecase", set]);
+            assert_eq!(ignores_case(repo.path()).unwrap(), expected);
+        }
     }
 
     #[test]

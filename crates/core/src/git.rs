@@ -599,7 +599,8 @@ pub fn distinct_files(written: Vec<Written>) -> Vec<(Vec<u8>, String)> {
 }
 
 /// [`committed_files`] for the commits in the history of `tips` and not in that of `exclude`,
-/// each file with the commit that wrote it, each such triple once.
+/// each file with the commit that wrote it, each such triple once. Git can list commits of
+/// `exclude` too ([`all_in_history`]), so a commit named here is not always outside it.
 ///
 /// A file is found wherever it is in that history: the first commit that held it differs there
 /// from each of its parents, so git lists that commit however the history is cut into parts,
@@ -684,7 +685,7 @@ const MIN_SPLIT: usize = 1000;
 const MIN_PACKED_FOR_SPLIT: u64 = 32 << 20;
 
 /// The commits to walk for `tips` and not `exclude`, as ranges - the commits to start from, and
-/// the ones whose history to leave out - that together hold each of those commits once. A walk
+/// the ones whose history to leave out - that together hold each of those commits. A walk
 /// of every path cannot skip a commit, so a first walk (nothing excluded) of a long history is cut
 /// along HEAD's first-parent line, [`RANGES_PER_WALK`] ranges per core, and [`touching_commits`]
 /// runs them several at a time. A walk that excludes an earlier one covers the commits since,
@@ -736,10 +737,9 @@ fn packed_size(repo_dir: &Path) -> u64 {
 }
 
 /// `parts` ranges along `spine`, HEAD's first-parent line from HEAD back, that hold the history of
-/// `tips` once: each from a cut on the line to the next cut, the last to the root, and one more
-/// for the history of the other tips that HEAD's does not hold. Each cut is a first-parent
-/// ancestor of the one before it, so each range leaves out exactly the history the next one
-/// starts from.
+/// `tips`: each from a cut on the line to the next cut, the last to the root, and one more for the
+/// history of the other tips that HEAD's does not hold. Each cut is a first-parent ancestor of the
+/// one before it, so each range leaves out only history that the next one starts from.
 pub(crate) fn split_ranges(
     spine: &[&str],
     parts: usize,
@@ -817,6 +817,11 @@ fn touching_commits(
 }
 
 /// Whether every one of `commits` is in the history of `tips`.
+///
+/// `true` is always right, and `false` can be wrong. Git walks a range (`<commits> --not <tips>`)
+/// by date, and behind a line of commits dated before the ones they are built on it stops too
+/// early: it then lists commits that `tips` do reach. It leaves out none that belongs to the range.
+/// To tell that `tips` do not reach a commit, use [`history_of`].
 pub fn all_in_history(repo_dir: &Path, commits: &[String], tips: &[String]) -> Result<bool> {
     let mut args = vec!["rev-list", "-n", "1"];
     args.extend(commits.iter().map(String::as_str));
@@ -825,16 +830,11 @@ pub fn all_in_history(repo_dir: &Path, commits: &[String], tips: &[String]) -> R
     Ok(git_checked(repo_dir, &args, "git rev-list")?.is_empty())
 }
 
-/// Every commit in the history of `from` and not in that of `not`.
-pub fn commits_between(
-    repo_dir: &Path,
-    from: &[String],
-    not: &[String],
-) -> Result<std::collections::HashSet<String>> {
+/// Every commit in the history of `tips`. Nothing is excluded, so git follows every parent and the
+/// commit dates change only the order.
+pub fn history_of(repo_dir: &Path, tips: &[String]) -> Result<std::collections::HashSet<String>> {
     let mut args = vec!["rev-list"];
-    args.extend(from.iter().map(String::as_str));
-    args.push("--not");
-    args.extend(not.iter().map(String::as_str));
+    args.extend(tips.iter().map(String::as_str));
     let out = git_checked(repo_dir, &args, "git rev-list")?;
     Ok(String::from_utf8_lossy(&out)
         .lines()
@@ -843,7 +843,8 @@ pub fn commits_between(
 }
 
 /// Whether a commit in the history of `new` and not in that of `old` changed one of `rel_paths`
-/// against a parent in that range, as `git rev-list --full-history` lists such commits.
+/// against a parent in that range, as `git rev-list --full-history` lists such commits. `true` can
+/// be wrong where the `false` of [`all_in_history`] can.
 pub fn changed_since(repo_dir: &Path, new: &str, old: &str, rel_paths: &[Vec<u8>]) -> Result<bool> {
     let mut cmd = path_command(repo_dir);
     cmd.args([

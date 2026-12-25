@@ -8,6 +8,9 @@ use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 
+/// The variable that pins the trust anchor from outside the repository (docs/SPEC.md §5.1).
+pub const ENV_ANCHOR: &str = "BITFORT_ANCHOR";
+
 /// Current `config.toml` schema.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -96,6 +99,108 @@ impl Config {
         self.check_env_addable(name)?;
         self.environments.push(name.to_string());
         Ok(())
+    }
+}
+
+/// Which project a `config.toml` names: its trust anchor and its project id. The anchor alone does
+/// not name one, since every project that one identity started has the same anchor.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProjectKey {
+    #[serde(rename = "trust_anchor_fingerprint")]
+    pub anchor: String,
+    pub project_id: String,
+}
+
+impl ProjectKey {
+    pub fn of(config: &Config) -> Self {
+        Self {
+            anchor: config.trust_anchor_fingerprint.clone(),
+            project_id: config.project_id.clone(),
+        }
+    }
+
+    /// The project a committed `config.toml` names, or `None` when the file names none. Only the
+    /// two fields are read, so a file that another build wrote with more of them still counts.
+    pub(crate) fn from_committed(bytes: &[u8]) -> Option<Self> {
+        toml::from_str(std::str::from_utf8(bytes).ok()?).ok()
+    }
+}
+
+/// The project that [`ENV_ANCHOR`] pins: a trust anchor, and after a `/` a project id where the
+/// value gives one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorPin {
+    anchor: String,
+    project_id: Option<String>,
+}
+
+impl AnchorPin {
+    /// The pin in the environment, `None` when the variable is not set.
+    pub fn from_env() -> Result<Option<Self>> {
+        std::env::var_os(ENV_ANCHOR)
+            .map(|value| {
+                Self::parse(&value.into_string().map_err(|_| {
+                    Error::Config(format!("{ENV_ANCHOR} is set but not valid UTF-8"))
+                })?)
+            })
+            .transpose()
+    }
+
+    /// An empty value is an error: a CI platform gives an empty string for a variable that is not
+    /// set, and the check must not stop without a word.
+    fn parse(value: &str) -> Result<Self> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(Error::Config(format!(
+                "{ENV_ANCHOR} is set but empty, so there is no anchor to compare with. Set it to \
+                 the value your team published, or unset it"
+            )));
+        }
+        let (anchor, project_id) = match value.split_once('/') {
+            Some((anchor, project_id)) => (anchor, Some(project_id)),
+            None => (value, None),
+        };
+        let is_id = |id: &str| id.len() == 32 && hex::decode(id).is_ok();
+        if value.contains(|c: char| c.is_ascii_uppercase())
+            || crate::wordlist::anchor_bytes(anchor).is_none()
+            || project_id.is_some_and(|id| !is_id(id))
+        {
+            return Err(Error::Config(format!(
+                "{ENV_ANCHOR} is not a trust anchor. Expected `bf1:` and 16 hex digits, as \
+                 `bitfort anchor` prints it, then optionally `/` and the project id"
+            )));
+        }
+        Ok(Self {
+            anchor: anchor.to_string(),
+            project_id: project_id.map(str::to_string),
+        })
+    }
+
+    /// Refuse a project that is not the pinned one.
+    pub(crate) fn check(&self, current: &ProjectKey) -> Result<()> {
+        let refuse = |what: &str, found: &str, pinned: &str| {
+            let found = crate::dotenv::escaped(found.as_bytes());
+            Err(Error::Verification(format!(
+                "config.toml has the {what} {found}, and {ENV_ANCHOR} pins {pinned}: this \
+                 `.bitfort` is not the one your team published, or the pin is out of date"
+            )))
+        };
+        if self.anchor != current.anchor {
+            return refuse("trust anchor", &current.anchor, &self.anchor);
+        }
+        match &self.project_id {
+            Some(pinned) if *pinned != current.project_id => {
+                refuse("project id", &current.project_id, pinned)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether this pin, which matches the project in use, says that this project was meant to
+    /// replace the one committed first. The anchor alone does not: it is the same for every
+    /// project of one identity.
+    pub(crate) fn names_the_project(&self) -> bool {
+        self.project_id.is_some()
     }
 }
 
@@ -230,5 +335,61 @@ trust_anchor_fingerprint = "bf1:0"
         assert!(c.add_env("development").is_err()); // duplicate
         assert!(c.add_env("../evil").is_err()); // invalid name, not registered
         assert_eq!(c.environments, vec!["development", "production"]);
+    }
+
+    #[test]
+    fn a_pin_is_an_anchor_with_an_optional_project_id() {
+        let (anchor, other) = ("bf1:9c2a1f0000000000", "bf1:9c2a1f0000000001");
+        let (id, other_id) = ("0".repeat(32), "1".repeat(32));
+        let key = |anchor: &str, id: &str| ProjectKey {
+            anchor: anchor.into(),
+            project_id: id.into(),
+        };
+        let pin = AnchorPin::parse(&format!(" {anchor}\n")).unwrap();
+        assert!(pin.check(&key(anchor, &id)).is_ok());
+        assert!(pin.check(&key(other, &id)).is_err());
+        assert!(pin.check(&key(anchor, &other_id)).is_ok());
+        assert!(!pin.names_the_project());
+
+        let pin = AnchorPin::parse(&format!("{anchor}/{id}")).unwrap();
+        assert!(pin.check(&key(anchor, &id)).is_ok());
+        assert!(pin.check(&key(anchor, &other_id)).is_err());
+        assert!(pin.check(&key(other, &id)).is_err());
+        assert!(pin.names_the_project());
+    }
+
+    #[test]
+    fn a_pin_that_is_empty_or_malformed_is_an_error() {
+        for value in ["", "  "] {
+            let err = AnchorPin::parse(value).unwrap_err().to_string();
+            assert!(err.contains("empty"), "{err}");
+        }
+        for value in [
+            "9c2a1f0000000000",
+            "bf1:9c2a",
+            "bf1:9C2A1F0000000000",
+            "bf1:9c2a1f000000000g",
+            "bf1:9c2a1f0000000000/",
+            "bf1:9c2a1f0000000000/abc",
+        ] {
+            let err = AnchorPin::parse(value).unwrap_err().to_string();
+            assert!(err.contains("not a trust anchor"), "{value}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_committed_config_names_its_project_whatever_else_it_holds() {
+        let named = ProjectKey::from_committed(
+            b"schema_version = 9\nproject_id = \"x\"\ntrust_anchor_fingerprint = \"bf1:0\"\nlater = 1\n",
+        );
+        assert_eq!(
+            named,
+            Some(ProjectKey {
+                anchor: "bf1:0".into(),
+                project_id: "x".into()
+            })
+        );
+        assert_eq!(ProjectKey::from_committed(b"project_id = \"x\"\n"), None);
+        assert_eq!(ProjectKey::from_committed(b"\xff"), None);
     }
 }

@@ -53,4 +53,7 @@ exclude_re = [
   # The directory fsync after a rename. Only a power loss between the rename and the fsync
   # shows its effect.
   'project\.rs:\d+:\d+: replace sync_dir with \(\)$',
+  # How many git processes a walk runs, and how many threads open vaults. With one, the result
+  # is the same and only takes longer.
+  'git\.rs:\d+:\d+: replace (walkers|processors) -> usize with 1$',
 ]

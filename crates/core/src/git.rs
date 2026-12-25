@@ -662,9 +662,12 @@ const MAX_WALKS: usize = 8;
 
 /// How many git processes one walk of history runs at a time: one per core, up to [`MAX_WALKS`].
 fn walkers() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .min(MAX_WALKS)
+    processors().min(MAX_WALKS)
+}
+
+/// How many threads this machine runs at a time, 1 when it does not say.
+pub(crate) fn processors() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
 
 /// How many ranges a split walk cuts for each process that runs them. Recent history holds larger
@@ -892,6 +895,7 @@ pub enum Held<I> {
 
 /// One commit in the history of a file that can be at several paths: the commit, its parents
 /// among the commits listed, and what its tree holds at each of the paths, in their order.
+#[derive(Clone)]
 pub struct Revision<I> {
     pub commit: String,
     pub parents: Vec<String>,
@@ -975,7 +979,8 @@ pub fn ignores_case(repo_dir: &Path) -> Result<bool> {
 /// the version a file holds, as [`replaced_by`] reads it; only that name is kept for each commit,
 /// never the file. The caller has already established [`RepoState::Full`], so a failure is
 /// surfaced, and a blob the tree names that this clone cannot read is an error, for the reason
-/// [`committed_files`] gives. Plumbing only, for the same reason.
+/// [`committed_files`] gives. Plumbing only, for the same reason. `identify` also gets the
+/// file's blob id, for a caller that reads the file again later ([`each_file`]).
 ///
 /// What a commit holds at each path is read from its tree, and each file by its id, never by
 /// path, as [`committed_files`] reads them: a commit chooses its paths, and git cannot be asked
@@ -987,7 +992,7 @@ pub fn path_history<I: Clone>(
     repo_dir: &Path,
     rel_paths: &[Vec<u8>],
     from: &[String],
-    identify: impl Fn(&[u8]) -> Option<I>,
+    mut identify: impl FnMut(&str, &[u8]) -> Option<I>,
 ) -> Result<Vec<Revision<I>>> {
     let pathspecs: Vec<std::ffi::OsString> = rel_paths.iter().map(|rel| literal(rel)).collect();
     let mut cmd = path_command(repo_dir);
@@ -1098,20 +1103,10 @@ pub fn path_history<I: Clone>(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let mut identified = Vec::with_capacity(ids.len());
-    cat_file_each(repo_dir, &ids, |blob| {
-        let blob = blob.ok_or_else(|| {
-            Error::Git(
-                "a vault committed in this history is not available in this clone; fetch it (a \
-                 partial clone needs its remote) or clone the repository in full"
-                    .into(),
-            )
-        })?;
-        identified.push(identify(&blob));
-        Ok(())
+    let mut versions = std::collections::HashMap::with_capacity(ids.len());
+    each_file(repo_dir, &ids, |id, blob| {
+        versions.insert(id, identify(id, &blob));
     })?;
-    let versions: std::collections::HashMap<&str, Option<I>> =
-        ids.iter().map(String::as_str).zip(identified).collect();
     for (revision, tree) in history.iter_mut().zip(&trees) {
         revision.held = in_trees[tree]
             .iter()
@@ -1127,6 +1122,82 @@ pub fn path_history<I: Clone>(
             .collect();
     }
     Ok(history)
+}
+
+/// The first versions of the file at each path in `own` (places in the `held` of each revision),
+/// in `history` as [`path_history`] lists it: those that a commit wrote where no ancestor of it
+/// held one. More than one where lines of history that each began the file were merged. A file
+/// that was removed and written again is the same file here. One written at a new path by a commit
+/// that removed the file from another path, which a parent held, began there: the folder moved.
+/// That holds for a file that is no version too ([`Held::Other`]), before the move or after it: a
+/// pusher chooses what git stores, and a link in place of the file would hide the move.
+pub fn first_versions<I: Clone + Ord + std::hash::Hash>(
+    history: &[Revision<I>],
+    own: &[usize],
+) -> std::collections::BTreeSet<I> {
+    use std::collections::BTreeSet;
+    let graph = Graph::new(history);
+    // The first versions at each path, by place in `history`. Parents are read first.
+    let mut firsts: Vec<Vec<BTreeSet<&I>>> = vec![Vec::new(); history.len()];
+    for (place, revision) in history.iter().enumerate().rev() {
+        let parents = &graph.parents[place];
+        let at_each = (0..revision.held.len())
+            .map(|at| {
+                let inherited = |from: usize| {
+                    parents
+                        .iter()
+                        .flat_map(|&parent| firsts[parent][from].iter().copied())
+                        .collect::<BTreeSet<_>>()
+                };
+                let mut first = inherited(at);
+                if !first.is_empty() || matches!(revision.held[at], Held::Absent) {
+                    return first;
+                }
+                for from in 0..revision.held.len() {
+                    let removed = matches!(revision.held[from], Held::Absent)
+                        && parents
+                            .iter()
+                            .any(|&parent| !matches!(history[parent].held[from], Held::Absent));
+                    if removed {
+                        first.extend(inherited(from));
+                    }
+                }
+                if let (true, Held::Version(written)) = (first.is_empty(), &revision.held[at]) {
+                    first.insert(written);
+                }
+                first
+            })
+            .collect();
+        firsts[place] = at_each;
+    }
+    firsts
+        .iter()
+        .flat_map(|at_each| {
+            own.iter()
+                .flat_map(|&at| at_each[at].iter().copied().cloned())
+        })
+        .collect()
+}
+
+/// Give `visit` each file in `ids`, blob ids that committed trees name, in order. One this
+/// clone does not have is an error, for the reason [`committed_files`] gives.
+pub fn each_file<'a>(
+    repo_dir: &Path,
+    ids: &'a [String],
+    mut visit: impl FnMut(&'a str, Vec<u8>),
+) -> Result<()> {
+    let mut names = ids.iter();
+    cat_file_each(repo_dir, ids, |blob| {
+        let (Some(id), Some(blob)) = (names.next(), blob) else {
+            return Err(Error::Git(
+                "a file committed in this history is not available in this clone; fetch it (a \
+                 partial clone needs its remote) or clone the repository in full"
+                    .into(),
+            ));
+        };
+        visit(id, blob);
+        Ok(())
+    })
 }
 
 /// [`git_command`] for a command given [`literal`] pathspecs of paths as git spells them. On macOS
@@ -2477,14 +2548,16 @@ mod tests {
         run_git(dir.path(), &["commit", "-q", "-m", "delete"]);
         let deletion = rev(dir.path(), "HEAD");
 
-        let listed: Vec<String> =
-            path_history(dir.path(), &[VAULT.into()], &["HEAD".to_string()], |b| {
-                Some(b.to_vec())
-            })
-            .unwrap()
-            .into_iter()
-            .map(|revision| revision.commit)
-            .collect();
+        let listed: Vec<String> = path_history(
+            dir.path(),
+            &[VAULT.into()],
+            &["HEAD".to_string()],
+            |_, b| Some(b.to_vec()),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|revision| revision.commit)
+        .collect();
         assert_eq!(listed, vec![deletion, first]);
     }
 
@@ -2505,7 +2578,7 @@ mod tests {
             let from: Vec<String> = std::iter::once("HEAD".to_string())
                 .chain(tips.iter().cloned())
                 .collect();
-            path_history(dir.path(), &[VAULT.into()], &from, |b| Some(b.to_vec()))
+            path_history(dir.path(), &[VAULT.into()], &from, |_, b| Some(b.to_vec()))
                 .unwrap()
                 .into_iter()
                 .map(|revision| revision.commit)
@@ -2535,9 +2608,12 @@ mod tests {
             ],
         );
         run_git(dir.path(), &["commit", "-q", "-m", "gitlink"]);
-        let history = path_history(dir.path(), &[VAULT.into()], &["HEAD".to_string()], |b| {
-            Some(b.to_vec())
-        })
+        let history = path_history(
+            dir.path(),
+            &[VAULT.into()],
+            &["HEAD".to_string()],
+            |_, b| Some(b.to_vec()),
+        )
         .unwrap();
         assert_eq!(history.len(), 3);
         assert!(
@@ -2552,9 +2628,12 @@ mod tests {
             .join(&blob[..2])
             .join(&blob[2..]);
         fs::remove_file(object).unwrap();
-        let err = path_history(dir.path(), &[VAULT.into()], &["HEAD".to_string()], |b| {
-            Some(b.to_vec())
-        })
+        let err = path_history(
+            dir.path(),
+            &[VAULT.into()],
+            &["HEAD".to_string()],
+            |_, b| Some(b.to_vec()),
+        )
         .err()
         .unwrap();
         assert!(err.to_string().contains("not available"), "{err}");
@@ -2602,7 +2681,7 @@ mod tests {
         checked_with_input(&mut cmd, input, "git update-index").unwrap();
         run_git(dir.path(), &["commit", "-q", "-m", "paths"]);
 
-        let history = path_history(dir.path(), &paths, &["HEAD".to_string()], |b| {
+        let history = path_history(dir.path(), &paths, &["HEAD".to_string()], |_, b| {
             Some(b.to_vec())
         })
         .unwrap();
@@ -2663,9 +2742,12 @@ mod tests {
             let computed = empty_tree(dir.path()).unwrap();
             assert_eq!(empty_tree_like(dir.path(), &computed).unwrap(), computed);
             commit_file(dir.path(), VAULT, "x");
-            let history = path_history(dir.path(), &[VAULT.into()], &["HEAD".to_string()], |b| {
-                Some(b.to_vec())
-            })
+            let history = path_history(
+                dir.path(),
+                &[VAULT.into()],
+                &["HEAD".to_string()],
+                |_, b| Some(b.to_vec()),
+            )
             .unwrap();
             assert!(
                 matches!(&history[..], [revision] if matches!(&revision.held[..], [Held::Version(x)] if x == b"x")),
@@ -2911,9 +2993,12 @@ mod tests {
         commit_file(dir.path(), VAULT, "x");
         commit_file(dir.path(), VAULT, "y");
         let garbage = commit_file(dir.path(), VAULT, "garbage");
-        let history = path_history(dir.path(), &[VAULT.into()], &["HEAD".to_string()], |b| {
-            (b != b"garbage").then(|| b.to_vec())
-        })
+        let history = path_history(
+            dir.path(),
+            &[VAULT.into()],
+            &["HEAD".to_string()],
+            |_, b| (b != b"garbage").then(|| b.to_vec()),
+        )
         .unwrap();
 
         for version in [b"x", b"y"] {
@@ -3078,7 +3163,7 @@ mod tests {
         let current = fs::read(dir.join(paths[0])).unwrap();
         let paths: Vec<Vec<u8>> = paths.iter().map(|path| path.as_bytes().to_vec()).collect();
         let history =
-            path_history(dir, &paths, &["HEAD".to_string()], |b| Some(b.to_vec())).unwrap();
+            path_history(dir, &paths, &["HEAD".to_string()], |_, b| Some(b.to_vec())).unwrap();
         replaced_by(&history, &paths, &current)
     }
 
@@ -4216,5 +4301,122 @@ mod tests {
         assert!(err.contains("bare repository"), "{err}");
         assert!(!marker.exists(), "git ran the planted core.fsmonitor");
         assert_eq!(tracked(root, &[]).unwrap().len(), 1);
+    }
+
+    /// A history of `(commit, parents, held)`, children first; `-` is no file, `?` another kind.
+    fn listed(commits: &[(&str, &[&str], &[&str])]) -> Vec<Revision<String>> {
+        commits
+            .iter()
+            .map(|(commit, parents, held)| Revision {
+                commit: commit.to_string(),
+                parents: parents.iter().map(|p| p.to_string()).collect(),
+                held: held
+                    .iter()
+                    .map(|held| match *held {
+                        "-" => Held::Absent,
+                        "?" => Held::Other,
+                        version => Held::Version(version.to_string()),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn first_versions_are_the_ones_no_ancestor_held_a_file_before() {
+        type Case<'a> = (
+            &'a str,
+            &'a [(&'a str, &'a [&'a str], &'a [&'a str])],
+            &'a [&'a str],
+        );
+        let cases: &[Case] = &[
+            ("no history", &[], &[]),
+            (
+                "replaced",
+                &[("b", &["a"], &["B"]), ("a", &[], &["A"])],
+                &["A"],
+            ),
+            (
+                "removed, then written again",
+                &[
+                    ("c", &["b"], &["B"]),
+                    ("b", &["a"], &["-"]),
+                    ("a", &[], &["A"]),
+                ],
+                &["A"],
+            ),
+            (
+                "a file that names nothing comes first",
+                &[("b", &["a"], &["B"]), ("a", &[], &["?"])],
+                &["B"],
+            ),
+            (
+                "two lines that each began it",
+                &[
+                    ("m", &["b", "a"], &["B"]),
+                    ("b", &[], &["B"]),
+                    ("a", &[], &["A"]),
+                ],
+                &["A", "B"],
+            ),
+            (
+                "moved here and replaced in one commit",
+                &[("b", &["a"], &["B", "-"]), ("a", &[], &["-", "A"])],
+                &["A"],
+            ),
+            (
+                "moved here by a commit that stores a file that names nothing",
+                &[("b", &["a"], &["?", "-"]), ("a", &[], &["-", "A"])],
+                &["A"],
+            ),
+            (
+                "moved here after it named nothing for a commit",
+                &[
+                    ("c", &["b"], &["B", "-"]),
+                    ("b", &["a"], &["-", "?"]),
+                    ("a", &[], &["-", "A"]),
+                ],
+                &["A"],
+            ),
+            (
+                "removed while a file that names nothing is here",
+                &[
+                    ("c", &["b"], &["?", "-"]),
+                    ("b", &["a"], &["?", "A"]),
+                    ("a", &[], &["-", "A"]),
+                ],
+                &["A"],
+            ),
+            (
+                "written while another stays",
+                &[("b", &["a"], &["B", "A"]), ("a", &[], &["-", "A"])],
+                &["B"],
+            ),
+            (
+                "written after another was removed",
+                &[
+                    ("c", &["b"], &["B", "-"]),
+                    ("b", &["a"], &["-", "-"]),
+                    ("a", &[], &["-", "A"]),
+                ],
+                &["B"],
+            ),
+            (
+                "another removed beside it later",
+                &[
+                    ("c", &["b"], &["B", "-"]),
+                    ("b", &["a"], &["B", "A"]),
+                    ("a", &[], &["-", "A"]),
+                ],
+                &["B"],
+            ),
+        ];
+        for (name, commits, first) in cases {
+            let found = first_versions(&listed(commits), &[0]);
+            assert!(
+                found.iter().map(String::as_str).eq(first.iter().copied()),
+                "{name}: {found:?}"
+            );
+        }
     }
 }

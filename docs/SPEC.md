@@ -52,7 +52,8 @@ the SOPS/age model with a signed team roster and a runtime injector, packaged as
 | Attacker with repo write access adds their own public key to the roster to be encrypted-to on next update | **Yes (v1 core feature)** | Roster is signed by a maintainer; unverified roster changes are rejected before any encryption. See §5. |
 | Removed developer decrypting **future** secrets | Yes | `bitfort rotate` re-encrypts without them. |
 | Attacker with repo write access overwriting `vault.enc` with **their own** values (e.g. `LD_PRELOAD`, `NODE_OPTIONS`) to attack whatever `run` starts | **Yes** | Every `enc_pubkey` is public, so anyone can encrypt a file the team decrypts. The payload is therefore **signed** inside the ciphertext, and every read verifies that signature against the verified roster and refuses a vault no member wrote (§4.4). |
-| Attacker with repo write access restoring an **older, validly-signed** `vault.enc` from history, to bring back a superseded value | Yes, for a vault whose history git holds, in a full git repository | A payload signed for an older `roster_version` is refused on every read, which covers the case that matters most: a vault predating a `member rm` cannot be replayed to hand back what the removed member knew. A vault restored from *within the same roster version* (an ordinary `set`, later changed) verifies, so git is the witness: a `vault.enc` that repeats a version that a later commit in HEAD's history replaced is refused (§4.4), at every path the project was committed at, so a commit that moves or renames the project folder, or replaces it with a submodule, does not start the vault's history again. Like anti-rollback, this needs the history; outside a repository or in a shallow clone it cannot run, and that is reported (§4.3). It does not see the same signed payload encrypted again by a holder of a decryption key, which makes a version no commit holds (§4.4, §7.2), nor a version that only ever existed on a branch HEAD's history does not hold (§4.4). A copy of `.bitfort/` committed in another folder is refused while git tracks both (§4.4). Rotating the underlying credential remains the real fix for a leaked value (§8). |
+| Attacker with repo write access replacing the **whole `.bitfort/`** with a project of their own, the members' public keys in its roster | Yes, where the first `config.toml` is in a full git history, or with the anchor pinned | Every signature in such a project is good, and nothing signs `config.toml`. Every command compares its trust anchor and project id with the first ones committed in HEAD's history, and with `BITFORT_ANCHOR` where that is set, which needs no history (§5.1). Without the pin it is not seen in a shallow clone, on a branch with unrelated history, after a history rewrite in a fresh clone, or as a new project in another folder (§5.1). |
+| Attacker with repo write access restoring an **older, validly-signed** `vault.enc` from history, to bring back a superseded value | Yes, for a vault whose history git holds, in a full git repository | A payload signed for an older `roster_version` is refused on every read, which covers the case that matters most: a vault predating a `member rm` cannot be replayed to hand back what the removed member knew. A vault restored from *within the same roster version* (an ordinary `set`, later changed) verifies, so git is the witness: a `vault.enc` that repeats a version that a later commit in HEAD's history replaced is refused (§4.4), at every path the project was committed at, so a commit that moves or renames the project folder, or replaces it with a submodule, does not start the vault's history again. Like anti-rollback, this needs the history; outside a repository or in a shallow clone it cannot run, and that is reported (§4.3). The same signed payload encrypted again by a holder of a decryption key, which makes a file no commit holds, is refused by a read that opens the vault; a read with no identity reports that it did not check for one (§4.4, §7.2). It does not see a version that only ever existed on a branch HEAD's history does not hold (§4.4). A copy of `.bitfort/` committed in another folder is refused while git tracks both (§4.4). Rotating the underlying credential remains the real fix for a leaked value (§8). |
 | Replaying a valid vault from another environment or another project | Yes | The signed payload carries `env` and `project_id`; both are checked on decrypt (§4.4). |
 | A secret removed with `bitfort unset` coming back through an ordinary merge, so a value withdrawn on one branch is live again | Partially | `resolve` merges three-way against the common ancestor, so an *accidental* merge no longer undoes a deletion (§4.5). All three inputs are index stages, never the conflict markers in the file, so nobody can hand the merge a chosen ancestor or force it onto a two-way path by writing `vault.enc`. What remains is that whoever can push chooses the *branch point*, and so the ancestor: a branch taken before a secret was first set makes their side read as **adding** it, which is an ordinary conflict-free merge, and a branch taken before the vault existed produces an add/add with no ancestor at all. Both are indistinguishable from a teammate legitimately adding that name. `resolve` therefore names every secret a merge adds, changes or removes, and warns whenever it has no ancestor. Closing it needs a monotonic vault version or deletion tombstones in the signed payload (§4.4). |
 | A **roster member** re-encrypting the vault to their own extra key, so someone with no seat can read every value | Partially | A signature says who wrote a file, not who can open it, so every read also checks that the ciphertext carries exactly as many recipient stanzas as the roster it was written for has members (§4.4). Only the size of the audience is checkable - a stanza does not name its recipient - and a member who can read the values can pass them on by other means; the check catches the file that quietly stays readable to an outsider. |
@@ -560,11 +561,32 @@ sibling file means a vault without one is not representable.
   older one makes the rotated vault no longer later than the older one for every commit that
   holds it, and the history then reads exactly as an honest one in which the older vault was put
   back, with the two versions swapped. Old values a member re-signs are not seen either, since a
-  member may write any values; and an older signed payload encrypted again by any holder of a
-  decryption key, a read-only agent included, since the new version is in no commit (§7.2). Anyone
+  member may write any values. Anyone
   can encrypt to the roster's public keys, so a non-member can also commit a new age file: every
   read refuses it as unsigned, and it makes the version before it look replaced until `rotate`
   re-signs that version.
+- **An older payload encrypted again is refused by a read that opens the vault.** Any holder of a
+  decryption key can make such a file, a read-only agent included (§7.2), and no commit holds it.
+  So a read that opens the vault also opens the committed versions with the same key, and takes
+  versions that hold the same signed payload (the same signed bytes, signing key and 64 signature
+  bytes) as one version, which the replay rules above then judge. The read has no early end:
+  whoever commits the replayed file chooses what is committed before it, so a vault of an older
+  roster does not stop it. Nor is a version skipped for the number of keys it is encrypted to: a
+  payload names only the version of its roster, and two branches can each sign a roster of one
+  version with other members, where a merge that keeps one leaves the other's vault in the
+  history. A version that the key does not open cannot be compared, so a member of the kept roster
+  alone does not see that case; a member of both does. The history cache keeps the hashes of the
+  encrypted files compared, their blob ids, which of them hold one payload, and the hash of the
+  public key that opened them. It never keeps a signature or a hash of a payload: with
+  either, whoever reads the git directory could test guesses of a secret.
+  A read with no identity, or with one that holds no seat, cannot compare payloads: `verify` and
+  `status` say so, and `verify --strict` still passes there (§5.5). For the same reason, once such
+  a file is committed and the version it displaced is restored, a check with no identity reads the
+  restored one as replaced until `rotate` re-signs it; the refusal gives both steps.
+  `written_at` has whole seconds, so a writer dates a vault after the one it read, by up to a
+  minute past its clock: otherwise `set` and `unset` in one second would sign one payload twice.
+  Two writes of the same values that start from different vaults in one second can still do so,
+  and `rotate` is the repair.
 - The file stays a plain `age` document, so `age -d -i <key> vault.enc` remains the break-glass
   path when BitFort itself refuses to open it. It needs an `age` that reads post-quantum keys:
   Go `age` 1.3.0 or later, or the `age` crate 0.13.0 or later.
@@ -683,7 +705,42 @@ update. BitFort signs the roster.
     compare layer - the words are injective over the anchor, so a word match is a hex match; the
     hex stays the source of truth. `bitfort anchor` prints both for publishing.
   - This one out-of-band comparison is the single unavoidable human trust step. Document it
-    prominently; do not pretend it is automatic.
+    prominently; do not pretend it is automatic. `BITFORT_ANCHOR` keeps its result (below).
+- **The history of `config.toml` is a witness for the anchor.** Nothing signs the file, and the
+  roster is checked against the anchor in it, so whoever can push could replace all of `.bitfort/`
+  with a project of their own, with the members' public keys in its roster, and pass every check.
+  Every path that verifies the roster therefore refuses a `config.toml` whose
+  `trust_anchor_fingerprint` or `project_id` is not the first one committed in HEAD's history. The
+  project id counts because the anchor names an identity, not a project: all of one person's
+  projects have the same one.
+  - *First*, not *any earlier one*: otherwise a replacement that was merged and then reverted would
+    refuse the real project for good. A commit that removes the file does not end its history. Two
+    lines of history that each began a project and were then merged have two first ones, and git
+    cannot tell which came first, so the project is refused until it is pinned.
+  - The file is read at the path the project is at, in its repository and in each that holds it as a
+    submodule, and at a path it was moved from: one that a parent held and the same commit removed.
+    That includes a file that names no project as git stores it, such as a link or a converted file.
+    A project whose own `config.toml` is stored so is therefore refused once a commit removes
+    another project of the repository, until it is pinned.
+    Other projects in the repository are not compared.
+  - It needs a full history. A cut one can hold a replacement as its first commit, so a shallow
+    clone is not judged; the anti-rollback guard reports it and `--strict` fails (§5.5).
+  - A replacement's vault still counts as a newer version in the vault's history (§4.4), so after a
+    revert the real vault is refused until `rotate`. Passing over a commit because its `config.toml`
+    names another project is not possible: the file is unsigned, so one put beside a rotated vault
+    would hide the rotation, and the old vault could be put back.
+  - Not seen: a branch with unrelated history; a rewritten history in a fresh clone; a new project in
+    another folder, below this one, or committed before or after a separate commit removed this one
+    or made its folder a link to the other, which is what a repository with several projects looks
+    like; a new project in a submodule in another folder, whose files the repository around it does
+    not hold.
+- **`BITFORT_ANCHOR` pins the anchor from outside the repository**: `<anchor>` or
+  `<anchor>/<project id>`. Every path that verifies the roster compares it, with or without git. A
+  pin that does not match, is empty or is malformed is a refusal; empty is one because a CI platform
+  gives an empty string for a variable that does not exist. `verify` reports whether it is set, and
+  `--strict` does not require it. A pin that matches is also the way out for a project that was
+  started again, but only when it names the project id: the anchor alone would also accept a later
+  swap for another project of the same identity. `run` does not remove it from the child: it is public.
 - Each environment has its own roster but shares the **same** `trust_anchor_fingerprint`; a new
   environment's roster v1 must be signed by an anchor-rooted maintainer.
 
@@ -755,7 +812,8 @@ unavailable in a shallow clone or outside a repository; the chain lives in `chai
   request, so it must see what `run` would refuse - on the diff that introduced it, not at
   deploy time. Only two cases are reported
   as *not checked* rather than failed: no usable local identity, and an identity that holds no
-  seat in this environment. A reviewer comparing the anchor on a fresh clone is in the first,
+  seat in this environment. Neither can see an older vault encrypted again (§4.4), and the vault
+  line says so (`"encrypted_again_checked": false` in `--json`). A reviewer comparing the anchor on a fresh clone is in the first,
   and so is a runner with no identity variables and no reachable OS keyring; there `status` and
   `verify` show the keyring error, not the advice to run `keygen`, because `keygen` stores into
   that keyring. So is a machine whose configured identity source does not load (a malformed key,
@@ -781,7 +839,7 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 | `bitfort identity new [--name <n>] [--force]` | Mint a fresh identity for a machine with no keyring (CI, containers) and print both secrets plus its invite blob (§7.1); never touches the keyring. Refuses a terminal without `--force`. `--json` prints one object with the keys `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY` and `invite`; that form is not an identity file. |
 | `bitfort import <path> [--env <name>] [--from dotenvx] [--delete-source]` | Migrate an existing `.env` (or dotenv-format file) into the vault. A file larger than 16 MiB stops it, so a link to a file that does not end (`/proc/self/pagemap` on Linux) cannot make it read forever; a pipe such as `<(command)` is read to its end. The adoption on-ramp; advises deleting the source `.env` (or deletes it with `--delete-source`). A value that starts with `encrypted:` stops it: that is a file dotenvx encrypted, and the value is ciphertext. `--from dotenvx` reads such a file through `dotenvx get --format json --strict --overload`, so it stores the values `dotenvx run` gives the app (decrypted, `${VAR}` expanded, `$(...)` run), through a pipe and never a file. dotenvx runs each `$(...)` as it reads the file, even without the key, so a `$(` on any line stops the import before dotenvx starts (a line that starts with `#` too: inside a double-quoted value that spans lines, dotenvx reads it as part of the value): `status` suggests this import for a file that a cloned repository chooses. Ciphertext is base64 and holds none. A command inside an encrypted value runs when dotenvx holds its key, and dotenvx reads `.env.keys` beside the file, so a `.env.keys` that git tracks stops the import too: it came with the repository, which then chose both the command and its key. Every repository whose work tree holds the file's folder is asked, from its top, where git uses that `.git` and never a bare repository planted below it; tracked files and their folders are compared with the key file and its folder by identity, not by name, because a file system that ignores case puts a committed `app/.env.keys`, or a superproject's file, into the folder `App` of the file or of a submodule. Where a `.git` exists above the file and git cannot answer (a repository that another user owns), the import stops too. The file is named by its real folder and its own name, and the `$(` check, the key-file check and dotenvx all read that path (dotenvx resolves `..` as text); dotenvx runs in an empty folder that `import` makes for it (mode 0700, in the temp folder, removed after), never in the file's folder: dotenvx 1.30 to 1.72 run a program or module from their working folder as they read a file (`node_modules/.bin/dotenvx-pro`, `dotenvx-ops`, `dotenvx-vlt`, `dotenvx-armor`, or `@dotenvx/dotenvx-pro`), and with a `DOTENV_PRIVATE_KEY*` variable set dotenvx also reads `.env.keys` from there. dotenvx before 1.55.0 puts the `-f` path into a shell command line, where a folder name can run a command, and dotenvx 1.55 asks a `dotenvx-ops` on `PATH` for the private key whatever the environment says, so `import` first asks `dotenvx --version` in that folder and stops on a version below 1.56.0 or one it cannot read. A file or a `.env.keys` that is a symbolic link stops the import: dotenvx would follow it on its own (one through `/proc/self/cwd` follows each process's working folder), and resolving the file here would move the key file to wherever the link points. A path that has a comma, ends in white space or is not UTF-8 stops it as well, because dotenvx 2.x splits `-f` at commas and trims each piece, and so would read files that no check read; and dotenvx does not get `DOTENV_CONVENTION` or `DOTENV_CONFIG_CONVENTION`, which make dotenvx 2.x also read `.env.local` and the like. A key file that git does not track may still not be the user's: a tool such as a package manager can write one, and the repository decides what git ignores, so nothing in git tells the two apart. So `import` shows the key file's path and asks whether it is the user's before dotenvx starts; off a terminal it needs `--yes`. A failed `dotenvx` run or a value still encrypted stops it, and the `dotenvx` child does not get the identity variables. dotenvx 2.x reads an `op://` value from the user's 1Password (`op read`) and a `bw://` value from Bitwarden (`bw get`), so a value a repository wrote would copy one of the user's secrets into the vault: dotenvx gets `DOTENVX_NO_1PASSWORD` and `DOTENVX_NO_BITWARDEN` set to `true`, which leave such a value as text (dotenvx 1.x reads neither), and such a value stops the import. dotenvx 2.x also finds a private key by the public key a file names, in the user's OS keychain, 1Password, Bitwarden or dotenvx Armor; such a key serves every folder and the public key is public, so a repository could ship a file encrypted to it with a `$(...)` in a value, and no question would come. dotenvx 1.56 to 1.72 kept keys in dotenvx Ops, through a `dotenvx-ops`, `dotenvx-vlt` or `dotenvx-armor` program. dotenvx gets `DOTENVX_NO_NATIVE`, `DOTENVX_NO_ARMOR`, `DOTENVX_NO_OPS`, `DOTENVX_NO_VLT` and `DOTENVX_OPS_OFF` set to `true` too, which with the two above turn every store off: only the `.env.keys` beside the file, asked about as above, or a `DOTENV_PRIVATE_KEY*` variable the user sets, decrypts. When dotenvx fails with no `.env.keys` there, the error says to set that variable. Both forms skip `DOTENV_PUBLIC_KEY*`, dotenvx's public key, and stop on a `DOTENV_PRIVATE_KEY*` name, which means the file is `.env.keys`. |
 | `bitfort anchor [--share]` | Print the trust anchor (hex + 6-word phrase) to publish out-of-band; `--share` emits a plain paste block. |
-| `bitfort verify [--strict]` | Verify roster: signature chain, anti-rollback vs git history, anchor pin, env match. Exits non-zero on any hard failure; `--strict` also fails when protection is best-effort (e.g. outside a git repo), for CI. |
+| `bitfort verify [--strict]` | Verify roster: signature chain, anti-rollback vs git history, anchor vs git history and `BITFORT_ANCHOR`, env match. Exits non-zero on any hard failure; `--strict` also fails when protection is best-effort (e.g. outside a git repo), for CI. |
 | `bitfort set KEY[=VALUE]` | Add/update a secret. With the value omitted it is read without echo from the terminal (no shell history leak), or from stdin when stdin is not a terminal - `printf %s "$SECRET" \| bitfort set KEY`, the headless path, one trailing newline stripped. Re-encrypts. Overwriting an existing key confirms first (skip with `-y`). |
 | `bitfort unset KEY` | Remove a secret. Re-encrypts. Confirms first (skip with `-y`). |
 | `bitfort get KEY` | Decrypt and print one value (guarded; warns it exposes plaintext). |
@@ -1145,8 +1203,9 @@ roster's public keys, and it cannot sign. It can still put back an older vault t
 signed under the current roster version. Git history refuses that file when a commit
 holds that version (§2, the older validly-signed `vault.enc` row), but the agent holds a
 decryption key: it can decrypt that vault and encrypt the same signed payload again, which
-makes a version that no commit holds, and no reader detects it; a read-only key does not close
-that gap. An agent added with `--read-write` is a member that writes, as any other: each vault
+makes a file that no commit holds. Every reader that opens the vault refuses that file too, since
+it compares the signed payloads in the history (§4.4). A check with no identity cannot, so a CI
+gate that must see it needs an identity that opens the vault. An agent added with `--read-write` is a member that writes, as any other: each vault
 revision it writes carries its signature, and a reader resolves the author from the roster
 (§4.4). The roster records no read-only role; read-only is which keys the holder has, so the
 roster format does not change.

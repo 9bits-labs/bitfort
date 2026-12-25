@@ -19,6 +19,40 @@ Run `bitfort verify` for the specific reason. The usual causes:
   [A membership change met another change](#a-membership-change-met-another-change).
 - **The anchor does not match.** Roster version 1 must be signed by the identity pinned in
   `config.toml`. Compare `bitfort anchor` against the value your team published.
+- **`config.toml` names another project.** See
+  [Another project is in place of yours](#another-project-is-in-place-of-yours).
+
+## Another project is in place of yours
+
+`config.toml names another project than the first one committed in this history` means that the
+trust anchor or the project id in `config.toml` changed after the project was first committed. The
+message prints the first values and the current ones. Someone who can push can replace the whole
+`.bitfort` folder with a project of their own, so every command refuses.
+
+If your team did not start the project again, find the commit that changed the file, and revert it:
+
+```bash
+git log --full-history -- .bitfort/config.toml
+git revert <commit>
+```
+
+To revert a merge commit, add `-m 1`. If a commit removed `.bitfort` and a later one added the other
+project, revert both. Commands then say that the vault repeats an older version, because the other
+project's vault was committed after it. Do not restore the vault that this message names: it belongs
+to the other project. A maintainer runs `bitfort rotate`, checks the values, and
+commits.
+
+If your team did start the project again, or two branches each ran `bitfort init` before they were
+merged, confirm the new values with a maintainer, outside the repository. Then set the pin on each
+machine and in CI:
+
+```bash
+export BITFORT_ANCHOR=<trust anchor>/<project id>
+```
+
+`BITFORT_ANCHOR pins ...` in a message means that the pin does not match the `.bitfort` here. Either
+someone replaced the folder, or the pin is for another project or out of date. `BITFORT_ANCHOR is
+set but empty` in CI usually means that the variable the workflow reads does not exist.
 
 ## The vault is refused after a member change
 
@@ -63,6 +97,13 @@ copy of it committed later repeats a version the merge replaced. This is what yo
 someone merged a copy of a new vault with `git merge -s ours` before the change itself reached
 the branch: the new vault is then refused too. Run `git log -- .bitfort/environments/<env>/vault.enc`
 to find the merge, check the values, then run `bitfort rotate` and commit.
+
+If the message says `repeats an older version, encrypted again`, someone who can open the vault
+decrypted an older one and encrypted it again. The file is new, but a member signed its contents
+before a later commit replaced them. Find out who committed the file. Run the command that the
+message gives to restore the newer vault, then `bitfort rotate`, and commit. Without
+`bitfort rotate`, `verify` in a CI job with no identity still fails, because it cannot see that
+the file in the history is the older one.
 
 If you want the older values, re-sign them, then commit:
 

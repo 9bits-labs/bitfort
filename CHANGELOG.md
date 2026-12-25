@@ -4,6 +4,35 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## 0.3.0 - 2026-12-25
+
+- A `.bitfort` replaced by another project is refused. Someone who could push and had no key could
+  delete `.bitfort`, run `init` with a key of their own, add your CI identity from the public keys
+  in `keys.json`, and set their own values. After a merge, `run` gave those values and
+  `verify --strict` passed. Every command that reads the roster now compares the trust anchor and
+  the project id in `config.toml` with the first ones committed in the Git history. After you take
+  such a change out with `git revert`, the vault check says that the vault repeats an older version:
+  a maintainer checks the values and runs `bitfort rotate`.
+- `BITFORT_ANCHOR` pins the trust anchor from outside the repository, also in a shallow clone.
+  Set it to the anchor, or to `<trust anchor>/<project id>`, and every command that reads the
+  roster refuses a project that does not match. An empty value is an error. `verify` prints
+  whether the pin is set, and `verify --json` has `anchor_pinned`.
+- A project that your team started again in the same folder is refused too, and so is one that two
+  branches each started before they were merged. Set `BITFORT_ANCHOR` to the
+  `<trust anchor>/<project id>` you want, on each machine and in CI.
+- An older vault that someone decrypted and encrypted again is now refused. Anyone who can open the
+  vault, a read-only agent included, could take an older `vault.enc` from the history, encrypt the
+  same signed contents to the same members, and commit the result: `run` and `get` gave the older
+  values, and `verify --strict` passed. A command that opens the vault now also opens the earlier
+  vaults in the Git history, and refuses one whose signed contents a later commit replaced. The
+  first read after a vault changes opens the earlier vaults once. Later reads use what it kept in
+  the git directory: hashes of the encrypted files, never of their contents.
+- `verify` and `status` say when no identity opened the vault that they did not check for such a
+  file, and `--json` gives `"encrypted_again_checked": false`. `verify --strict` still passes there.
+  In `--json`, a vault refused as an older one has a new field, `"encrypted_again"`.
+- A vault is dated at least one second after the vault it was changed from, so two changes in one
+  second do not get the same signature.
+
 ## 0.2.3 - 2026-12-21
 
 - `verify` gives the way out for a `keys.json` with Git conflict markers, as the other commands

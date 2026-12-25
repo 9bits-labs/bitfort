@@ -155,14 +155,16 @@ impl Signature {
         let Ok(vk) = verifying_key(&self.sign_pubkey) else {
             return false;
         };
-        let Ok(raw) = B64.decode(&self.signature) else {
+        let Some(bytes) = self.bytes() else {
             return false;
         };
-        let Ok(arr) = <[u8; 64]>::try_from(raw.as_slice()) else {
-            return false;
-        };
-        vk.verify_strict(signing_bytes, &ed25519_dalek::Signature::from_bytes(&arr))
+        vk.verify_strict(signing_bytes, &ed25519_dalek::Signature::from_bytes(&bytes))
             .is_ok()
+    }
+
+    /// The signature itself, decoded. `None` when it is not 64 bytes of base64.
+    pub(crate) fn bytes(&self) -> Option<[u8; 64]> {
+        B64.decode(&self.signature).ok()?.try_into().ok()
     }
 }
 

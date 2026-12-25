@@ -18,15 +18,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::config::ProjectKey;
 use crate::error::{Error, Result};
 use crate::git::{self, Held, Revision, Written};
-use crate::identity::B64;
+use crate::identity::{DecryptionKey, B64};
+use crate::vault::VaultFile;
 
 /// Changed whenever what a saved walk means changes, so a file from another build is not read
 /// as this one's.
@@ -51,10 +53,16 @@ struct Saved {
     /// content, so the kept bytes are the blob.
     blobs: BTreeMap<String, String>,
     /// The history of each vault read so far, at the paths it was last read at. Not `vaults`,
-    /// which kept one path each up to 0.2.1: a build reads only the listings it wrote, and
-    /// keeps the walk of the signed files from either.
+    /// which kept one path each up to 0.2.1, nor `vault_listings`, which kept no
+    /// [`Vault::files`] up to 0.2.3: a build reads only the listings it wrote, and keeps the walk
+    /// of the signed files from any of them.
     #[serde(default)]
-    vault_listings: Vec<Vault>,
+    vault_histories: Vec<Vault>,
+    /// The first projects of each `config.toml` read so far, at the paths it was last read at. Not
+    /// `first_projects`, which was kept by a rule that missed some moves: a build reads only what
+    /// its own rule found.
+    #[serde(default)]
+    began_as: Vec<FirstProjects>,
 }
 
 impl Saved {
@@ -65,7 +73,8 @@ impl Saved {
             grafts: grafts.to_string(),
             signed: None,
             blobs: BTreeMap::new(),
-            vault_listings: Vec::new(),
+            vault_histories: Vec::new(),
+            began_as: Vec::new(),
         }
     }
 }
@@ -88,10 +97,81 @@ struct Vault {
     paths: Vec<Vec<u8>>,
     head: String,
     revisions: Vec<KeptRevision>,
+    /// Each file the revisions hold: its version in hex, and its blob id.
+    files: Vec<(String, String)>,
+    compared: Option<Compared>,
+}
+
+/// Which files one key found to hold the same signed payload. Only hashes of the encrypted files
+/// are kept, never one of a payload or a signature: with either, whoever reads the git directory
+/// could test guesses of a secret.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Compared {
+    /// The SHA-256 of the public half of the key: another key can open other files.
+    key: String,
+    /// The version of every file compared, in hex.
+    files: BTreeSet<String>,
+    /// The versions among them that hold one payload, for each payload in more than one file.
+    same: Vec<Vec<String>>,
+}
+
+/// One vault's history: its commits, and the blob id of each version they hold.
+pub(crate) struct VaultListing {
+    pub revisions: Vec<Revision<[u8; 32]>>,
+    pub files: HashMap<[u8; 32], String>,
+}
+
+impl VaultListing {
+    /// [`git::path_history`] at `rel_paths` from `from`, each file read as a vault version.
+    pub(crate) fn read(repo_dir: &Path, rel_paths: &[Vec<u8>], from: &[String]) -> Result<Self> {
+        let mut files = HashMap::new();
+        let revisions = git::path_history(repo_dir, rel_paths, from, |id, blob| {
+            let version = crate::vault::version(blob)?;
+            files.insert(version, id.to_string());
+            Some(version)
+        })?;
+        Ok(Self { revisions, files })
+    }
+
+    /// The revisions, with one name for every version that holds the same signed payload: that of
+    /// `current` for its payload, so [`git::replaced_by`] reads a payload encrypted again as the
+    /// version it repeats. `same` is what [`Histories::same_payloads`] found.
+    pub(crate) fn united(
+        &self,
+        same: &[Vec<[u8; 32]>],
+        current: &[u8; 32],
+    ) -> Vec<Revision<[u8; 32]>> {
+        let names: HashMap<&[u8; 32], &[u8; 32]> = same
+            .iter()
+            .flat_map(|group| {
+                let name = group.iter().find(|v| *v == current).unwrap_or(&group[0]);
+                group.iter().map(move |version| (version, name))
+            })
+            .collect();
+        let mut revisions = self.revisions.clone();
+        for held in revisions.iter_mut().flat_map(|r| &mut r.held) {
+            if let Held::Version(version) = held {
+                if let Some(name) = names.get(version) {
+                    *version = **name;
+                }
+            }
+        }
+        revisions
+    }
 }
 
 /// A revision as it is kept: commit, parents, and what it holds at each path, a version in hex.
 type KeptRevision = (String, Vec<String>, Vec<Held<String>>);
+
+/// The projects that [`Histories::first_projects`] found: those a `config.toml` named first in the
+/// history of `head`, read at `paths`, of which `own` are the places of that file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FirstProjects {
+    head: String,
+    paths: Vec<Vec<u8>>,
+    own: Vec<usize>,
+    first: BTreeSet<ProjectKey>,
+}
 
 /// Where one repository keeps what its walks found, and the inputs besides the tips that decide
 /// what a walk finds.
@@ -322,46 +402,41 @@ impl Histories {
         repo_dir: &Path,
         head: &str,
         rel_paths: &[Vec<u8>],
-    ) -> Result<Vec<Revision<[u8; 32]>>> {
+    ) -> Result<VaultListing> {
         let kept = self.with(repo_dir, |kept| {
-            kept.saved
-                .vault_listings
+            let vault = kept
+                .saved
+                .vault_histories
                 .iter()
-                .find(|vault| vault.paths == rel_paths)
-                .cloned()
+                .find(|vault| vault.paths == rel_paths)?;
+            Some((vault.head.clone(), decode_listing(vault)?))
         });
         // A failure to tell whether a file changed is read as a change: the history is read
         // again.
-        let reusable = kept.filter(|kept| {
-            kept.head == head
-                || unchanged_since(repo_dir, &kept.head, head, rel_paths).unwrap_or(false)
+        let reusable = kept.filter(|(kept_head, _)| {
+            kept_head == head
+                || unchanged_since(repo_dir, kept_head, head, rel_paths).unwrap_or(false)
         });
-        if let Some(kept) = reusable {
-            if let Some(history) = decode_revisions(&kept.revisions) {
-                if kept.head != head {
-                    // Only the entry read: another thread may have kept one for another HEAD since.
-                    self.with(repo_dir, |record| {
-                        for vault in &mut record.saved.vault_listings {
-                            if vault.paths == rel_paths && vault.head == kept.head {
-                                vault.head = head.to_string();
-                                record.changed = true;
-                            }
+        if let Some((kept_head, listing)) = reusable {
+            if kept_head != head {
+                // Only the entry read: another thread may have kept one for another HEAD since.
+                self.with(repo_dir, |record| {
+                    for vault in &mut record.saved.vault_histories {
+                        if vault.paths == rel_paths && vault.head == kept_head {
+                            vault.head = head.to_string();
+                            record.changed = true;
                         }
-                    });
-                }
-                return Ok(history);
+                    }
+                });
             }
+            return Ok(listing);
         }
-        let history = git::path_history(
-            repo_dir,
-            rel_paths,
-            &[head.to_string()],
-            crate::vault::version,
-        )?;
-        let vault = Vault {
+        let listing = VaultListing::read(repo_dir, rel_paths, &[head.to_string()])?;
+        let mut vault = Vault {
             paths: rel_paths.to_vec(),
             head: head.to_string(),
-            revisions: history
+            revisions: listing
+                .revisions
                 .iter()
                 .map(|revision| {
                     let held = revision
@@ -376,16 +451,140 @@ impl Histories {
                     (revision.commit.clone(), revision.parents.clone(), held)
                 })
                 .collect(),
+            files: listing
+                .files
+                .iter()
+                .map(|(version, blob)| (hex::encode(version), blob.clone()))
+                .collect(),
+            compared: None,
         };
         // One listing per vault, named by its own path: one read at fewer paths is out of date.
+        // What was compared stays true of the files, whatever history holds them.
         self.with(repo_dir, |kept| {
-            kept.saved
-                .vault_listings
-                .retain(|other| other.paths.first() != rel_paths.first());
-            kept.saved.vault_listings.push(vault);
+            let vaults = &mut kept.saved.vault_histories;
+            if let Some(at) = vaults
+                .iter()
+                .position(|other| other.paths.first() == rel_paths.first())
+            {
+                vault.compared = vaults.swap_remove(at).compared;
+            }
+            vaults.push(vault);
             kept.changed = true;
         });
-        Ok(history)
+        Ok(listing)
+    }
+
+    /// The versions in `listing`, the history of the vault at `rel_path`, and `current` among
+    /// them, that hold the same signed payload, in one group for each payload that more than one
+    /// file holds. Whoever can open a vault can encrypt its payload again, and only the payload
+    /// shows that the new file repeats an older one (docs/SPEC.md §4.4).
+    ///
+    /// Every version is opened, whatever roster it was written for: a pusher chooses what is
+    /// committed between it and `current`, and two branches can each sign a roster of the same
+    /// version with other members, so neither the order of the commits nor the number of keys a
+    /// file is encrypted to rules one out. The files compared last are kept, so nothing is opened
+    /// again until a new one appears.
+    pub(crate) fn same_payloads(
+        &self,
+        repo_dir: &Path,
+        rel_path: &[u8],
+        listing: &VaultListing,
+        current: &VaultFile,
+        key: &DecryptionKey,
+    ) -> Result<Vec<Vec<[u8; 32]>>> {
+        let key_id = hex::encode(Sha256::digest(key.enc_pubkey()));
+        let files = || {
+            listing
+                .files
+                .keys()
+                .chain([&current.version])
+                .map(hex::encode)
+        };
+        let of_vault = |vault: &&mut Vault| vault.paths.first().is_some_and(|p| p == rel_path);
+        let kept = self.with(repo_dir, |kept| {
+            let vault = kept.saved.vault_histories.iter_mut().find(of_vault)?;
+            let compared = vault.compared.as_ref()?;
+            (compared.key == key_id && files().all(|file| compared.files.contains(&file)))
+                .then(|| decode_groups(&compared.same))?
+        });
+        if let Some(same) = kept {
+            return Ok(same);
+        }
+
+        let others: Vec<String> = listing
+            .files
+            .iter()
+            .filter(|(version, _)| **version != current.version)
+            .map(|(_, blob)| blob.clone())
+            .collect();
+        let mut by_payload = BTreeMap::from([(current.payload, vec![current.version])]);
+        for (version, payload) in payload_ids(repo_dir, &others, key)? {
+            by_payload.entry(payload).or_default().push(version);
+        }
+        let same: Vec<Vec<[u8; 32]>> = by_payload
+            .into_values()
+            .filter(|versions| versions.len() > 1)
+            .collect();
+        let compared = Compared {
+            key: key_id,
+            files: files().collect(),
+            same: same
+                .iter()
+                .map(|versions| versions.iter().map(hex::encode).collect())
+                .collect(),
+        };
+        self.with(repo_dir, |kept| {
+            if let Some(vault) = kept.saved.vault_histories.iter_mut().find(of_vault) {
+                vault.compared = Some(compared);
+                kept.changed = true;
+            }
+        });
+        Ok(same)
+    }
+
+    /// The projects a `config.toml` named first ([`git::first_versions`]) in the history of `head`,
+    /// read at `paths`, of which `own` are the places of that file. Kept as [`Self::vault_history`]
+    /// keeps a listing, and read again under the same rule.
+    pub(crate) fn first_projects(
+        &self,
+        repo_dir: &Path,
+        head: &str,
+        paths: Vec<Vec<u8>>,
+        own: Vec<usize>,
+    ) -> Result<BTreeSet<ProjectKey>> {
+        let kept = self.with(repo_dir, |kept| {
+            kept.saved
+                .began_as
+                .iter()
+                .find(|kept| kept.paths == paths && kept.own == own)
+                .cloned()
+        });
+        let first = match kept {
+            Some(kept) if kept.head == head => return Ok(kept.first),
+            Some(kept) if unchanged_since(repo_dir, &kept.head, head, &paths).unwrap_or(false) => {
+                kept.first
+            }
+            _ => git::first_versions(
+                &git::path_history(repo_dir, &paths, &[head.to_string()], |_, config| {
+                    ProjectKey::from_committed(config)
+                })?,
+                &own,
+            ),
+        };
+        // One entry per file, named by its own path: one read at other paths is out of date.
+        self.with(repo_dir, |kept| {
+            kept.saved
+                .began_as
+                .retain(|other| other.paths.first() != paths.first());
+            kept.saved.began_as.push(FirstProjects {
+                head: head.to_string(),
+                paths,
+                own,
+                first: first.clone(),
+            });
+            kept.changed = true;
+        });
+        Ok(first)
     }
 
     /// The paths the history of the vault at `rel_path` was last read at, `rel_path` first:
@@ -394,12 +593,60 @@ impl Histories {
     pub(crate) fn vault_paths(&self, repo_dir: &Path, rel_path: &[u8]) -> Option<Vec<Vec<u8>>> {
         self.with(repo_dir, |kept| {
             kept.saved
-                .vault_listings
+                .vault_histories
                 .iter()
                 .find(|vault| vault.paths.first().map(Vec::as_slice) == Some(rel_path))
                 .map(|vault| vault.paths.clone())
         })
     }
+}
+
+/// The version and the [`crate::vault::payload_id`] of each vault in `ids`, blob ids, that `key`
+/// opens. Opening a file costs far more than reading it, so git's one listing feeds a thread for
+/// each processor, through a queue that holds a few files at a time.
+fn payload_ids(
+    repo_dir: &Path,
+    ids: &[String],
+    key: &DecryptionKey,
+) -> Result<Vec<([u8; 32], [u8; 32])>> {
+    let threads = git::processors().min(ids.len());
+    let (send, receive) = mpsc::sync_channel::<Vec<u8>>(threads);
+    // Owned by the threads alone: when none is left, a send fails instead of waiting for room.
+    let receive = Arc::new(Mutex::new(receive));
+    std::thread::scope(|scope| {
+        let openers: Vec<_> = (0..threads)
+            .map(|_| {
+                let receive = Arc::clone(&receive);
+                scope.spawn(move || {
+                    let next = || {
+                        let queue = receive.lock().unwrap_or_else(PoisonError::into_inner);
+                        queue.recv().ok()
+                    };
+                    std::iter::from_fn(next)
+                        .filter_map(|blob| {
+                            let payload = crate::vault::payload_id(&blob, key)?;
+                            Some((crate::vault::version(&blob)?, payload))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        drop(receive);
+        let read = git::each_file(repo_dir, ids, |_, blob| {
+            // Fails only when every thread panicked, which the joins below report.
+            let _ = send.send(blob);
+        });
+        drop(send);
+        let opened = openers
+            .into_iter()
+            .flat_map(|opener| {
+                opener
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect();
+        read.map(|()| opened)
+    })
 }
 
 /// The files of `written` at paths `keep` accepts.
@@ -466,8 +713,26 @@ fn unchanged_since(repo_dir: &Path, old: &str, new: &str, rel_paths: &[Vec<u8>])
     )
 }
 
-fn decode_revisions(revisions: &[KeptRevision]) -> Option<Vec<Revision<[u8; 32]>>> {
-    revisions
+fn decode_version(version: &str) -> Option<[u8; 32]> {
+    hex::decode(version).ok()?.try_into().ok()
+}
+
+fn decode_groups(groups: &[Vec<String>]) -> Option<Vec<Vec<[u8; 32]>>> {
+    groups
+        .iter()
+        .filter(|group| !group.is_empty())
+        .map(|group| group.iter().map(|v| decode_version(v)).collect())
+        .collect()
+}
+
+fn decode_listing(vault: &Vault) -> Option<VaultListing> {
+    let files = vault
+        .files
+        .iter()
+        .map(|(version, blob)| Some((decode_version(version)?, blob.clone())))
+        .collect::<Option<_>>()?;
+    let revisions = vault
+        .revisions
         .iter()
         .map(|(commit, parents, held)| {
             let held = held
@@ -476,9 +741,7 @@ fn decode_revisions(revisions: &[KeptRevision]) -> Option<Vec<Revision<[u8; 32]>
                     Some(match held {
                         Held::Absent => Held::Absent,
                         Held::Other => Held::Other,
-                        Held::Version(version) => {
-                            Held::Version(hex::decode(version).ok()?.try_into().ok()?)
-                        }
+                        Held::Version(version) => Held::Version(decode_version(version)?),
                     })
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -488,12 +751,14 @@ fn decode_revisions(revisions: &[KeptRevision]) -> Option<Vec<Revision<[u8; 32]>
                 held,
             })
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    Some(VaultListing { revisions, files })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Chain, Identity, Member, Role, Roster, Vault};
     use proptest::prelude::*;
     use std::collections::BTreeSet;
     use std::io::Write as _;
@@ -655,7 +920,7 @@ mod tests {
 
     /// The listing [`git::path_history`] gives for HEAD, as a set, each file as its bytes.
     fn vault_listing(repo: &Path) -> BTreeSet<(String, Vec<String>, Option<Vec<u8>>)> {
-        git::path_history(repo, &[VAULT.into()], &["HEAD".to_string()], |blob| {
+        git::path_history(repo, &[VAULT.into()], &["HEAD".to_string()], |_, blob| {
             Some(blob.to_vec())
         })
         .unwrap()
@@ -739,7 +1004,7 @@ mod tests {
                     continue;
                 }
                 let listing = |head: &str| {
-                    git::path_history(repo, &paths, &[head.to_string()], |b| Some(b.to_vec()))
+                    git::path_history(repo, &paths, &[head.to_string()], |_, b| Some(b.to_vec()))
                         .unwrap()
                 };
                 let (before, after) = (listing(old), listing(new));
@@ -826,7 +1091,7 @@ mod tests {
         histories.flush();
         let saved = Store::open(repo).unwrap().load();
         assert!(saved.signed.is_some());
-        assert_eq!(saved.vault_listings.len(), 1);
+        assert_eq!(saved.vault_histories.len(), 1);
     }
 
     /// A record that 0.2.1 wrote, whose `vaults` kept one path each, still serves its walk of
@@ -840,7 +1105,133 @@ mod tests {
         let saved: Saved = serde_json::from_str(&record).unwrap();
         assert_eq!(saved.format, FORMAT);
         assert_eq!(saved.blobs.len(), 1);
-        assert!(saved.vault_listings.is_empty());
+        assert!(saved.vault_histories.is_empty());
+    }
+
+    /// [`Histories::same_payloads`] opens only files it did not compare before, keeps what it
+    /// found in the git directory for the key that opened them, and keeps no hash of a payload
+    /// there.
+    #[test]
+    fn payloads_are_compared_once_for_each_key() {
+        let (alice, bob) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let member = |id: &Identity, name: &str| Member {
+            name: name.into(),
+            enc_pubkey: id.enc_pubkey(),
+            sign_pubkey: id.sign_pubkey(),
+            role: Role::Maintainer,
+            added_by: "test".into(),
+            added_at: "2026-10-29T00:00:00Z".into(),
+        };
+        let both = Roster::new_v1("p", "dev", vec![member(&alice, "a"), member(&bob, "b")]);
+        let one = Roster::new_v1("p", "dev", vec![member(&alice, "a")]);
+        // Vaults that hold the same values under one signature: made in one second. A payload
+        // names only the version of its roster, so rosters with other members give one payload.
+        let (current, repeated) = loop {
+            let [a, b] = [&both, &one].map(|roster| {
+                let armored = Vault::new("dev").encrypt(roster, &alice).unwrap();
+                Vault::decrypt(&armored, &alice, roster, &Chain::new(), "dev")
+                    .map(|vault| (armored, vault.file().unwrap()))
+                    .unwrap()
+            });
+            if a.1.payload == b.1.payload {
+                break (a.1, b.0);
+            }
+        };
+        let mut other = Vault::new("dev");
+        other.set("A", "other").unwrap();
+        let versions = [repeated, other.encrypt(&both, &alice).unwrap()];
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        run_git(repo, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(repo.join(VAULT).parent().unwrap()).unwrap();
+        for version in &versions {
+            std::fs::write(repo.join(VAULT), version).unwrap();
+            run_git(repo, &["add", "-A"]);
+            run_git(
+                repo,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "c",
+                ],
+            );
+        }
+        let head = run_git(repo, &["rev-parse", "HEAD"]).trim().to_string();
+        let compare = |listing: &VaultListing, key: &Identity| {
+            let histories = Histories::default();
+            let same =
+                histories.same_payloads(repo, VAULT.as_bytes(), listing, &current, key.as_ref());
+            histories.flush();
+            same
+        };
+        let histories = Histories::default();
+        let mut listing = histories
+            .vault_history(repo, &head, &[VAULT.into()])
+            .unwrap();
+        histories.flush();
+        let repeated = crate::vault::version(versions[0].as_bytes()).unwrap();
+        let same = vec![vec![current.version, repeated]];
+        assert_eq!(compare(&listing, &alice).unwrap(), same);
+
+        // A later process with the same key opens no file again: git has no such blobs. Another
+        // key opens them.
+        for blob in listing.files.values_mut() {
+            *blob = "0".repeat(40);
+        }
+        assert_eq!(compare(&listing, &alice).unwrap(), same);
+        assert!(compare(&listing, &bob).is_err());
+
+        let record = std::fs::read_to_string(repo.join(".git/bitfort/history")).unwrap();
+        assert!(record.contains(&hex::encode(current.version)));
+        assert!(!record.contains(&hex::encode(current.payload)));
+    }
+
+    /// What was compared is kept when the history is read again for a new commit.
+    #[test]
+    fn a_new_commit_keeps_what_was_compared() {
+        let spec = |vault| Spec {
+            first: 0,
+            second: None,
+            files: [vault, 8, 8, 8],
+            time: 0,
+        };
+        let (dir, ids) = build(&[spec(9), spec(10)]);
+        let (repo, paths) = (dir.path(), [VAULT.into()]);
+        let histories = Histories::default();
+        histories.vault_history(repo, &ids[0], &paths).unwrap();
+        histories.with(repo, |kept| {
+            kept.saved.vault_histories[0].compared = Some(Compared {
+                key: "k".into(),
+                files: BTreeSet::new(),
+                same: Vec::new(),
+            });
+        });
+        histories.vault_history(repo, &ids[1], &paths).unwrap();
+        histories.with(repo, |kept| {
+            let [vault] = &kept.saved.vault_histories[..] else {
+                panic!("one listing for one vault");
+            };
+            assert_eq!(vault.head, ids[1]);
+            assert_eq!(vault.compared.as_ref().unwrap().key, "k");
+        });
+    }
+
+    /// `first_projects` was kept by a rule that did not follow a move to a `config.toml` that names
+    /// no project, so what it holds is not read.
+    #[test]
+    fn first_projects_kept_by_the_earlier_rule_are_not_used() {
+        let record = r#"{"format":1,"shallow":"","grafts":"","signed":null,"blobs":{"id":"Yg=="},
+            "first_projects":[{"head":"h","paths":[[97]],"own":[0],"first":[]}]}"#;
+        let saved: Saved = serde_json::from_str(record).unwrap();
+        assert_eq!(saved.format, FORMAT);
+        assert_eq!(saved.blobs.len(), 1);
+        assert!(saved.began_as.is_empty());
     }
 
     #[test]
@@ -858,8 +1249,9 @@ mod tests {
         let repo = dir.path();
         let (kept_under, elsewhere) = (&ids[1], &ids[2]);
         point(repo, elsewhere, elsewhere);
-        let listing = |history: Vec<Revision<[u8; 32]>>| {
+        let listing = |history: VaultListing| {
             history
+                .revisions
                 .into_iter()
                 .map(|revision| revision.commit)
                 .collect::<BTreeSet<_>>()
@@ -867,13 +1259,8 @@ mod tests {
         let kept = Histories::default()
             .vault_history(repo, kept_under, &[VAULT.into()])
             .unwrap();
-        let own = git::path_history(
-            repo,
-            &[VAULT.into()],
-            std::slice::from_ref(kept_under),
-            crate::vault::version,
-        )
-        .unwrap();
+        let own =
+            VaultListing::read(repo, &[VAULT.into()], std::slice::from_ref(kept_under)).unwrap();
         assert_eq!(listing(kept), listing(own));
     }
 

@@ -11,13 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use crate::chain::Chain;
-use crate::config::Config;
+use crate::config::{AnchorPin, Config, ProjectKey, ENV_ANCHOR};
 use crate::dotenv;
 use crate::error::{Error, Result};
 use crate::git;
+use crate::history::VaultListing;
 use crate::identity::{DecryptionKey, Identity};
 use crate::roster::Roster;
-use crate::vault::Vault;
+use crate::vault::{Vault, VaultFile};
 
 /// Whether Git could serve as the anti-rollback witness for a verification, and with what
 /// ceiling. Verification itself never degrades - the chain is read from the working tree -
@@ -124,6 +125,9 @@ pub struct Verified {
     pub roster: Roster,
     pub chain: Chain,
     pub guard: RollbackGuard,
+    /// Whether [`ENV_ANCHOR`] pins the project from outside the repository. It matched, or there
+    /// would be no `Verified`.
+    pub anchor_pinned: bool,
     /// The vault's path relative to the git root, for reading its history (see
     /// [`Project::history_rel`]). `None` outside a repository.
     pub(crate) own_vault: Option<String>,
@@ -144,6 +148,15 @@ pub(crate) struct VaultHistory {
     repo: PathBuf,
     head: String,
     paths: Vec<Vec<u8>>,
+}
+
+/// An older version of a vault put back: what replaced it, and how it was put back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replay {
+    pub by: git::Replacement,
+    /// The file is new, and the signed payload in it is the older version's: someone who can open
+    /// the vault decrypted that version and encrypted it again. Only a read with a key sees it.
+    pub encrypted_again: bool,
 }
 
 /// The `.bitfort` directory name, found by walking up from the working directory.
@@ -496,7 +509,7 @@ fn relativize_under_root(root: &Path, target: &Path) -> Result<String> {
 /// named as the one that replaced this version.
 fn first_replacement(
     histories: &[VaultHistory],
-    listings: &[Vec<git::Revision<[u8; 32]>>],
+    listings: &[&[git::Revision<[u8; 32]>]],
     version: &[u8; 32],
 ) -> Option<git::Replacement> {
     histories
@@ -705,8 +718,8 @@ pub enum VaultConflict {
         theirs: Box<Vault>,
         /// The commit that replaced the version each side repeats, when it repeats one (see
         /// [`Project::vault_replaced_by`]).
-        ours_replaced_by: Option<git::Replacement>,
-        theirs_replaced_by: Option<git::Replacement>,
+        ours_replaced_by: Option<Replay>,
+        theirs_replaced_by: Option<Replay>,
     },
     /// Git has an unmerged entry, but not two versions to merge - one or both branches
     /// deleted `vault.enc`, or only one branch ever had it. The three flags say exactly what
@@ -1314,51 +1327,114 @@ impl Project {
     /// witness is the one the roster ceiling uses, so where `verified.guard` says git cannot
     /// serve, there is nothing to ask, and that is already reported. The version is the one of
     /// the file `vault` was decrypted from, so the file is judged as it was read.
+    ///
+    /// Versions that hold the same signed payload are one version here. Every holder of a
+    /// decryption key can decrypt an older vault and encrypt it again, which makes a file no
+    /// commit holds, so the committed files are opened with `key` and compared by what a member
+    /// signed ([`Histories::same_payloads`]). A member who signs older values again wrote a new
+    /// version.
     pub fn vault_replaced_by(
         &self,
         verified: &Verified,
         vault: &Vault,
-    ) -> Result<Option<git::Replacement>> {
-        self.version_replaced_by(verified, || Ok(vault.version()))
+        key: &impl AsRef<DecryptionKey>,
+    ) -> Result<Option<Replay>> {
+        let Some(current) = vault.file() else {
+            return Ok(None);
+        };
+        let replay = self.vault_listings(verified).and_then(|listings| {
+            listings.map_or(Ok(None), |listings| {
+                self.replay_of(verified, &listings, &current, key.as_ref())
+            })
+        });
+        self.histories.flush();
+        replay
+    }
+
+    /// What replaced the version `current` has, or any version that holds the same signed payload,
+    /// in `listings`, the history at each place in [`Verified::vault_histories`].
+    fn replay_of(
+        &self,
+        verified: &Verified,
+        listings: &[VaultListing],
+        current: &VaultFile,
+        key: &DecryptionKey,
+    ) -> Result<Option<Replay>> {
+        let histories = &verified.vault_histories;
+        let as_committed = listings
+            .iter()
+            .map(|l| &l.revisions[..])
+            .collect::<Vec<_>>();
+        let file_replaced = first_replacement(histories, &as_committed, &current.version);
+        let same = histories
+            .iter()
+            .zip(listings)
+            .map(|(history, listing)| {
+                self.histories.same_payloads(
+                    &history.repo,
+                    &history.paths[0],
+                    listing,
+                    current,
+                    key,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if same.iter().all(Vec::is_empty) {
+            return Ok(file_replaced.map(|by| Replay {
+                by,
+                encrypted_again: false,
+            }));
+        }
+        let united: Vec<_> = listings
+            .iter()
+            .zip(&same)
+            .map(|(listing, same)| listing.united(same, &current.version))
+            .collect();
+        let united = united.iter().map(|l| &l[..]).collect::<Vec<_>>();
+        Ok(
+            first_replacement(histories, &united, &current.version).map(|by| Replay {
+                by,
+                encrypted_again: file_replaced.is_none(),
+            }),
+        )
     }
 
     /// [`Self::vault_replaced_by`] for the environment's `vault.enc` as it is on disk, with no
     /// key: the version is the hash of the age file inside the armor, which needs no key to
     /// read, so `verify` and `status` without an identity, a CI gate's usual state, still see
-    /// an older file put back. The file is not authenticated here. A file that is not a vault,
-    /// or no file, repeats nothing.
-    pub fn vault_file_replaced_by(
-        &self,
-        env: &str,
-        verified: &Verified,
-    ) -> Result<Option<git::Replacement>> {
-        self.version_replaced_by(verified, || {
-            let path = self.vault_path(env);
-            match std::fs::read(&path) {
-                Ok(armored) => Ok(crate::vault::version(&armored)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(Error::file("read", &path, e)),
-            }
-        })
+    /// an older file put back. It does not see an older payload encrypted again, which only a
+    /// key shows. The file is not authenticated here. A file that is not a vault, or no file,
+    /// repeats nothing.
+    pub fn vault_file_replaced_by(&self, env: &str, verified: &Verified) -> Result<Option<Replay>> {
+        let listings = self.vault_listings(verified);
+        self.histories.flush();
+        let Some(listings) = listings? else {
+            return Ok(None);
+        };
+        let listings: Vec<_> = listings.iter().map(|l| &l.revisions[..]).collect();
+        let path = self.vault_path(env);
+        let armored = match std::fs::read(&path) {
+            Ok(armored) => armored,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::file("read", &path, e)),
+        };
+        let replaced = crate::vault::version(&armored)
+            .and_then(|version| first_replacement(&verified.vault_histories, &listings, &version));
+        Ok(replaced.map(|by| Replay {
+            by,
+            encrypted_again: false,
+        }))
     }
 
-    /// The commit that replaced the vault version `version` gives (`None` for no vault) in the
-    /// history of the commit HEAD named when the roster was verified, at every path the vault
-    /// was committed at, in the repository that holds the project and in each that holds it as a
-    /// submodule (see [`Self::vault_replaced_by`], [`VaultHistory`]). `version` runs only where git
-    /// can witness one. A repository with no commits has no history, so nothing in it was
-    /// replaced. See [`first_replacement`] for which commit is named.
-    fn version_replaced_by(
-        &self,
-        verified: &Verified,
-        version: impl FnOnce() -> Result<Option<[u8; 32]>>,
-    ) -> Result<Option<git::Replacement>> {
+    /// The history of the vault from the commit HEAD named when the roster was verified, at every
+    /// path the vault was committed at, in the repository that holds the project and in each that
+    /// holds it as a submodule, in the order of [`Verified::vault_histories`]. `None` where git
+    /// cannot witness a version: a repository with no commits has no history, so nothing in it
+    /// was replaced.
+    fn vault_listings(&self, verified: &Verified) -> Result<Option<Vec<VaultListing>>> {
         if verified.vault_histories.is_empty() || !verified.guard.can_witness_replays() {
             return Ok(None);
         }
-        let Some(version) = version()? else {
-            return Ok(None);
-        };
         let read = |history: &VaultHistory| {
             self.histories
                 .vault_history(&history.repo, &history.head, &history.paths)
@@ -1378,12 +1454,7 @@ impl Project {
                 }))
                 .collect()
         });
-        self.histories.flush();
-        Ok(first_replacement(
-            &verified.vault_histories,
-            &listings?,
-            &version,
-        ))
+        listings.map(Some)
     }
 
     /// The path of this environment's `vault.enc` relative to the git root, for reading its
@@ -1489,15 +1560,15 @@ impl Project {
                     if at == 0 {
                         from.extend(in_progress.iter().cloned());
                     }
-                    git::path_history(&history.repo, &history.paths, &from, crate::vault::version)
+                    VaultListing::read(&history.repo, &history.paths, &from)
                 })
                 .collect::<Result<Vec<_>>>()?;
             let replaced = |side: &Vault| {
-                side.version().and_then(|version| {
-                    first_replacement(&verified.vault_histories, &listings, &version)
+                side.file().map_or(Ok(None), |current| {
+                    self.replay_of(verified, &listings, &current, key.as_ref())
                 })
             };
-            (replaced(&ours), replaced(&theirs))
+            (replaced(&ours)?, replaced(&theirs)?)
         } else {
             (None, None)
         };
@@ -1798,24 +1869,24 @@ impl Project {
         Ok(HookInstall::Installed(hook))
     }
 
-    /// Every committed `keys.json` and `chain.json` of every environment in the repositories of
-    /// `tips` (each with the commits its history is read from), from one history walk in each,
-    /// kept for later runs ([`crate::history`]). A pattern that can match any path lets git skip
-    /// no commit, so each walk reads all of history, and `status` and `env list` verify every
-    /// environment: one walk serves them all.
+    /// Every committed `config.toml`, and `keys.json` and `chain.json` of every environment, in the
+    /// repositories of `tips` (each with the commits its history is read from), from one history
+    /// walk in each, kept for later runs ([`crate::history`]). A pattern that can match any path
+    /// lets git skip no commit, so each walk reads all of history, and `status` and `env list`
+    /// verify every environment: one walk serves them all.
     fn committed_signed_files(
         &self,
         tips: &[(PathBuf, Vec<String>)],
     ) -> Result<Vec<(PathBuf, Vec<u8>, String)>> {
-        // Any name three folders below a `.bitfort`: which of them are this environment's files
-        // is decided by what the disk folds them to (see [`signed_name`]), not by a pattern.
-        let pattern = format!(":(top,glob,icase)**/{DIR_NAME}/*/*/*");
+        // Any name below a `.bitfort`: which of them are the project's files is decided by what
+        // the disk folds them to (see [`signed_name`], [`config_name`]), not by a pattern.
+        let pattern = format!(":(top,glob,icase)**/{DIR_NAME}/**");
         let mut files = Vec::new();
         for (repository, from) in tips {
             let found = self
                 .histories
                 .signed_files(repository, from, &pattern, |path| {
-                    signed_name(path).is_some()
+                    signed_name(path).is_some() || config_name(path)
                 })?;
             files.extend(
                 found
@@ -1856,11 +1927,14 @@ impl Project {
     /// The same walk finds where the vault's history is ([`VaultHistory`]): the folder of every
     /// committed roster of this project and environment is one the vault was in, and each full
     /// history read is returned with the `vault.enc` paths of those folders.
+    ///
+    /// It also finds every committed `config.toml`, which [`Self::refuse_another_project`] judges
+    /// in each repository whose history is full.
     fn rollback_guard(
         &self,
         env: &str,
         current: &Roster,
-        config: &Config,
+        (config, pin): (&Config, Option<&AnchorPin>),
         root: Option<(&Path, &str)>,
         own: &git::RepoState,
         outers: &[PathBuf],
@@ -1985,6 +2059,22 @@ impl Project {
                 highest = current.roster_version + 1;
             }
         }
+        // Decided before a cut history is reported, as the ceiling is, so a shallow submodule put
+        // in place of the project folder cannot hide what the repository around it shows. A pin
+        // that names the project says which one is right, so the history is not asked.
+        if !pin.is_some_and(AnchorPin::names_the_project) {
+            let current_project = ProjectKey::of(config);
+            for ((repository, _), head) in repositories.iter().zip(&heads) {
+                if let Some(head) = head {
+                    let committed: Vec<(&[u8], &String)> = files
+                        .iter()
+                        .filter(|(held_in, path, _)| held_in == repository && config_name(path))
+                        .map(|(_, path, id)| (path.as_slice(), id))
+                        .collect();
+                    self.refuse_another_project(&current_project, repository, head, &committed)?;
+                }
+            }
+        }
         // Past a shallow history's cut a newer roster can hide, so a ceiling that does not refuse
         // is not enforced. This is decided after every repository is read, so a shallow submodule
         // in place of the project folder (`shallow = true` in `.gitmodules`) cannot hide the
@@ -2021,6 +2111,87 @@ impl Project {
             return Ok((RollbackGuard::Uncommitted, vault_histories));
         }
         Ok((RollbackGuard::Enforced { highest }, vault_histories))
+    }
+
+    /// Refuse while `config.toml` names another project (`current`), by its trust anchor or its
+    /// project id, than the first one committed in the history of `head` in `repository`.
+    ///
+    /// Nothing signs `config.toml`, and a roster is checked against the anchor it holds. So someone
+    /// with no key who can push can replace the whole `.bitfort` with one of their own, and every
+    /// signature in it is good. The project id counts because one identity gives every project it
+    /// starts the same anchor. The first project is the one to compare with, not any earlier one,
+    /// or a replacement that was found and taken out would refuse the real project for good. Where
+    /// two lines of history that each began a project were merged, git cannot tell which of them
+    /// came first, so both are first and one of them refuses.
+    ///
+    /// `committed` are the path and blob id of every `config.toml` in that history, those of other
+    /// projects in the repository too: the folder may have been moved from any of these paths.
+    /// Where no other project was ever committed this asks git nothing.
+    ///
+    /// The vaults that a replacement committed still count as newer ones after it is taken out
+    /// ([`Self::vault_replaced_by`]), so the real vault is refused until `rotate`. Which project a
+    /// commit's vault belongs to cannot be read without a key: its `config.toml` is unsigned, and
+    /// one of another project put beside a rotated vault would hide the rotation.
+    fn refuse_another_project(
+        &self,
+        current: &ProjectKey,
+        repository: &Path,
+        head: &str,
+        committed: &[(&[u8], &String)],
+    ) -> Result<()> {
+        let ids: BTreeSet<&String> = committed.iter().map(|(_, id)| *id).collect();
+        let ids: Vec<String> = ids.into_iter().cloned().collect();
+        let only_current = self
+            .histories
+            .blobs(repository, &ids)?
+            .iter()
+            .filter_map(|bytes| ProjectKey::from_committed(bytes))
+            .all(|project| project == *current);
+        if only_current {
+            return Ok(());
+        }
+
+        // The path built from the project's, then every other, of which some can be the same file
+        // as git spells it.
+        let config_path = self.config_path();
+        let lexical = relativize_under_root(repository, &config_path)?.into_bytes();
+        let others: BTreeSet<&[u8]> = committed
+            .iter()
+            .map(|(path, _)| *path)
+            .filter(|path| *path != lexical)
+            .collect();
+        let mut paths = vec![lexical];
+        paths.extend(others.into_iter().map(<[u8]>::to_vec));
+        let own = (0..paths.len())
+            .filter(|&at| {
+                at == 0
+                    || same_file(
+                        &repository.join(git::path_from_bytes(&paths[at])),
+                        &config_path,
+                    )
+            })
+            .collect();
+        let firsts = self
+            .histories
+            .first_projects(repository, head, paths, own)?;
+        if let Some(first) = firsts.iter().find(|first| *first != current) {
+            // Unsigned fields, so any character can be in them.
+            let shown = |field: &str| dotenv::escaped(field.as_bytes());
+            return Err(Error::Verification(format!(
+                "config.toml names another project than the first one committed in this \
+                 history: that one has trust anchor {} and project id {}, and this one has \
+                 trust anchor {} and project id {}. Someone who can push can replace the \
+                 whole `.bitfort` with their own, so every command refuses. If your team did \
+                 not start the project again, take the change out with `git revert`. If a \
+                 maintainer confirms the new values outside the repository, set {ENV_ANCHOR} \
+                 to `<trust anchor>/<project id>` with those values.",
+                shown(&first.anchor),
+                shown(&first.project_id),
+                shown(&current.anchor),
+                shown(&current.project_id),
+            )));
+        }
+        Ok(())
     }
 
     /// Every index entry below a `.bitfort` folder, in any ASCII case and under any folder of
@@ -2464,6 +2635,10 @@ impl Project {
         let index = self.indexed_files(root.as_deref())?;
         self.refuse_redirected_paths(env, root.as_deref(), &index)?;
         let config = self.load_config()?;
+        let pin = AnchorPin::from_env()?;
+        if let Some(pin) = &pin {
+            pin.check(&ProjectKey::of(&config))?;
+        }
         let outers = match &root {
             Some(root) => {
                 self.refuse_converted_files(env, root, &index)?;
@@ -2505,7 +2680,7 @@ impl Project {
             self.rollback_guard(
                 env,
                 &roster,
-                &config,
+                (&config, pin.as_ref()),
                 root.as_deref().zip(own_vault.as_deref()),
                 &own,
                 &outers,
@@ -2522,6 +2697,7 @@ impl Project {
             roster,
             chain,
             guard,
+            anchor_pinned: pin.is_some(),
             own_vault,
             vault_histories,
         })
@@ -4629,13 +4805,13 @@ mod tests {
             paths: vec![VAULT_FILE.as_bytes().to_vec()],
         };
         assert_eq!(
-            first_replacement(&[history("own")], &[listing()], &older),
+            first_replacement(&[history("own")], &[&listing()], &older),
             Some(git::Replacement::Newer("b".into()))
         );
         assert_eq!(
             first_replacement(
                 &[history("own"), history("outer")],
-                &[unchanged, listing()],
+                &[&unchanged, &listing()],
                 &older
             ),
             Some(git::Replacement::Replaced("b".into()))
@@ -5804,6 +5980,7 @@ mod tests {
             roster: now,
             chain: Chain::new(),
             guard: RollbackGuard::NoRepository,
+            anchor_pinned: false,
             own_vault: None,
             vault_histories: Vec::new(),
         };

@@ -110,6 +110,13 @@ fake_dotenvx "$work/bin-ref" "{\"D\":\"$ours\",\"E\":\"op://vault/item/field\"}"
 PATH="$work/bin-ref:$PATH" watch "import (op:// ref)" 1 "" import --from dotenvx "$work/import.env"
 watch "unset" 0 "" unset --yes C
 watch "rotate" 0 "" rotate
+# A vault that a later commit replaced: the first read of the new one opens it to compare what a
+# member signed, and records the comparison.
+g add -A
+g commit -qm "an older vault"
+bf set --yes "B=$ours"
+watch "get (older vault)" 0 "" get A
+grep -q '"compared":{' .git/bitfort/history
 # A staged file that holds a value, so `scan` decrypts, matches, and exits 1.
 printf 'key=%s\n' "$ours" >leak.txt
 g add leak.txt

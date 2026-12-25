@@ -46,7 +46,8 @@ Set up BitFort in the current directory. `init`:
 
 - creates `.bitfort/`
 - uses your identity, or creates one if you have none
-- records your identity as the trust anchor
+- records your identity as the trust anchor in `config.toml`. After you commit it, the Git history
+  holds it, and every command refuses a project with another anchor in its place
 - writes roster version 1, with you as its only maintainer, and an empty `development` vault
 - adds `.env*` to `.gitignore` if it is not there, or if Git still does not ignore `.env` or
   `.env.local`
@@ -308,7 +309,15 @@ published outside the repository. `verify` checks that:
   version 1
 - version 1 matches the trust anchor in `config.toml`
 - the roster belongs to this project and this environment
+- the trust anchor and the project id in `config.toml` are the first ones committed in the Git
+  history
+- the trust anchor matches `BITFORT_ANCHOR`, when that variable is set
 - the roster version is not lower than the highest version in the Git history
+
+Every command that reads the roster makes these checks too. The check against the first committed
+anchor stops someone who can push from replacing the whole `.bitfort` folder with a project of
+their own. It needs the full Git history, so a shallow clone does not make it. See
+[Pin the trust anchor](#pin-the-trust-anchor) for a check that works there.
 
 The last check stops an old roster from coming back, because an old roster can still list a
 member that a maintainer removed. `verify` exits non-zero when a check fails.
@@ -323,6 +332,9 @@ whenever the check cannot run in full. Use `--strict` in CI, with the full histo
 `verify` also checks that the vault is not an older one put back. It fails when `vault.enc`
 repeats a version that a later commit replaced, and names the commit that holds a newer one.
 This check reads only the encrypted file and the Git history, so it runs with no identity too.
+With an identity that can open the vault, `verify` also finds an older vault that someone
+decrypted and encrypted again. Without one, the `vault:` line says that this was not checked, and
+`--json` gives `"encrypted_again_checked": false`.
 It reads the history at every path where the project was committed, so a commit that moves
 the project folder does not hide an older vault.
 
@@ -348,6 +360,29 @@ member can compare it with what `verify` prints.
 
 `--share` prints a short text block to paste into a README or a message.
 
+#### Pin the trust anchor
+
+Set `BITFORT_ANCHOR` to the published trust anchor, and every command that reads the roster refuses
+a project with another one. It works in a shallow clone and outside a Git repository. `verify`
+prints whether the pin is set, and `verify --json` has it as `anchor_pinned`. `--strict` does not
+need a pin.
+
+```bash
+export BITFORT_ANCHOR=bf1:0123456789abcdef
+```
+
+One identity has the same anchor in every project it starts. To pin one project, add `/` and the
+`project_id` from `config.toml`: `bf1:0123456789abcdef/0123456789abcdef0123456789abcdef`. Use this
+form when you can.
+
+The form with the project id also accepts a project that your team started again: when it matches the
+new project, the check against the first committed anchor accepts the change. A pin with the anchor
+alone does not accept it.
+
+An empty value is an error, so a CI variable that does not exist cannot turn the check off. The
+value is not a secret, and `run` leaves it in the environment of the command. See
+[CI and headless use](/docs/ci) for a workflow that sets it.
+
 ### `bitfort member add <INVITE>`
 
 Add the identity in an invite to the roster. `member add` raises the roster version by one, signs
@@ -372,8 +407,9 @@ a terminal without `--force`, and you can use the output file as `BITFORT_IDENTI
 Put the value in the secret store of the agent platform, then delete the file. The agent can read
 the secrets of its environment, but it cannot sign a vault. `member add --agent` does not print or
 keep the signing key of the agent. bitfort refuses a vault that no member signed, so a vault that
-the agent writes fails `verify`. The agent can still put back an older `vault.enc` that a member
-signed for the current roster version, and that file passes `verify`. Reject a change to
+the agent writes fails `verify`. bitfort also refuses an older `vault.enc` from the Git history that
+the agent puts back, as it is or encrypted again. `verify` needs an identity that can open the
+vault to find the second one, so a CI job with no identity passes it. Reject a change to
 `vault.enc` from the agent that you did not ask for.
 
 `--read-write` also prints `BITFORT_SIGN_IDENTITY`, and with `--json` it prints

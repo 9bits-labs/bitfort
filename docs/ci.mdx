@@ -70,6 +70,10 @@ member, not as a maintainer, so its signing key cannot sign a roster change.
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # The trust anchor that `bitfort anchor` prints, then `/` and the `project_id`
+      # from `.bitfort/config.toml`. Use your own values.
+      BITFORT_ANCHOR: bf1:0123456789abcdef/0123456789abcdef0123456789abcdef
     steps:
       - uses: actions/checkout@v7
         with:
@@ -80,7 +84,7 @@ jobs:
       - name: Install bitfort
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v0.2.3
+          TAG: v0.3.0
           ARCHIVE: bitfort-x86_64-unknown-linux-musl.tar.xz
         run: |
           cd "$RUNNER_TEMP"
@@ -99,6 +103,17 @@ jobs:
 ```
 
 The build only reads secrets, so it gets `BITFORT_IDENTITY` alone.
+
+`BITFORT_ANCHOR` is the pin. Someone who can push can replace the whole `.bitfort` folder with a
+project of their own. With the pin, every `bitfort` step refuses a project that is not yours, in a
+shallow clone too. The value is not a secret. Write it in the workflow file, where a change to it
+shows in the pull request, and look for one when you review. The pin does not stop a person who can
+also change the workflow file without a review.
+
+You can keep the value in a GitHub variable instead, but anyone with write access can change a
+repository variable, and no pull request shows it. A variable of a GitHub environment needs admin
+access. A variable that does not exist arrives as an empty string, and `bitfort` stops on an empty
+pin. If a repository holds several BitFort projects, set the pin on each step, not on the job.
 
 The install step downloads the static Linux binary from a GitHub release and checks its build
 attestation before anything runs it. `gh attestation verify` looks the file up by its SHA-256,

@@ -116,6 +116,9 @@ CLI e2e suite. `crates/cli/tests/snapshots.rs` keeps `insta` snapshots of the fi
 and of command output, piped and on a terminal. A change of format or wording fails it until
 the snapshot changes in the same commit:
 `INSTA_UPDATE=always cargo test -p bitfort --test snapshots`, then read the `.snap` diff.
+`crates/cli/tests/histories.rs` generates attacks on the git history and checks that `get` never
+gives a replaced value or one of another project. A defect found in the history checks gets its
+steps in the named list there.
 `crates/cli/tests/tamper_matrix.rs` runs every command against every kind of tampered signed
 file. A new command gets a row there (the test fails until it has one), and a new way to tamper
 with a signed file gets a `Tamper` entry.
@@ -155,6 +158,10 @@ Load-bearing. A change that breaks one is a regression even if tests pass. Detai
    folded into a zero. The witness `git` comes from an absolute `PATH` entry only
    (`crates/core/src/search_path.rs`): a relative entry such as `node_modules/.bin` is a folder
    of the repository, which would then choose the `git` that answers.
+   The trust anchor has a witness too: `config.toml` is unsigned, so every path that verifies the
+   roster refuses one whose anchor or `project_id` is not the first committed in HEAD's history, or
+   does not match `BITFORT_ANCHOR` when that is set. Never decide from `config.toml` which project a
+   commit's vault belongs to: one put beside a rotated vault would hide the rotation.
 4. **Deterministic signing bytes.** Roster and vault signatures are over RFC 8785 JCS with a
    per-payload domain tag, never ad-hoc key sorting - a byte-for-byte mismatch silently breaks
    verification. A signed field is never conditionally serialized: presence must not depend on

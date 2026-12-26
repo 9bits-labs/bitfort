@@ -4,7 +4,7 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
-## Unreleased
+## 0.4.0 - 2026-12-26
 
 - **Every member of a team and every CI job must upgrade to 0.4.0 together.** The format of
   `vault.enc` changed. 0.4.0 reads a vault that 0.3 wrote, and the next command that writes the vault

@@ -84,7 +84,7 @@ jobs:
       - name: Install bitfort
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v0.3.1
+          TAG: v0.4.0
           ARCHIVE: bitfort-x86_64-unknown-linux-musl.tar.xz
         run: |
           cd "$RUNNER_TEMP"
@@ -139,6 +139,28 @@ checksum comes from the same release as the archive.
 > `actions/checkout` defaults to `fetch-depth: 1`. In a shallow clone the roster still verifies
 > from `chain.json`, but BitFort cannot see the full history, so it cannot rule out an older
 > roster or an older vault. BitFort reports that, and `verify --strict` fails.
+
+## Upgrade from 0.3 to 0.4
+
+Every member of the team and every CI job must move to 0.4.0 together. The format of `vault.enc`
+changed:
+
+- 0.4.0 reads a vault that 0.3 wrote, so the project keeps working after the upgrade.
+- The next command that writes the vault, such as `bitfort set`, saves the new format.
+- 0.3.1 and older cannot open a vault that 0.4.0 wrote. A job that still installs 0.3 then fails with
+  ``unknown field `roster_digest` ``.
+
+Do the upgrade in this order:
+
+1. Install 0.4.0 on every machine, and set `TAG` to `v0.4.0` in every workflow.
+2. For each environment, run `git log -- .bitfort/environments/<env>` and check that your team made
+   the last change to the vault. BitFort cannot see that a vault in the old format is a copy from
+   another branch.
+3. Run `bitfort rotate` in each environment and commit. This saves each vault in the new format. From
+   then on BitFort refuses a vault in the old format there.
+
+If BitFort refuses a vault after the upgrade, see
+[The vault has the format of bitfort 0.3](/docs/troubleshooting#the-vault-has-the-format-of-bitfort-03).
 
 ## A job that runs as another user
 

@@ -1262,65 +1262,6 @@ fn a_vault_of_an_older_roster_does_not_hide_an_older_vault_encrypted_again() {
 }
 
 #[test]
-fn a_vault_of_another_roster_with_the_same_version_is_seen_when_encrypted_again() {
-    // Two branches each sign a roster of the next version, with different numbers of members. A
-    // merge keeps one of them, and the vault of the other stays in the history. Its payload
-    // names only the version, so encrypted to the members of the kept roster it reads as current.
-    let f = init_git_project();
-    let dir = f.dir.path();
-    git(dir, &["branch", "-M", "main"]);
-    project_with_bob(&f);
-    git_commit_all(dir, "add bob");
-    git(dir, &["checkout", "-q", "-b", "feature"]);
-    let carol = invite_for(&Identity::generate().unwrap(), "carol");
-    bf(dir, &f.id)
-        .args(["member", "add", &carol])
-        .assert()
-        .success();
-    let feature = project(dir).load_roster(ENV).unwrap();
-    git_commit_all(dir, "add carol");
-    git(dir, &["checkout", "-q", "main"]);
-    bf(dir, &f.id)
-        .args(["member", "rm", "bob", "--yes"])
-        .assert()
-        .success();
-    let main = project(dir).load_roster(ENV).unwrap();
-    assert_eq!(feature.roster_version, main.roster_version);
-    assert_ne!(feature.members.len(), main.members.len());
-    // Other values than on `feature`: the same ones signed in one second are one payload.
-    set_and_commit(dir, &f.id, "API_KEY=main");
-
-    let vars = [("DB_PASSWORD", "leaked")];
-    let (leaked, again) = encrypted_twice([&feature, &main], &f.id, &vars);
-    git(dir, &["checkout", "-q", "feature"]);
-    fs::write(vault_path(dir, ENV), leaked).unwrap();
-    git_commit_all(dir, "the leaked password");
-    git(dir, &["checkout", "-q", "main"]);
-    git(
-        dir,
-        &[
-            "merge",
-            "-q",
-            "-s",
-            "ours",
-            "feature",
-            "-m",
-            "keep main's roster",
-        ],
-    );
-    set_and_commit(dir, &f.id, "DB_PASSWORD=changed");
-    fs::write(vault_path(dir, ENV), again).unwrap();
-    git_commit_all(dir, "the leaked vault, encrypted again");
-
-    bf(dir, &f.id)
-        .args(["get", "DB_PASSWORD"])
-        .assert()
-        .failure()
-        .stdout(predicate::str::contains("leaked").not())
-        .stderr(predicate::str::contains("encrypted again: commit"));
-}
-
-#[test]
 fn rotate_keeps_an_older_vault_encrypted_again_with_a_warning() {
     let f = init_git_project();
     let dir = f.dir.path();
@@ -1964,6 +1905,36 @@ fn a_normal_vault_still_reads_after_a_membership_change() {
 }
 
 #[test]
+fn a_merge_rule_on_a_signed_file_is_refused_wherever_it_is() {
+    // Each file that git reads rules from, and each signed file. No merge is open, so the repair
+    // is a commit. A rule that hides the diff only is accepted.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let verify = || bf(dir, &f.id).args(["verify", "--strict"]).assert();
+    fs::create_dir_all(dir.join(".git/info")).unwrap();
+    for (file, pattern) in [
+        (".gitattributes", "*"),
+        (".gitattributes", ".bitfort/environments/*/keys.json"),
+        (".bitfort/.gitattributes", "vault.enc"),
+        (
+            ".bitfort/environments/development/.gitattributes",
+            "chain.json",
+        ),
+        (".git/info/attributes", "vault.enc"),
+    ] {
+        let rule = dir.join(file);
+        fs::write(&rule, format!("{pattern} binary\n")).unwrap();
+        verify().failure().stderr(
+            predicate::str::contains("FAILED: a Git attributes rule gives .bitfort/environments/")
+                .and(predicate::str::contains("Remove the rule, then commit.")),
+        );
+        fs::write(&rule, format!("{pattern} -diff\n")).unwrap();
+        verify().success();
+        fs::remove_file(&rule).unwrap();
+    }
+}
+
+#[test]
 fn a_gitattributes_rule_that_converts_the_signed_files_is_refused() {
     // A rule committed before a maintainer's next change has git store that change converted,
     // where history no longer shows it as a roster, so the older file it replaced could be put
@@ -1980,11 +1951,14 @@ fn a_gitattributes_rule_that_converts_the_signed_files_is_refused() {
             vec!["get", "API_KEY"],
             vec!["member", "add", &invite],
         ] {
-            bf(dir, &f.id)
-                .args(&args)
-                .assert()
-                .failure()
-                .stderr(predicate::str::contains("gitattributes rule"));
+            bf(dir, &f.id).args(&args).assert().failure().stderr(
+                predicate::str::contains("gitattributes rule")
+                    .and(predicate::str::contains(
+                        "x a Git attributes rule applies to the signed files of 'development'; \
+                             refusing to",
+                    ))
+                    .and(predicate::str::contains("roster verification failed").not()),
+            );
         }
     }
     fs::remove_file(dir.join(".gitattributes")).unwrap();

@@ -14,6 +14,7 @@ mod history;
 pub mod identity;
 pub mod invite;
 pub mod keystore;
+mod lineage;
 pub mod project;
 pub mod resolve;
 pub mod roster;

@@ -3,7 +3,7 @@
 //! "verify the signed roster before re-encrypting" invariant lives, so no front end
 //! can re-derive it differently.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -17,8 +17,9 @@ use crate::error::{Error, Result};
 use crate::git;
 use crate::history::VaultListing;
 use crate::identity::{DecryptionKey, Identity};
+use crate::lineage::{follows_one_of, Line, Link};
 use crate::roster::Roster;
-use crate::vault::{Vault, VaultFile};
+use crate::vault::{NamedRoster, Vault, VaultFile};
 
 /// Whether Git could serve as the anti-rollback witness for a verification, and with what
 /// ceiling. Verification itself never degrades - the chain is read from the working tree -
@@ -131,6 +132,9 @@ pub struct Verified {
     /// The vault's path relative to the git root, for reading its history (see
     /// [`Project::history_rel`]). `None` outside a repository.
     pub(crate) own_vault: Option<String>,
+    /// The blob ids of our side and their side of the vault, while git has a merge open on it
+    /// with both.
+    vault_sides: Option<[String; 2]>,
     /// Where git can witness the vault's history: the repository that holds the project first,
     /// then each that holds it as a submodule, each where its history is full. None where there
     /// is no such repository or it has no commits.
@@ -409,6 +413,81 @@ fn vault_bytes(vault: &Vault, roster: &Roster, identity: &Identity) -> Result<St
     vault.encrypt(roster, identity)
 }
 
+/// Who signed a committed vault that names its roster by digest.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Author {
+    /// A member of the roster it names, which is in the verified line, and still a member.
+    Member,
+    /// A member of that roster who has left. One can write a vault for it after the removal too.
+    Former,
+    /// It is not a vault of this environment: that of another one, or of a competing roster,
+    /// committed here, or a forged one.
+    Foreign,
+}
+
+/// The author of each version in `named` ([`crate::history::Payloads::named`]).
+fn authors(
+    verified: &Verified,
+    named: Vec<([u8; 32], NamedRoster)>,
+) -> Result<HashMap<[u8; 32], Author>> {
+    let line = verified
+        .chain
+        .rosters
+        .iter()
+        .chain([&verified.roster])
+        .map(|roster| Ok((roster.digest()?, roster)))
+        .collect::<Result<HashMap<_, _>>>()?;
+    let signed = |roster: &Roster, named: &NamedRoster| {
+        roster.member_by_sign_pubkey(&named.signer).is_some()
+    };
+    Ok(named
+        .into_iter()
+        .map(|(version, named)| {
+            let author = match line.get(&named.digest) {
+                Some(roster) if signed(roster, &named) => {
+                    if signed(&verified.roster, &named) {
+                        Author::Member
+                    } else {
+                        Author::Former
+                    }
+                }
+                _ => Author::Foreign,
+            };
+            (version, author)
+        })
+        .collect())
+}
+
+/// Refuse a vault that does not name its roster by digest when `listing`, the history it is in,
+/// holds one of this environment that does, as `authors` says. A foreign one does not count: it
+/// would refuse the vault of a team that has not written the newer format yet.
+///
+/// When every member who signed such a vault has left, this gives the commit of the newest one
+/// instead. It is not one to restore, and the caller refuses with `rotate` as the way out: else a
+/// removed member could refuse the team's vault for good.
+fn refuse_old_format(
+    env: &str,
+    listing: &VaultListing,
+    authors: &HashMap<[u8; 32], Author>,
+) -> Result<Option<String>> {
+    let newest = |author: Author| {
+        let holds = |held: &git::Held<[u8; 32]>| match held {
+            git::Held::Version(version) => authors.get(version) == Some(&author),
+            _ => false,
+        };
+        let revision = listing.revisions.iter().find(|r| r.held.iter().any(holds));
+        revision.map(|r| r.commit.clone())
+    };
+    match newest(Author::Member) {
+        Some(commit) => Err(Error::OldVaultFormat {
+            env: env.to_string(),
+            commit,
+            former_member: false,
+        }),
+        None => Ok(newest(Author::Former)),
+    }
+}
+
 /// Decrypt and authenticate one index stage. `what` names it in an error ("our side of").
 fn decrypt_stage(
     blob: Vec<u8>,
@@ -506,27 +585,28 @@ fn relativize_under_root(root: &Path, target: &Path) -> Result<String> {
 /// What replaced `version` in the first of `listings` that shows a replacement, each the history
 /// of one of `histories`, in their order. Only the repository that holds the project, the first,
 /// names a version to restore: a commit of another repository cannot be read here, so it is
-/// named as the one that replaced this version.
+/// named as the one that replaced this version. `restorable` is that of [`git::replaced_by`].
 fn first_replacement(
     histories: &[VaultHistory],
     listings: &[&[git::Revision<[u8; 32]>]],
     version: &[u8; 32],
+    restorable: impl Fn(&[u8; 32]) -> bool,
 ) -> Option<git::Replacement> {
     histories
         .iter()
         .zip(listings)
         .enumerate()
         .find_map(|(at, (history, listing))| {
-            git::replaced_by(listing, &history.paths, version).map(
-                |replacement| match replacement {
+            git::replaced_by(listing, &history.paths, version, &restorable).map(|replacement| {
+                match replacement {
                     git::Replacement::Newer(commit) | git::Replacement::Moved { commit, .. }
                         if at > 0 =>
                     {
                         git::Replacement::Replaced(commit)
                     }
                     replacement => replacement,
-                },
-            )
+                }
+            })
         })
 }
 
@@ -571,14 +651,27 @@ fn signed_name(path: &[u8]) -> Option<(String, &'static str)> {
     Some((env, file))
 }
 
-/// A signed file committed in one of the repositories that [`Project::rollback_guard`] reads,
-/// read once by id.
-struct CommittedFile<'a> {
-    /// The repository that holds it, by its place in the list read.
-    repository: usize,
-    bytes: Vec<u8>,
-    /// Every path it was committed at.
-    paths: Vec<&'a [u8]>,
+/// Where one version of a signed file was committed in a repository.
+#[derive(Default)]
+struct Places<'a> {
+    paths: BTreeSet<&'a [u8]>,
+    commits: BTreeSet<&'a str>,
+}
+
+/// The rosters of one project and environment in the history of a repository.
+struct CommittedRosters<'a> {
+    /// Those that a `keys.json` holds.
+    keys: Vec<Link<'a>>,
+    /// Those that a `chain.json` holds.
+    chained: Vec<Link<'a>>,
+    /// The `vault.enc` path of every folder that held one of `keys`.
+    vaults: BTreeSet<Vec<u8>>,
+}
+
+impl<'a> CommittedRosters<'a> {
+    fn all(&self) -> impl Iterator<Item = &Link<'a>> {
+        self.keys.iter().chain(&self.chained)
+    }
 }
 
 /// The most bytes of a `config.toml` or a `scan-ignore` that bitfort reads. `init` writes a
@@ -1253,10 +1346,10 @@ impl Project {
     pub fn resolve_env(&self, requested: Option<&str>, config: &Config) -> Result<String> {
         let env = requested.unwrap_or(&config.default_env);
         if !config.has_env(env) {
-            return Err(Error::Project(format!(
-                "unknown environment '{env}'; known: {}",
-                config.environments.join(", ")
-            )));
+            return Err(Error::UnknownEnv {
+                name: env.to_string(),
+                known: config.environments.clone(),
+            });
         }
         Ok(env.to_string())
     }
@@ -1313,6 +1406,11 @@ impl Project {
         // Name the file: a bare `No such file or directory` from `set`/`rotate`/`import`
         // gives the user nothing to act on.
         let armored = std::fs::read_to_string(&path).map_err(|e| Error::file("read", &path, e))?;
+        if self.is_one_side(armored.as_bytes(), verified)? {
+            return Err(Error::OpenMerge {
+                env: env.to_string(),
+            });
+        }
         Vault::decrypt(&armored, key, &verified.roster, &verified.chain, env)
             .map_err(|e| self.conflict_or(e, &path, armored.as_bytes()))
     }
@@ -1331,8 +1429,12 @@ impl Project {
     /// Versions that hold the same signed payload are one version here. Every holder of a
     /// decryption key can decrypt an older vault and encrypt it again, which makes a file no
     /// commit holds, so the committed files are opened with `key` and compared by what a member
-    /// signed ([`Histories::same_payloads`]). A member who signs older values again wrote a new
-    /// version.
+    /// signed ([`Histories::compare`]). A member who signs older values again wrote a new version.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OldVaultFormat`] when `vault` does not name its roster by digest and one in that
+    /// history does (docs/SPEC.md §4.6).
     pub fn vault_replaced_by(
         &self,
         verified: &Verified,
@@ -1365,38 +1467,52 @@ impl Project {
             .iter()
             .map(|l| &l.revisions[..])
             .collect::<Vec<_>>();
-        let file_replaced = first_replacement(histories, &as_committed, &current.version);
-        let same = histories
-            .iter()
-            .zip(listings)
-            .map(|(history, listing)| {
-                self.histories.same_payloads(
-                    &history.repo,
-                    &history.paths[0],
-                    listing,
-                    current,
-                    key,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if same.iter().all(Vec::is_empty) {
-            return Ok(file_replaced.map(|by| Replay {
+        let mut signed_by = HashMap::new();
+        let mut same = Vec::new();
+        let mut by_former_member = None;
+        for (history, listing) in histories.iter().zip(listings) {
+            let found =
+                self.histories
+                    .compare(&history.repo, &history.paths[0], listing, current, key)?;
+            let authors = authors(verified, found.named)?;
+            if current.named_roster.is_none() {
+                let commit = refuse_old_format(&verified.roster.env, listing, &authors)?;
+                by_former_member = by_former_member.or(commit);
+            }
+            signed_by.extend(authors);
+            same.push(found.same);
+        }
+        // Never name a vault of someone who is no member here as the one to restore.
+        let restorable =
+            |version: &[u8; 32]| matches!(signed_by.get(version), None | Some(Author::Member));
+        let file_replaced =
+            first_replacement(histories, &as_committed, &current.version, restorable);
+        let replay = if same.iter().all(Vec::is_empty) {
+            file_replaced.map(|by| Replay {
                 by,
                 encrypted_again: false,
-            }));
-        }
-        let united: Vec<_> = listings
-            .iter()
-            .zip(&same)
-            .map(|(listing, same)| listing.united(same, &current.version))
-            .collect();
-        let united = united.iter().map(|l| &l[..]).collect::<Vec<_>>();
-        Ok(
-            first_replacement(histories, &united, &current.version).map(|by| Replay {
+            })
+        } else {
+            let united: Vec<_> = listings
+                .iter()
+                .zip(&same)
+                .map(|(listing, same)| listing.united(same, &current.version))
+                .collect();
+            let united = united.iter().map(|l| &l[..]).collect::<Vec<_>>();
+            first_replacement(histories, &united, &current.version, restorable).map(|by| Replay {
                 by,
                 encrypted_again: file_replaced.is_none(),
+            })
+        };
+        // A replay is reported first: both have `rotate` as a way out, and it says more.
+        match (replay, by_former_member) {
+            (None, Some(commit)) => Err(Error::OldVaultFormat {
+                env: verified.roster.env.clone(),
+                commit,
+                former_member: true,
             }),
-        )
+            (replay, _) => Ok(replay),
+        }
     }
 
     /// [`Self::vault_replaced_by`] for the environment's `vault.enc` as it is on disk, with no
@@ -1412,14 +1528,13 @@ impl Project {
             return Ok(None);
         };
         let listings: Vec<_> = listings.iter().map(|l| &l.revisions[..]).collect();
-        let path = self.vault_path(env);
-        let armored = match std::fs::read(&path) {
-            Ok(armored) => armored,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(Error::file("read", &path, e)),
+        let Some(armored) = self.vault_on_disk(env)? else {
+            return Ok(None);
         };
-        let replaced = crate::vault::version(&armored)
-            .and_then(|version| first_replacement(&verified.vault_histories, &listings, &version));
+        let replaced = crate::vault::version(&armored).and_then(|version| {
+            // Who signed a version takes a key to read.
+            first_replacement(&verified.vault_histories, &listings, &version, |_| true)
+        });
         Ok(replaced.map(|by| Replay {
             by,
             encrypted_again: false,
@@ -1492,6 +1607,53 @@ impl Project {
         Ok(lexical)
     }
 
+    /// Refuse when a commit in `in_progress` was made on another roster that follows the same one
+    /// as a roster in the verified line, and when none of them holds the other side of the vault:
+    /// then nothing shows which roster that side was written for.
+    ///
+    /// [`Self::rollback_guard`] reads what an open merge brings in, for every command. The commit
+    /// that a rebase or a cherry-pick replays, and those that a squash joins, never become part of
+    /// this history, and in a rebase the roster there is meant to be replaced. So only `resolve`
+    /// asks about them: it would encrypt the secrets of that commit to the members of this roster,
+    /// one whom the other roster removed included, and no later check could see that.
+    fn refuse_a_replayed_competitor(
+        &self,
+        env: &str,
+        root: &Path,
+        verified: &Verified,
+        in_progress: &[String],
+    ) -> Result<()> {
+        let known = match &verified.vault_sides {
+            Some([_, theirs]) => git::a_tree_holds(root, in_progress, theirs)?,
+            None => false,
+        };
+        if !known {
+            return Err(Error::UnknownSide {
+                env: env.to_string(),
+            });
+        }
+        let git::RepoState::Full { tips, .. } = self.repo_state()? else {
+            return Ok(());
+        };
+        let mut from = tips.all();
+        if in_progress.iter().all(|commit| from.contains(commit)) {
+            return Ok(());
+        }
+        from.extend_from_slice(in_progress);
+        let files = self.committed_signed_files(&[(root.to_path_buf(), from.clone())])?;
+        let rosters = self.committed_rosters(root, &files[0], env, &verified.roster)?;
+        let config = self.load_config()?;
+        Line::new(
+            &verified.roster,
+            &verified.chain,
+            &config.trust_anchor_fingerprint,
+        )?
+        .refuse_competitors(&rosters.all().collect::<Vec<_>>(), true, || {
+            git::ancestry(root, &from)
+        })?;
+        Ok(())
+    }
+
     /// The three inputs of an in-progress merge of this environment's vault, read from git's
     /// index and authenticated, for the three-way merge `resolve` performs (docs/SPEC.md
     /// §4.5).
@@ -1541,6 +1703,8 @@ impl Project {
             });
         };
 
+        let in_progress = git::in_progress_heads(&root)?;
+        self.refuse_a_replayed_competitor(env, &root, verified, &in_progress)?;
         let base = merge_base(base, key, verified, env, &rel)?;
         let ours = decrypt_stage(ours, "our side of", key, verified, env, &rel)?;
         let theirs = decrypt_stage(theirs, "their side of", key, verified, env, &rel)?;
@@ -1550,7 +1714,6 @@ impl Project {
         // file on disk gets. History is that of HEAD and of the other commit being merged,
         // which holds the change that replaced a side that came from a branch that never saw it.
         let (ours_replaced_by, theirs_replaced_by) = if verified.guard.can_witness_replays() {
-            let in_progress = git::in_progress_heads(&root)?;
             let listings = verified
                 .vault_histories
                 .iter()
@@ -1581,18 +1744,47 @@ impl Project {
         })
     }
 
-    /// Whether the environment's `vault.enc` carries git conflict markers.
-    ///
-    /// Read together with [`Self::load_vault_conflict`], this separates "nothing to do" from
-    /// "the merge this file came from is gone". It answers `false` for a missing file, since
-    /// a vault that is not there carries nothing.
-    pub fn vault_has_conflict_markers(&self, env: &str) -> Result<bool> {
+    /// The content of the environment's `vault.enc`, not authenticated, or `None` when there is
+    /// no file.
+    fn vault_on_disk(&self, env: &str) -> Result<Option<Vec<u8>>> {
         let path = self.vault_path(env);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Ok(crate::resolve::has_conflict_markers(&text)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        match std::fs::read(&path) {
+            Ok(armored) => Ok(Some(armored)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(Error::file("read", &path, e)),
         }
+    }
+
+    /// Whether the environment's `vault.enc` still waits for the merge git has open on it: it
+    /// carries conflict markers, or it is one of the two sides unchanged, which is what git
+    /// leaves where it does not merge the file as text. A vault bitfort wrote is neither, since
+    /// each write encrypts it anew. A missing file waits for nothing.
+    ///
+    /// Read together with [`Self::load_vault_conflict`]: where that reports no conflict, only
+    /// markers can be left, and the merge this file came from is gone.
+    pub fn vault_awaits_merge(&self, env: &str, verified: &Verified) -> Result<bool> {
+        let Some(armored) = self.vault_on_disk(env)? else {
+            return Ok(false);
+        };
+        Ok(
+            crate::resolve::has_conflict_markers(&String::from_utf8_lossy(&armored))
+                || self.is_one_side(&armored, verified)?,
+        )
+    }
+
+    /// Whether `armored`, read from `vault.enc`, is our side or their side of the merge git has
+    /// open on it, line endings set aside. Asks git nothing when no merge is open.
+    fn is_one_side(&self, armored: &[u8], verified: &Verified) -> Result<bool> {
+        let Some(sides) = &verified.vault_sides else {
+            return Ok(false);
+        };
+        let Some(root) = self.git_root()? else {
+            return Ok(false);
+        };
+        let armored = git::without_crlf(armored);
+        Ok(git::read_blobs(&root, sides)?
+            .iter()
+            .any(|side| git::without_crlf(side) == armored))
     }
 
     /// Sign `vault` as `identity`, encrypt it to every recipient in `roster`, and write
@@ -1871,38 +2063,95 @@ impl Project {
 
     /// Every committed `config.toml`, and `keys.json` and `chain.json` of every environment, in the
     /// repositories of `tips` (each with the commits its history is read from), from one history
-    /// walk in each, kept for later runs ([`crate::history`]). A pattern that can match any path
+    /// walk in each, kept for later runs ([`crate::history`]). One list for each repository. A pattern that can match any path
     /// lets git skip no commit, so each walk reads all of history, and `status` and `env list`
     /// verify every environment: one walk serves them all.
     fn committed_signed_files(
         &self,
         tips: &[(PathBuf, Vec<String>)],
-    ) -> Result<Vec<(PathBuf, Vec<u8>, String)>> {
+    ) -> Result<Vec<Vec<git::Written>>> {
         // Any name below a `.bitfort`: which of them are the project's files is decided by what
         // the disk folds them to (see [`signed_name`], [`config_name`]), not by a pattern.
         let pattern = format!(":(top,glob,icase)**/{DIR_NAME}/**");
-        let mut files = Vec::new();
-        for (repository, from) in tips {
-            let found = self
-                .histories
-                .signed_files(repository, from, &pattern, |path| {
-                    signed_name(path).is_some() || config_name(path)
-                })?;
-            files.extend(
-                found
-                    .into_iter()
-                    .map(|(path, id)| (repository.clone(), path, id)),
-            );
+        tips.iter()
+            .map(|(repository, from)| {
+                self.histories
+                    .signed_files(repository, from, &pattern, |path| {
+                        signed_name(path).is_some() || config_name(path)
+                    })
+            })
+            .collect()
+    }
+
+    /// The rosters of `env`, of the same project as `current`, that `files`, from
+    /// [`Self::committed_signed_files`], hold in `repository`.
+    fn committed_rosters<'a>(
+        &self,
+        repository: &Path,
+        files: &'a [git::Written],
+        env: &str,
+        current: &Roster,
+    ) -> Result<CommittedRosters<'a>> {
+        let folded_env = fold_name(env);
+        // The files named `file`, by blob id, so each is read once.
+        let committed = |file: &str| {
+            let mut found: BTreeMap<&str, Places> = BTreeMap::new();
+            for (commit, path, id) in files {
+                if signed_name(path).is_some_and(|(env, name)| env == folded_env && name == file) {
+                    let places = found.entry(id).or_default();
+                    places.paths.insert(path);
+                    places.commits.insert(commit);
+                }
+            }
+            let ids: Vec<String> = found.keys().map(|id| id.to_string()).collect();
+            (ids, found.into_values())
+        };
+        let of_this_env = |r: &Roster| r.project_id == current.project_id && r.env == current.env;
+
+        let mut keys = Vec::new();
+        let mut vaults = BTreeSet::new();
+        let (ids, places) = committed(ROSTER_FILE);
+        for (places, bytes) in places.zip(self.histories.blobs(repository, &ids)?) {
+            let Some(roster) = Roster::from_json(&bytes).ok().filter(of_this_env) else {
+                continue;
+            };
+            // `signed_name` found the folders above the file, so its path has a `/`.
+            for path in &places.paths {
+                let folder = path.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
+                vaults.insert([&path[..folder], VAULT_FILE.as_bytes()].concat());
+            }
+            keys.push(Link::new(roster, places.commits)?);
         }
-        Ok(files)
+
+        // Every committed chain is read, not only the one beside each roster: a squash commits
+        // only the last of several rosters as `keys.json`, and can commit the two files apart.
+        let (ids, places) = committed(CHAIN_FILE);
+        let read = self.histories.chain_links(repository, &ids)?;
+        let mut commits: BTreeMap<&String, BTreeSet<&str>> = BTreeMap::new();
+        for (places, chain) in places.zip(&read.chains) {
+            for link in chain {
+                commits.entry(link).or_default().extend(&places.commits);
+            }
+        }
+        let chained = read
+            .rosters
+            .into_iter()
+            .filter(|(_, roster)| of_this_env(roster))
+            .map(|(key, roster)| Link::new(roster, commits.remove(&key).unwrap_or_default()))
+            .collect::<Result<_>>()?;
+        Ok(CommittedRosters {
+            keys,
+            chained,
+            vaults,
+        })
     }
 
     /// The anti-rollback ceiling for this environment, and whether Git could supply one.
     ///
     /// A committed revision counts toward the ceiling only if it parses as a roster for this
     /// project and environment *and* a maintainer of `current` (the roster being verified)
-    /// signed it; and `current` counts as superseded when a committed `chain.json` holds a
-    /// successor of it. The filters are load-bearing:
+    /// signed it; and `current` counts as superseded when a committed `keys.json` or `chain.json`
+    /// holds a successor of it. The filters are load-bearing:
     ///
     /// - Parsing leniently (skip, don't fail) means one committed `{}` cannot wedge every
     ///   write path forever. History is append-only, so a garbage revision never hides a real
@@ -1915,10 +2164,15 @@ impl Project {
     /// - The chain is what keeps every rollback caught. Roster N+1 is signed by a maintainer
     ///   of roster N, but N+1 need not be committed as `keys.json`: a squash merge of several
     ///   membership changes commits only the last, whose signer need not be a maintainer of
-    ///   N. Its predecessors are in the committed `chain.json`, so a committed chain that holds
-    ///   `current` and a next link that a maintainer of `current` signed counts as the version
+    ///   N. Its predecessors are in the committed `chain.json`, so a committed roster that
+    ///   follows `current` and that a maintainer of `current` signed counts as the version
     ///   after `current`. A forged one cannot carry that signature, so the denial of service
     ///   above stays closed.
+    ///
+    /// A maintainer removed in roster N+1 can sign another N+1 from N, which no version tells from
+    /// the team's. In each repository whose history is full, the line of `current` is refused
+    /// unless each roster in it came before every competitor ([`Line::refuse_competitors`]), and
+    /// a roster that follows a competitor that came later does not count toward the ceiling.
     ///
     /// `own` is the state of the repository that holds the project ([`Self::repo_state`]), and
     /// `outers` are the repositories that hold `root` as a submodule
@@ -1933,7 +2187,7 @@ impl Project {
     fn rollback_guard(
         &self,
         env: &str,
-        current: &Roster,
+        (current, chain): (&Roster, &Chain),
         (config, pin): (&Config, Option<&AnchorPin>),
         root: Option<(&Path, &str)>,
         own: &git::RepoState,
@@ -1972,103 +2226,60 @@ impl Project {
             }
         }
         let files = self.committed_signed_files(&repositories)?;
-        let folded_env = fold_name(env);
-        // This environment's committed `file`s, each read once by id from the repository that
-        // holds it.
-        let committed =
-            |file: &str| -> Result<Vec<CommittedFile>> {
-                let mut found = Vec::new();
-                for (at, (repository, _)) in repositories.iter().enumerate() {
-                    let mut paths: BTreeMap<&str, Vec<&[u8]>> = BTreeMap::new();
-                    for (held_in, path, id) in &files {
-                        if held_in == repository
-                            && signed_name(path)
-                                .is_some_and(|(env, name)| env == folded_env && name == file)
-                        {
-                            paths.entry(id).or_default().push(path);
-                        }
-                    }
-                    let ids: Vec<String> = paths.keys().map(|id| id.to_string()).collect();
-                    let blobs = self.histories.blobs(repository, &ids)?;
-                    found.extend(paths.into_values().zip(blobs).map(|(paths, bytes)| {
-                        CommittedFile {
-                            repository: at,
-                            bytes,
-                            paths,
-                        }
-                    }));
-                }
-                Ok(found)
-            };
+        let committed = repositories
+            .iter()
+            .zip(&files)
+            .map(|((repository, _), files)| self.committed_rosters(repository, files, env, current))
+            .collect::<Result<Vec<_>>>()?;
+
+        let line = Line::new(current, chain, &config.trust_anchor_fingerprint)?;
+        // Judged only where the history is full: past a cut, either roster can have come first.
+        let mut later = HashSet::new();
+        for (at, (((repository, from), head), rosters)) in
+            repositories.iter().zip(&heads).zip(&committed).enumerate()
+        {
+            if head.is_some() {
+                let held: Vec<&Link> = rosters.all().collect();
+                let merging = at == 0 && !tips.merging.is_empty();
+                later.extend(
+                    line.refuse_competitors(&held, merging, || git::ancestry(repository, from))?,
+                );
+            }
+        }
 
         let authorized: HashSet<String> = current
             .maintainers()
             .map(|m| m.sign_pubkey.clone())
             .collect();
+        let all = || committed.iter().flat_map(CommittedRosters::all);
+        let by_digest: HashMap<&str, &Roster> = all()
+            .map(|link| (link.digest.as_str(), &link.roster))
+            .collect();
         let mut highest = 0u64;
-        // A committed roster newer than `current` that no maintainer of `current` signed.
-        let mut newer_unsigned = false;
-        // In each repository, the `vault.enc` path of every folder that held a roster of this
-        // project and environment.
-        let mut vaults = vec![BTreeSet::new(); repositories.len()];
-        for file in committed(ROSTER_FILE)? {
-            let Ok(roster) = Roster::from_json(&file.bytes) else {
-                continue;
-            };
-            if roster.project_id != current.project_id || roster.env != current.env {
-                continue;
-            }
-            // `signed_name` found the folders above the file, so its path has a `/`.
-            for path in &file.paths {
-                let folder = path.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
-                vaults[file.repository].insert([&path[..folder], VAULT_FILE.as_bytes()].concat());
-            }
+        for link in committed.iter().flat_map(|rosters| &rosters.keys) {
             // One at or below `highest` cannot change the result, so its signature is not
             // checked.
-            if roster.roster_version <= highest {
-                continue;
-            }
-            if roster.is_signed_by_any(&authorized)? {
-                highest = highest.max(roster.roster_version);
-            } else if roster.roster_version > current.roster_version {
-                newer_unsigned = true;
+            if link.roster.roster_version > highest
+                && link.roster.is_signed_by_any(&authorized)?
+                && !follows_one_of(&link.digest, &later, &by_digest)
+            {
+                highest = link.roster.roster_version;
             }
         }
-        // Such a roster decides nothing alone (see the doc comment above). Every committed
-        // chain is read, not only the one beside the newer roster, since a squash can commit
-        // the two files apart, and a successor counts as `current` + 1, whatever number a
-        // longer chain carries.
-        if newer_unsigned && highest <= current.roster_version {
-            let digest = current.digest()?;
-            let superseded = committed(CHAIN_FILE)?.iter().any(|file| {
-                let Ok(chain) = Chain::from_json(&file.bytes) else {
-                    return false;
-                };
-                let (Some(at), Some(next)) = (
-                    chain.roster_at(current.roster_version),
-                    chain.roster_at(current.roster_version + 1),
-                ) else {
-                    return false;
-                };
-                at.digest().is_ok_and(|d| d == digest)
-                    && next
-                        .verify(Some(at), &config.trust_anchor_fingerprint, 0, env)
-                        .is_ok()
-            });
-            if superseded {
-                highest = current.roster_version + 1;
-            }
+        // A successor counts as `current` + 1, whatever number a longer chain carries.
+        if highest <= current.roster_version && all().any(|link| line.is_superseded_by(link)) {
+            highest = current.roster_version + 1;
         }
         // Decided before a cut history is reported, as the ceiling is, so a shallow submodule put
         // in place of the project folder cannot hide what the repository around it shows. A pin
         // that names the project says which one is right, so the history is not asked.
         if !pin.is_some_and(AnchorPin::names_the_project) {
             let current_project = ProjectKey::of(config);
-            for ((repository, _), head) in repositories.iter().zip(&heads) {
+            for (((repository, _), head), files) in repositories.iter().zip(&heads).zip(&files) {
                 if let Some(head) = head {
                     let committed: Vec<(&[u8], &String)> = files
                         .iter()
-                        .filter(|(held_in, path, _)| held_in == repository && config_name(path))
+                        .filter(|(_, path, _)| config_name(path))
                         .map(|(_, path, id)| (path.as_slice(), id))
                         .collect();
                     self.refuse_another_project(&current_project, repository, head, &committed)?;
@@ -2087,7 +2298,7 @@ impl Project {
         let vault_histories = repositories
             .into_iter()
             .zip(heads)
-            .zip(vaults)
+            .zip(committed.into_iter().map(|rosters| rosters.vaults))
             .enumerate()
             .filter_map(|(at, (((repo, _), head), mut found))| {
                 // The others in one order whatever order the walk found them in, which names the
@@ -2392,8 +2603,9 @@ impl Project {
         Ok(())
     }
 
-    /// Refuse while a `.gitattributes` rule makes git store one of the environment's signed
-    /// files in another form than the one checked out (see [`git::converting_attributes`]).
+    /// Refuse while an attributes rule makes git store one of the environment's signed files in
+    /// another form than the one checked out, or merge it other than as text (see
+    /// [`git::refused_attributes`]).
     /// Git matches the rules against the path it tracks, so the paths asked about are the exact
     /// ones and the spelling of each index entry that opens the file.
     ///
@@ -2403,12 +2615,11 @@ impl Project {
     /// cannot count, and the older file it replaced can be put back. Refusing while the rule
     /// applies keeps any change from being written under it. Removing the rule alone leaves the
     /// converted copy git already stored, which [`Self::refuse_converted_copies`] refuses.
-    fn refuse_converted_files(
-        &self,
-        env: &str,
-        root: &Path,
-        index: &[git::IndexEntry],
-    ) -> Result<()> {
+    ///
+    /// Under a merge rule git can keep one side of a merge with no conflict markers in the file.
+    /// Committed so, the changes of the other side are lost: a rotated or removed secret comes
+    /// back, in a vault that is new and validly signed.
+    fn refuse_attributes(&self, env: &str, root: &Path, index: &[git::IndexEntry]) -> Result<()> {
         let mut paths = [
             self.roster_path(env),
             self.chain_path(env),
@@ -2425,21 +2636,50 @@ impl Project {
             }
         }
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-        if let Some((path, attribute, value)) =
-            git::converting_attributes(root, &paths)?.into_iter().next()
-        {
-            return Err(Error::Verification(format!(
-                "a .gitattributes rule gives {} `{}: {}`, so git would store \
-                 it in another form than the one checked out, and rollback protection, which \
-                 reads the stored form, would not see what it holds. Remove the rule, then run \
-                 `git add --renormalize .bitfort` and commit: removing the rule alone leaves \
-                 the converted copy git already stored.",
-                crate::dotenv::escaped(path.as_bytes()),
-                crate::dotenv::escaped(attribute.as_bytes()),
-                crate::dotenv::escaped(value.as_bytes())
+        let Some((path, attribute, value)) =
+            git::refused_attributes(root, &paths)?.into_iter().next()
+        else {
+            return Ok(());
+        };
+        let rule = format!(
+            "{} `{}: {}`",
+            dotenv::escaped(path.as_bytes()),
+            dotenv::escaped(attribute.as_bytes()),
+            dotenv::escaped(value.as_bytes())
+        );
+        if attribute == git::MERGE_ATTRIBUTE {
+            // Any environment counts: a commit would record them all.
+            let unmerged = |name: &str| {
+                index.iter().any(|entry| {
+                    entry.stage != 0
+                        && entry.path.rsplit(|&b| b == b'/').next() == Some(name.as_bytes())
+                })
+            };
+            // `resolve` merges a vault and never a roster. Without the rule, the merge done again
+            // marks the conflict in `keys.json`, and that refusal names the way out.
+            let repair = if unmerged(ROSTER_FILE) || unmerged(CHAIN_FILE) {
+                "Two membership changes met in the open merge: abort the merge or rebase, remove \
+                 the rule and commit, then merge again."
+            } else if unmerged(VAULT_FILE) {
+                // A commit made now would record the one side git kept. The change is staged
+                // because git reads a deleted `.gitattributes` from the index.
+                "Remove the rule, then stage that change and run `bitfort resolve`."
+            } else {
+                "Remove the rule, then commit."
+            };
+            return Err(Error::Attributes(format!(
+                "a Git attributes rule gives {rule}, so git can keep one side of a merge \
+                 and drop the changes of the other side. {repair} To hide the diff only, \
+                 use `-diff`."
             )));
         }
-        Ok(())
+        Err(Error::Attributes(format!(
+            "a .gitattributes rule gives {rule}, so git would store it in another form than \
+             the one checked out, and rollback protection, which reads the stored form, \
+             would not see what it holds. Remove the rule, then run \
+             `git add --renormalize .bitfort` and commit: removing the rule alone leaves \
+             the converted copy git already stored."
+        )))
     }
 
     /// Refuse while git holds a signed file of the environment in another form than the file on
@@ -2641,7 +2881,7 @@ impl Project {
         }
         let outers = match &root {
             Some(root) => {
-                self.refuse_converted_files(env, root, &index)?;
+                self.refuse_attributes(env, root, &index)?;
                 self.refuse_converted_copies(env, root, &index)?;
                 let outers = git::superproject_roots(root)?;
                 self.refuse_a_copy(&config, root, &index, &outers)?;
@@ -2653,6 +2893,12 @@ impl Project {
             .as_deref()
             .map(|root| self.history_rel(env, root))
             .transpose()?;
+        let side = |stage| {
+            let path = own_vault.as_deref()?.as_bytes();
+            let entry = index.iter().find(|e| e.stage == stage && e.path == path)?;
+            Some(entry.id.clone())
+        };
+        let vault_sides = side(2).zip(side(3)).map(<[String; 2]>::from);
         let roster = self.load_roster(env)?;
         let chain = self.load_chain(env)?;
 
@@ -2679,7 +2925,7 @@ impl Project {
             }
             self.rollback_guard(
                 env,
-                &roster,
+                (&roster, &chain),
                 (&config, pin.as_ref()),
                 root.as_deref().zip(own_vault.as_deref()),
                 &own,
@@ -2699,6 +2945,7 @@ impl Project {
             guard,
             anchor_pinned: pin.is_some(),
             own_vault,
+            vault_sides,
             vault_histories,
         })
     }
@@ -4442,7 +4689,7 @@ mod tests {
 
         let err = refusal(project.verify_roster("development"));
         assert!(
-            matches!(&err, Error::Verification(m) if m.contains("a .gitattributes rule gives")
+            matches!(&err, Error::Attributes(m) if m.contains("a .gitattributes rule gives")
                 && m.contains("other/.bitfort")),
             "{err:?}"
         );
@@ -4958,14 +5205,15 @@ mod tests {
             paths: vec![VAULT_FILE.as_bytes().to_vec()],
         };
         assert_eq!(
-            first_replacement(&[history("own")], &[&listing()], &older),
+            first_replacement(&[history("own")], &[&listing()], &older, |_| true),
             Some(git::Replacement::Newer("b".into()))
         );
         assert_eq!(
             first_replacement(
                 &[history("own"), history("outer")],
                 &[&unchanged, &listing()],
-                &older
+                &older,
+                |_| true
             ),
             Some(git::Replacement::Replaced("b".into()))
         );
@@ -5505,14 +5753,16 @@ mod tests {
     }
 
     #[test]
-    fn vault_has_conflict_markers_reads_only_a_missing_file_as_clean() {
+    fn vault_awaits_merge_reads_only_a_missing_file_as_settled() {
         let (_dir, project, _id) = init_project();
+        let verified = project.verify_roster("development").unwrap();
+        let awaits = || project.vault_awaits_merge("development", &verified);
         let path = project.vault_path("development");
-        assert!(!project.vault_has_conflict_markers("development").unwrap());
+        assert!(!awaits().unwrap());
         std::fs::remove_file(&path).unwrap();
-        assert!(!project.vault_has_conflict_markers("development").unwrap());
+        assert!(!awaits().unwrap());
         std::fs::create_dir(&path).unwrap();
-        assert!(project.vault_has_conflict_markers("development").is_err());
+        assert!(awaits().is_err());
     }
 
     #[test]
@@ -5791,30 +6041,96 @@ mod tests {
         ));
     }
 
+    /// Replace the index entry of the development vault with unmerged ones: `stages` gives the
+    /// number of each and the blob it holds. `update-index --index-info` writes them directly.
+    fn unmerge_vault(project: &Project, stages: &[(u8, &str)]) {
+        let rel =
+            relativize_under_root(project.root(), &project.vault_path("development")).unwrap();
+        let mut entries = format!("0 {}\t{rel}\n", "0".repeat(40));
+        for (stage, blob) in stages {
+            entries.push_str(&format!("100644 {blob} {stage}\t{rel}\n"));
+        }
+        let mut update = std::process::Command::new("git")
+            .arg("-C")
+            .arg(project.root())
+            .args(["update-index", "--index-info"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut update.stdin.take().unwrap(), entries.as_bytes()).unwrap();
+        assert!(update.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_vault_that_is_one_side_of_an_open_merge_does_not_load() {
+        let (dir, project, id) = init_project();
+        git_init(dir.path());
+        git_commit_all(dir.path(), "init");
+        let path = project.vault_path("development");
+        let store = || {
+            let blob = run_git(dir.path(), &["hash-object", "-w", path.to_str().unwrap()]);
+            (blob.trim().to_string(), std::fs::read(&path).unwrap())
+        };
+        let rewrite = || {
+            let roster = project.load_roster("development").unwrap();
+            let vault = Vault::new("development");
+            project
+                .save_vault("development", &vault, &roster, &id)
+                .unwrap();
+        };
+        let (ours_id, ours) = store();
+        rewrite();
+        let (theirs_id, theirs) = store();
+        let crlf = String::from_utf8(theirs.clone())
+            .unwrap()
+            .replace('\n', "\r\n");
+        unmerge_vault(&project, &[(2, &ours_id), (3, &theirs_id)]);
+        let verified = project.verify_roster("development").unwrap();
+        for side in [ours.clone(), theirs, crlf.into_bytes()] {
+            std::fs::write(&path, side).unwrap();
+            assert!(matches!(
+                project.load_vault("development", &id, &verified),
+                Err(Error::OpenMerge { .. })
+            ));
+            assert!(project
+                .vault_awaits_merge("development", &verified)
+                .unwrap());
+        }
+
+        // Written again, it is the result of the merge, though the entry is still unmerged.
+        rewrite();
+        assert!(project.load_vault("development", &id, &verified).is_ok());
+        assert!(!project
+            .vault_awaits_merge("development", &verified)
+            .unwrap());
+        std::fs::write(&path, "<<<<<<< ours\n").unwrap();
+        assert!(project
+            .vault_awaits_merge("development", &verified)
+            .unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!project
+            .vault_awaits_merge("development", &verified)
+            .unwrap());
+
+        // With one side only, the other branch deleted the file: this one holds all there is.
+        std::fs::write(&path, ours).unwrap();
+        unmerge_vault(&project, &[(1, &theirs_id), (2, &ours_id)]);
+        let verified = project.verify_roster("development").unwrap();
+        assert!(project.load_vault("development", &id, &verified).is_ok());
+    }
+
     #[test]
     fn one_side_with_no_ancestor_is_an_incomplete_conflict() {
         // An unmerged entry that holds only our side is still a conflict, and must not read as
-        // "no merge in progress". `update-index --index-info` writes that entry directly.
+        // "no merge in progress".
         let (dir, project, id) = init_project();
         git_init(dir.path());
         git_commit_all(dir.path(), "init");
         let verified = project.verify_roster("development").unwrap();
 
-        let rel =
-            relativize_under_root(project.root(), &project.vault_path("development")).unwrap();
-        let blob = run_git(dir.path(), &["hash-object", "-w", &rel]);
-        let mut update = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir.path())
-            .args(["update-index", "--index-info"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        // Drop the merged entry, then add ours at stage 2.
-        let zero = "0".repeat(40);
-        let entries = format!("0 {zero}\t{rel}\n100644 {} 2\t{rel}\n", blob.trim());
-        std::io::Write::write_all(&mut update.stdin.take().unwrap(), entries.as_bytes()).unwrap();
-        assert!(update.wait().unwrap().success());
+        let path = project.vault_path("development");
+        let blob = run_git(dir.path(), &["hash-object", "-w", path.to_str().unwrap()]);
+        unmerge_vault(&project, &[(2, blob.trim())]);
 
         assert!(matches!(
             project.load_vault_conflict("development", &id, &verified),
@@ -6113,6 +6429,56 @@ mod tests {
         }
     }
 
+    /// The digest of a real roster is public, so anyone can sign a payload that names one. Only a
+    /// member of the roster it names is its author: not a stranger, nor someone who joined later.
+    #[test]
+    fn the_author_of_a_vault_is_a_member_of_the_roster_it_names() {
+        let [alice, bob, carol, mallory] = std::array::from_fn(|_| Identity::generate().unwrap());
+        let signed = |mut roster: Roster| {
+            roster.sign(&alice, "alice").unwrap();
+            roster
+        };
+        let founder = member(&alice, "alice", Role::Maintainer);
+        let with_bob = vec![founder.clone(), member(&bob, "bob", Role::Member)];
+        let before = signed(Roster::new_v1("proj-1", "development", with_bob));
+        let now = signed(Roster {
+            roster_version: 2,
+            prev_digest: Some(before.digest().unwrap()),
+            members: vec![founder, member(&carol, "carol", Role::Member)],
+            signatures: Vec::new(),
+            ..before.clone()
+        });
+        let (v1, v2) = (before.digest().unwrap(), now.digest().unwrap());
+        let mut chain = Chain::new();
+        chain.append(before).unwrap();
+        let verified = Verified {
+            roster: now,
+            chain,
+            guard: RollbackGuard::NoRepository,
+            anchor_pinned: false,
+            own_vault: None,
+            vault_sides: None,
+            vault_histories: Vec::new(),
+        };
+        let other = "0".repeat(64);
+        for (digest, signer, author) in [
+            (&v1, &alice, Author::Member),
+            (&v2, &carol, Author::Member),
+            (&v1, &bob, Author::Former),
+            (&v2, &bob, Author::Foreign),
+            (&v1, &carol, Author::Foreign),
+            (&v1, &mallory, Author::Foreign),
+            (&other, &alice, Author::Foreign),
+        ] {
+            let named = NamedRoster {
+                digest: digest.clone(),
+                signer: signer.sign_pubkey(),
+            };
+            let found = authors(&verified, vec![([1; 32], named)]).unwrap();
+            assert_eq!(found[&[1; 32]], author);
+        }
+    }
+
     /// An ancestor written before bob joined is not addressed to him, and the roster now lists
     /// him. That is history, not tampering: the merge degrades instead of stopping.
     #[test]
@@ -6135,6 +6501,7 @@ mod tests {
             guard: RollbackGuard::NoRepository,
             anchor_pinned: false,
             own_vault: None,
+            vault_sides: None,
             vault_histories: Vec::new(),
         };
         let base = merge_base(

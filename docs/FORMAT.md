@@ -49,7 +49,8 @@ re-split, and so a valid version-1 signature requires the matching signing priva
 - **Objects are closed.** Every JSON object here is parsed with unknown fields rejected. An
   implementation that adds an extension field writes a file this one refuses.
 - **`schema_version` is a ceiling, not a hint.** Each file carries one, and a value above the
-  version the reader knows (1 today) is refused rather than parsed on a best-effort basis.
+  version the reader knows (2 for `vault.enc`, 1 for the other files) is refused rather than parsed
+  on a best-effort basis. [`SPEC.md`](SPEC.md) §4.6 has the rules for reading an older one.
 - **Signatures are verified strictly.** Ed25519 verification rejects small-order keys and
   non-canonical encodings. An implementation using a permissive verifier would accept
   signatures this one refuses.
@@ -185,10 +186,11 @@ The plaintext inside is the JCS serialization of this field list:
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "project_id": "00112233445566778899aabbccddeeff",
   "env": "development",
   "roster_version": 1,
+  "roster_digest": "942b87eff581d52e535fb418af569d04b5a8226d805a72ab22b4b0669c87a674",
   "vars": { "API_KEY": "sk-test-123" },
   "written_at": "2026-01-02T03:04:05Z",
   "signature": { "signer": "ada", "sign_pubkey": "ed25519:...", "signature": "..." }
@@ -200,6 +202,11 @@ The plaintext inside is the JCS serialization of this field list:
 - `roster_version` names the roster this payload was written for. A reader authenticates it
   against that roster, taken from `keys.json` or from the `chain.json` link of that version, and
   refuses a payload no member of it signed.
+- `roster_digest` is the digest of that roster. A reader refuses a payload whose digest is another
+  one: two branches can each hold a roster of the same version.
+- Schema 1, which bitfort wrote before 0.4.0, has no `roster_digest`, and its signing view has none
+  either. A reader refuses a payload of schema 1 that carries one, a payload of schema 2 that carries
+  none, and a payload of schema 1 where the Git history holds a vault of schema 2.
 - The recipient count is checked against that roster when the version resolves to a known
   roster. A payload naming a version neither file holds is checked against `keys.json` and
   refused for drift, so no count is made.
@@ -309,7 +316,17 @@ bitfort-roster-v1
 
 ### Vault payload, two secrets, roster version 1
 
-Signing bytes, 235 bytes:
+Signing bytes, 318 bytes:
+
+```
+bitfort-vault-v1
+{"env":"development","project_id":"00112233445566778899aabbccddeeff","roster_digest":"942b87eff581d52e535fb418af569d04b5a8226d805a72ab22b4b0669c87a674","roster_version":1,"schema_version":2,"vars":{"API_KEY":"sk-test-123","DATABASE_URL":"postgres://localhost/app"},"written_at":"2026-01-02T03:04:05Z"}
+```
+
+- signature by A: `SS7wFTeeGJErailkcJIcg2cnPcit2fq9sQNUJ5m3llbpHoiR2HSnfhwp+eL/oI+CVeWqnpYeZkeOP56fQspUCw==`
+
+The same payload in schema 1, which is read and no longer written, has these signing bytes, 235
+bytes:
 
 ```
 bitfort-vault-v1
@@ -318,7 +335,7 @@ bitfort-vault-v1
 
 - signature by A: `3PRG0An/6Cy7DrkF8DM44HxNHY8fsSkZXLOGWkH4hXau0b7YbK/jNwka2e/2T5foqgkguN3u7xbnXTTlz8tBCg==`
 
-The plaintext that gets encrypted is that view plus the signature object, serialized by the same
+The plaintext that gets encrypted is the signing view plus the signature object, serialized by the same
 canonicalization.
 
 ### Invite blob for A
@@ -344,6 +361,6 @@ The format is public and the vectors above are the conformance suite. Two rules 
 security properties, and neither is optional:
 
 1. Verify the roster chain from the pinned anchor before trusting any member list.
-2. Verify the vault payload signature against the roster it names, and refuse a payload no
-   member of that roster signed. Encryption proves nothing about authorship: every `enc_pubkey`
+2. Verify the vault payload signature against the roster it names, by version and digest, and
+   refuse a payload no member of that roster signed. Encryption proves nothing about authorship: every `enc_pubkey`
    is public.

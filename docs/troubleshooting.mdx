@@ -17,10 +17,56 @@ Run `bitfort verify` for the specific reason. The usual causes:
   maintainer signature. Undo the edit and use `bitfort member add`.
 - **A merge combined two roster changes.** `keys.json` holds Git conflict markers. See
   [A membership change met another change](#a-membership-change-met-another-change).
+- **The history holds two rosters of one version.** See
+  [Two rosters have the same version](#two-rosters-have-the-same-version).
 - **The anchor does not match.** Roster version 1 must be signed by the identity pinned in
   `config.toml`. Compare `bitfort anchor` against the value your team published.
 - **`config.toml` names another project.** See
   [Another project is in place of yours](#another-project-is-in-place-of-yours).
+
+## Two rosters have the same version
+
+Each change to the members makes the next roster version. Two maintainers can each sign the same
+next version, and so can a maintainer whom you removed, from the roster before the removal. BitFort
+accepts only the one that was committed first.
+
+**`another roster v5 came first in this history`** means that a later commit put another roster in
+place of the first one. The message names the commit that holds the first one. First check who made
+that commit. If your team did not make it, `git revert` does not help: remove that person's push
+access, reset the branch to the commit before it, force-push, and make your later changes again.
+
+If the named commit is your team's, find the later commit, and check who made it:
+
+```bash
+git log --full-history -- .bitfort/environments/<env>/keys.json
+```
+
+Take it out, then make the restored vault the newest one. A maintainer checks the values before the
+commit:
+
+```bash
+git revert <commit>
+bitfort rotate
+```
+
+To revert a merge commit, add `-m 1`. If an honest maintainer made the change, make it again now, on
+top of the first roster.
+
+**`this history holds two rosters v5, and neither came first`** means that the two are on two
+branches, or that a merge joined them. Git shows no order there, so BitFort refuses both, and
+`git revert` does not help.
+
+- If a merge is open and not committed, do not commit it. Follow
+  [A membership change met another change](#a-membership-change-met-another-change).
+- If your change is not on the remote yet, note it, take the remote's branch with
+  `git fetch && git reset --hard @{upstream}`, and make the change again. The reset discards your
+  local commits and changes, so save the ones you want to keep first.
+- If the merge is on the remote, first remove the push access of anyone who should not have it. Then
+  reset the branch to the commit before the merge, force-push it, and make again the changes that
+  came after it. Each clone then takes the new branch with the command above.
+
+An environment that you deleted and created again with the same name has two rosters at version 1.
+Give the new one another name.
 
 ## Another project is in place of yours
 
@@ -112,6 +158,54 @@ bitfort rotate
 ```
 
 `rotate` warns that the vault repeats an older version. Check the values before you commit.
+
+## The vault has the format of bitfort 0.3
+
+Version 0.4.0 changed the format of the vault. It reads a vault that 0.3 wrote, and the next command
+that writes the vault saves the new format. After that is committed, a vault in the 0.3 format is
+refused: it does not say which roster it was written for, so it can be a copy from another branch.
+Version 0.3 cannot read the new format, so upgrade every member and every CI job together. It says
+that the vault has an ``unknown field `roster_digest` ``.
+
+Restore the newer vault with the command that the message gives, sign it again, and commit:
+
+```bash
+git checkout <commit> -- .bitfort/environments/<env>/vault.enc
+bitfort rotate
+```
+
+The restored vault does not hold a value that someone set with 0.3 after that commit. They upgrade
+and run their `bitfort set` command again.
+
+If the message says that a member who has left signed the newer vault, there is none to restore. Run
+`git log -- .bitfort/environments/<env>` and check that your team made the last change to the vault.
+Then run `bitfort rotate` and commit. Do not restore a vault that a member who has left wrote: it
+holds the values of that member. With no identity, as in CI, `bitfort verify` cannot see who wrote
+a vault, and can name the commit of such a one as the newer one.
+
+If `bitfort resolve` gives this message, one of the two branches still has a 0.3 vault. Stop with
+`git merge --abort` or `git rebase --abort`. On the branch with the 0.3 vault, run
+`git log -- .bitfort/environments/<env>` and check that your team made the last change to the vault:
+a copy from another branch can hold values that a member there must not read. Then run
+`bitfort rotate` and commit, and join the branches with `git merge`. If you ran `rotate` on both branches, git also
+reports a conflict in `.bitfort/config.toml`, where only the date of the rotation differs: keep one
+side of it, then run `bitfort resolve`. A rebase does not help: it replays the commit with the 0.3
+vault again. In a `git cherry-pick` or a `git merge --squash`, undo it with `git reset --merge`,
+then repeat the change with `bitfort` commands on your branch.
+
+## The vault was written for another roster
+
+Two branches can each change the members, and then each has a roster of the same version. The message
+says that `vault.enc` belongs to the roster of the other branch. Someone copied the file from there,
+or replaced `keys.json`.
+
+Find the commit with `git log -- .bitfort/environments/<env>`, and take it out with `git revert`.
+The vault then repeats an older version, so the commands refuse it. Check the values, sign the vault
+again, and commit. Do not restore the vault of the commit you took out:
+
+```bash
+bitfort rotate
+```
 
 ## Rollback protection is not enforced in a shallow clone
 
@@ -227,6 +321,27 @@ changed on both sides needs `--ours` or `--theirs`.
 If `resolve` says that a side was written for an older roster, do not settle it here. See
 [A membership change met another change](#a-membership-change-met-another-change).
 
+If the message says that the vault has an open merge and the file holds only one side of it, Git
+left no conflict markers. The repair is the same command.
+
+## A Git attributes rule stops the merge
+
+The message says that a Git attributes rule gives a file `merge: unset`, or another `merge`
+value. A rule such as `*.enc binary` does this. Under it, Git keeps one side of a merge, and a
+secret that was changed or removed on the other side can come back.
+
+If the message says that two membership changes met, abort the merge or the rebase first. Do the
+steps below, then merge again and follow
+[A membership change met another change](#a-membership-change-met-another-change).
+
+1. Remove the rule from `.gitattributes`, or from `.git/info/attributes`. To hide the encrypted
+   text in diffs, use `-diff` in its place.
+2. If a merge is open, stage that change with `git add .gitattributes`, then run
+   `bitfort resolve`.
+3. Commit the change.
+4. Check the values. A merge that was committed under the rule can hold older ones, and BitFort
+   does not find it.
+
 ## A membership change met another change
 
 One side added or removed a member while the other side changed the same environment, and a
@@ -234,7 +349,10 @@ merge stopped on it. BitFort refuses two cases:
 
 - **Both sides changed the roster.** Git leaves conflict markers in `keys.json`. `verify`,
   `status` and the commands that read or change secrets or members say that two membership
-  changes met, and print the steps below. A signed roster cannot be merged line by line.
+  changes met, and print the steps below. A signed roster cannot be merged line by line. To keep
+  one side of `keys.json` does not help: the commands then say that this history holds two rosters
+  of one version, and `resolve` does not merge the vault, because a member whom the other side
+  removed could then open the other side's secrets.
 - **One side of the vault was written for an older roster.** `resolve` names the side and the
   roster versions, and says whether the commit is yours or the remote's. A vault opens for every
   member of the roster it was written for, a member removed since included. If the commit is
@@ -267,3 +385,15 @@ Do not commit the merge. Do your change again on top of the remote's:
 The rebase replays your commits on top of the remote's, so a commit of yours that was written
 for the old roster does not reach the remote. BitFort prints these steps with the folder of your
 environment.
+
+In a `git cherry-pick` or a `git merge --squash`, undo it with `git reset --merge`, then repeat the
+change with `bitfort` commands on your branch.
+
+**`git does not record which commit the other side of the vault came from`** means that a command
+such as `git stash pop`, `git am` or `git cherry-pick --no-commit` stopped on the vault. BitFort
+cannot see for which members the other side was written, so `resolve` does not merge it. Take the
+environment folder from `HEAD`, then repeat your own `bitfort set` or `bitfort member` commands:
+
+```bash
+git checkout HEAD -- .bitfort/environments/<env>
+```

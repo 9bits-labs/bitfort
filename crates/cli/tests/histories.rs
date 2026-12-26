@@ -1,7 +1,8 @@
 //! Generated attacks on the git history of a project.
 //!
 //! A team writes one value after another. An attacker can push any commit, and holds no key that
-//! signs for a member, but can have a vault encrypted again by someone who opens it.
+//! signs for a member, but can have a vault encrypted again by someone who opens it, and can be a
+//! maintainer whom the team removed.
 //! proptest generates a sequence of steps of both, each history is written with one
 //! `git fast-import`, and the real binary reads the secret at its end. The rule is stated
 //! without looking at how BitFort checks it: `get` refuses, or it gives a value that no value
@@ -29,7 +30,9 @@ use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
 use bitfort_core::Identity;
-use common::{bf, encrypted_twice, files_under, git, git_command, invite_for, project, raw_bf};
+use common::{
+    bf, copy_tree, encrypted_twice, files_under, git, git_command, invite_for, project, raw_bf,
+};
 use proptest::prelude::*;
 use proptest::test_runner::{RngSeed, TestRunner};
 
@@ -81,8 +84,11 @@ struct Commit {
 /// The signed files, made once: the histories only put them in different orders.
 struct Fixtures {
     reader: Identity,
-    /// The project before and after the owner removes a member.
+    /// The project before and after the owner removes a maintainer.
     rosters: [Files; 2],
+    /// The project as the removed maintainer changes it from the one before the removal: with one
+    /// more member, and without the owner.
+    forks: [Files; 2],
     /// The vault of each version, under each of the two rosters: the file the team wrote, and the
     /// same signed payload encrypted again.
     vaults: [Vec<(Entry, Entry)>; 2],
@@ -115,7 +121,11 @@ fn fixtures() -> &'static Fixtures {
         };
         let start = |by: &Identity| {
             let dir = tempfile::tempdir().unwrap();
-            run(dir.path(), by, &["init", "--no-agents-md"]);
+            run(
+                dir.path(),
+                by,
+                &["init", "--no-agents-md", "--name", "owner"],
+            );
             run(
                 dir.path(),
                 by,
@@ -144,9 +154,26 @@ fn fixtures() -> &'static Fixtures {
         run(
             dir,
             &owner,
-            &["member", "add", &invite_for(&leaver, "leaver")],
+            &[
+                "member",
+                "add",
+                &invite_for(&leaver, "leaver"),
+                "--maintainer",
+            ],
         );
         let (with_leaver, vaults_with_leaver) = snapshot();
+        let fork = |change: &[&str]| {
+            let copy = tempfile::tempdir().unwrap();
+            copy_tree(&dir.join(DIR), &copy.path().join(DIR));
+            run(copy.path(), &leaver, change);
+            run(copy.path(), &leaver, &["set", &format!("{KEY}=fork")]);
+            read_project(copy.path())
+        };
+        let friend = invite_for(&attacker, "friend");
+        let forks = [
+            fork(&["member", "add", &friend]),
+            fork(&["--yes", "member", "rm", "owner"]),
+        ];
         run(dir, &owner, &["--yes", "member", "rm", "leaver"]);
         let (without_leaver, vaults_without_leaver) = snapshot();
         Fixtures {
@@ -154,6 +181,7 @@ fn fixtures() -> &'static Fixtures {
             owners_other: foreign(&owner),
             reader,
             rosters: [with_leaver, without_leaver],
+            forks,
             vaults: [vaults_with_leaver, vaults_without_leaver],
         }
     })
@@ -195,6 +223,18 @@ enum Step {
     PutVaultAgain(usize),
     /// Put back the roster from before the removal.
     OldRoster,
+    /// Put the project that the removed maintainer made, by its place in [`Fixtures::forks`], in
+    /// place of the team's. Before the removal that change would be a maintainer's.
+    Fork(usize),
+    /// Merge a line that forks at any commit and holds that project.
+    MergeFork {
+        from: usize,
+        fork: usize,
+        /// Keep the tree of `main` (`-s ours`).
+        ours: bool,
+        /// Make `main` the second parent.
+        main_second: bool,
+    },
     ForeignConfig(Foreign),
     /// Put back the real `config.toml`, or change only how git stores it.
     RealConfig(Stored),
@@ -231,6 +271,8 @@ impl Step {
             PutVault(_)
             | PutVaultAgain(_)
             | OldRoster
+            | Fork(_)
+            | MergeFork { .. }
             | ForeignConfig(_)
             | RealConfig(_)
             | Replace { .. }
@@ -406,6 +448,14 @@ impl History {
         intact.then_some((version, roster))
     }
 
+    /// Whether `main` ever held the roster from after the removal.
+    fn removed(&self) -> bool {
+        let after = fixtures().rosters[1].get(ROSTER[0]);
+        self.mains
+            .iter()
+            .any(|&commit| self.commits[commit].tree.files.get(ROSTER[0]) == after)
+    }
+
     /// Record a new version, made from `from` under `roster`.
     fn write(&mut self, from: usize, roster: usize) -> Option<usize> {
         if self.versions.len() == VERSIONS {
@@ -490,6 +540,24 @@ impl History {
                     put(path, real[0][path].clone());
                 }
             }
+            Step::Fork(fork) => {
+                if !self.removed() {
+                    return None;
+                }
+                tree.files.extend(fixtures().forks[*fork].clone());
+            }
+            Step::MergeFork {
+                from,
+                fork,
+                ours,
+                main_second,
+            } => {
+                if !self.removed() {
+                    return None;
+                }
+                let files = fixtures().forks[*fork].clone();
+                (tree, parents) = self.merge(*from, files, *ours, *main_second);
+            }
             Step::ForeignConfig(of) => {
                 store_config(&mut tree.files, &of.files()[CONFIG], Stored::Plain);
             }
@@ -525,20 +593,11 @@ impl History {
                 ours,
                 main_second,
             } => {
-                let from = from % self.commits.len();
-                let mut line = self.commits[from].tree.clone();
-                line.files.insert("side".into(), file("side"));
+                let mut files = Files::from([("side".into(), file("side"))]);
                 if let Some(n) = vault {
-                    let vault = self.vault(n % self.versions.len());
-                    line.files.insert(VAULT.into(), vault);
+                    files.insert(VAULT.into(), self.vault(n % self.versions.len()));
                 }
-                if !ours {
-                    tree = line.clone();
-                }
-                parents.push(self.commit(vec![from], line));
-                if *main_second {
-                    parents.reverse();
-                }
+                (tree, parents) = self.merge(*from, files, *ours, *main_second);
             }
         }
         if parents.len() > 1 || tree != *self.tree() {
@@ -546,6 +605,26 @@ impl History {
             self.mains.push(commit);
         }
         Some(())
+    }
+
+    /// Commit a line that forks at `from` and holds `files`, for the merge that [`Step::Merge`]
+    /// describes. Returns the tree and the parents of the merge.
+    fn merge(
+        &mut self,
+        from: usize,
+        files: Files,
+        ours: bool,
+        main_second: bool,
+    ) -> (Tree, Vec<usize>) {
+        let from = from % self.commits.len();
+        let mut line = self.commits[from].tree.clone();
+        line.files.extend(files);
+        let tree = if ours { self.tree() } else { &line }.clone();
+        let mut parents = vec![self.main(), self.commit(vec![from], line)];
+        if main_second {
+            parents.reverse();
+        }
+        (tree, parents)
     }
 
     /// The history as `git fast-import` reads it. The last commit is the one `main` is at.
@@ -686,6 +765,12 @@ fn the_histories_of_known_defects_are_refused() {
         moved,
         config,
     };
+    let merge_fork = |main_second| MergeFork {
+        from: 1,
+        fork: 1,
+        ours: false,
+        main_second,
+    };
     let known: Vec<(&str, Vec<Step>)> = vec![
         ("an older vault put back", vec![Set, PutVault(0)]),
         (
@@ -763,6 +848,26 @@ fn the_histories_of_known_defects_are_refused() {
             vec![Remove, OldRoster, PutVaultAgain(0)],
         ),
         (
+            "a second roster of a removed maintainer",
+            vec![Remove, Fork(0)],
+        ),
+        (
+            "a second roster of a removed maintainer, without the owner",
+            vec![Read, Remove, Read, Set, Fork(1)],
+        ),
+        (
+            "a second roster of a removed maintainer, under commits with old dates",
+            vec![Remove, Read, Backdate(7), Fork(1), Backdate(7)],
+        ),
+        (
+            "a second roster from a line that began before the removal",
+            vec![Remove, merge_fork(false)],
+        ),
+        (
+            "the same, with main as the second parent",
+            vec![Remove, merge_fork(true)],
+        ),
+        (
             "the project replaced after a read, under commits with old dates",
             vec![
                 Read,
@@ -833,6 +938,10 @@ fn attack_step() -> impl Strategy<Value = Step> {
         2 => (1..12usize).prop_map(Step::Backdate),
         5 => (from, prop::option::weighted(0.7, n()), any::<bool>(), any::<bool>()).prop_map(
             |(from, vault, ours, main_second)| Step::Merge { from, vault, ours, main_second }
+        ),
+        2 => (0..2usize).prop_map(Step::Fork),
+        2 => (n(), 0..2usize, any::<bool>(), any::<bool>()).prop_map(
+            |(from, fork, ours, main_second)| Step::MergeFork { from, fork, ours, main_second }
         ),
     ]
 }

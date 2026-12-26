@@ -27,10 +27,11 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::chain::Chain;
 use crate::error::{Error, Result};
 use crate::identity::{DecryptionKey, Identity};
-use crate::roster::{Roster, Signature};
+use crate::roster::{display_name, Roster, Signature};
 
-/// Current on-disk payload schema.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Current on-disk payload schema. A payload of version 1, which bitfort wrote before 0.4.0, holds
+/// no `roster_digest`; it is still read, under the rule of docs/SPEC.md §4.6.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Domain-separation tag prepended to the JCS bytes before signing, so a vault signature
 /// can never be confused with a signature over a roster or any other BitFort payload.
@@ -131,12 +132,25 @@ pub struct Vault {
 }
 
 /// What a check of git history compares the file a vault was decrypted from by.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct VaultFile {
     /// Its [`version`].
     pub version: [u8; 32],
-    /// The [`payload_id`] of what it holds.
+    /// The [`Document::payload_id`] of what it holds.
     pub payload: [u8; 32],
+    /// The roster it was written for, where the payload names one by digest
+    /// ([`Document::names_roster_by_digest`]) and its signature verifies.
+    pub named_roster: Option<NamedRoster>,
+}
+
+/// What a signed payload says of its roster. Whether that is a roster of this environment, and the
+/// signer one of its members, is for the caller to check: anyone can encrypt a payload to a roster
+/// and sign it with a new key, or commit the vault of another environment.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct NamedRoster {
+    pub digest: String,
+    /// The public key that signed the payload.
+    pub signer: String,
 }
 
 /// Names only. A derived `Debug` puts every secret into whatever prints it - a panic
@@ -205,6 +219,10 @@ struct Document<'a> {
     project_id: Cow<'a, str>,
     env: Cow<'a, str>,
     roster_version: u64,
+    /// The [`Roster::digest`] of the roster the payload was written for. `None` only in a payload
+    /// of schema 1.
+    #[serde(default)]
+    roster_digest: Option<Cow<'a, str>>,
     vars: Cow<'a, Secrets>,
     written_at: Cow<'a, str>,
     signature: Signature,
@@ -216,8 +234,18 @@ struct Document<'a> {
 /// `project_id` and `env` bind the payload to one environment of one project, which is what
 /// stops a vault being replayed across either. `roster_version` names the roster it was
 /// encrypted to, so a reader can see a vault and a roster that have drifted apart.
+/// `roster_digest` tells that roster from another one of the same version: two branches can each
+/// hold one, and a vault copied between them passed every other check.
 #[derive(Serialize)]
 struct SigningView<'a> {
+    #[serde(flatten)]
+    fields: SigningViewV1<'a>,
+    roster_digest: Option<&'a str>,
+}
+
+/// What is signed in a payload of schema 1.
+#[derive(Serialize)]
+struct SigningViewV1<'a> {
     schema_version: u32,
     project_id: &'a str,
     env: &'a str,
@@ -227,22 +255,32 @@ struct SigningView<'a> {
 }
 
 impl Document<'_> {
-    /// This document's signing view, so the bytes are built one way whether they are about to
-    /// be signed or about to be verified. `signature` is not in it - which is also why a
-    /// document may be signed after it is built, from exactly the fields that get written.
-    fn signing_view(&self) -> SigningView<'_> {
-        SigningView {
+    /// Whether the payload is of a schema that names its roster by digest. The schema version is
+    /// signed, so which of the two signing views applies cannot be changed.
+    fn names_roster_by_digest(&self) -> bool {
+        self.schema_version >= 2
+    }
+
+    /// This document's signing bytes, built one way whether they are about to be signed or about
+    /// to be verified. `signature` is not in them - which is also why a document may be signed
+    /// after it is built, from exactly the fields that get written.
+    fn signing_bytes(&self) -> Result<Vec<u8>> {
+        let fields = SigningViewV1 {
             schema_version: self.schema_version,
             project_id: &self.project_id,
             env: &self.env,
             roster_version: self.roster_version,
             vars: &self.vars,
             written_at: &self.written_at,
+        };
+        if !self.names_roster_by_digest() {
+            return crate::roster::signing_bytes(SIGNING_DOMAIN, &fields);
         }
-    }
-
-    fn signing_bytes(&self) -> Result<Vec<u8>> {
-        crate::roster::signing_bytes(SIGNING_DOMAIN, &self.signing_view())
+        let view = SigningView {
+            fields,
+            roster_digest: self.roster_digest.as_deref(),
+        };
+        crate::roster::signing_bytes(SIGNING_DOMAIN, &view)
     }
 
     /// The hash of the signed content (`signing_bytes`), the signing key and the 64 bytes of the
@@ -256,19 +294,34 @@ impl Document<'_> {
         hasher.update(signing_bytes);
         Some(hasher.finalize().into())
     }
+
+    /// The [`VaultFile`] of `armored`, the file this document was read from.
+    fn file(&self, armored: &[u8], signing_bytes: &[u8]) -> Option<VaultFile> {
+        Some(VaultFile {
+            version: version(armored)?,
+            payload: self.payload_id(signing_bytes)?,
+            named_roster: self
+                .roster_digest
+                .as_deref()
+                .filter(|_| self.names_roster_by_digest() && self.signature.verifies(signing_bytes))
+                .map(|digest| NamedRoster {
+                    digest: digest.to_string(),
+                    signer: self.signature.sign_pubkey.clone(),
+                }),
+        })
+    }
 }
 
-/// What identifies the signed payload that the `armored` file holds, whatever file it was
-/// encrypted into: [`Document::payload_id`]. `None` for a file `key` does not open, or one that
-/// holds no payload.
+/// A committed vault that `key` opens, for comparing it with others. `None` for a file `key` does
+/// not open, or one that holds no payload.
 ///
-/// The signature is not verified here. An answer is only compared with another: a payload equal
-/// to one [`Vault::decrypt`] accepted holds the same content under the same signature, so it was
-/// verified there.
-pub(crate) fn payload_id(armored: &[u8], key: &DecryptionKey) -> Option<[u8; 32]> {
+/// The payload is not authenticated here. A [`VaultFile::payload`] is only compared with another:
+/// one equal to that of a vault [`Vault::decrypt`] accepted holds the same content under the same
+/// signature, so it was verified there.
+pub(crate) fn open_committed(armored: &[u8], key: &DecryptionKey) -> Option<VaultFile> {
     let plaintext = armor_decrypt(std::str::from_utf8(armored).ok()?, key).ok()?;
     let document: Document = serde_json::from_slice(&plaintext).ok()?;
-    document.payload_id(&Zeroizing::new(document.signing_bytes().ok()?))
+    document.file(armored, &Zeroizing::new(document.signing_bytes().ok()?))
 }
 
 /// What identifies a version of a vault: the hash of the age file inside the armor. The parser
@@ -433,7 +486,7 @@ impl Vault {
     /// What identifies the file this vault was decrypted from, so a check of that file judges the
     /// bytes that were decrypted, not a second read. `None` for a vault built in memory.
     pub(crate) fn file(&self) -> Option<VaultFile> {
-        self.file
+        self.file.clone()
     }
 
     /// Date this vault, when it is written, after `source`, a vault its values come from, as one
@@ -508,8 +561,8 @@ impl Vault {
     ///
     /// `identity` must hold a signing key listed in `roster`: only a member may author a
     /// vault, and [`Vault::decrypt`] enforces the same rule on the way back in. The payload
-    /// records the roster's `project_id` and `roster_version`, binding the ciphertext to the
-    /// environment and roster it was written for.
+    /// records the roster's `project_id`, `roster_version` and digest, binding the ciphertext to
+    /// the environment and roster it was written for.
     ///
     /// Callers must verify `roster` first (see [`crate::project::Project::verify_roster`]);
     /// encrypting to an unverified roster is what sends secrets to a rogue key.
@@ -531,13 +584,14 @@ impl Vault {
 
         // Build the document first and sign it second, from its own signing view. The bytes
         // that get signed are then literally the ones that get written, rather than a second
-        // copy of the same six fields that a later edit could let drift (invariant 4). The
-        // placeholder never reaches the signature: `signing_view` does not include it.
+        // copy of the same fields that a later edit could let drift (invariant 4). The
+        // placeholder never reaches the signature: `signing_bytes` does not include it.
         let mut document = Document {
             schema_version: SCHEMA_VERSION,
             project_id: Cow::Borrowed(&roster.project_id),
             env: Cow::Borrowed(&self.env),
             roster_version: roster.roster_version,
+            roster_digest: Some(Cow::Owned(roster.digest()?)),
             vars: Cow::Borrowed(&self.vars),
             written_at: Cow::Owned(crate::clock::now_rfc3339_after(&self.written_after)),
             signature: Signature::placeholder(),
@@ -556,14 +610,17 @@ impl Vault {
     /// `chain` holds for the version it names. The caller must have verified both.
     ///
     /// Decryption alone proves only that this identity is a recipient - nothing about who
-    /// produced the file. Five checks follow it, and every one refuses rather than warns:
+    /// produced the file. Six checks follow it, and every one refuses rather than warns:
     /// the payload's `env` must match the directory it was loaded from and its `project_id`
     /// the roster's, so a vault cannot be replayed across environments or projects; the
     /// signature must verify over the payload's signing bytes, so the `vars` are exactly what
     /// the signer wrote; the signing key must belong to a member of that roster, so a file
     /// written by anyone else - including someone with repo write access and no key at all -
-    /// is refused; and the ciphertext must be addressed to as many keys as that roster has
-    /// members, so a member cannot quietly add an outside key to the audience.
+    /// is refused; the ciphertext must be addressed to as many keys as that roster has
+    /// members, so a member cannot quietly add an outside key to the audience; and the payload
+    /// must name that roster by its digest, so a vault written for another roster of the same
+    /// version is refused. A payload of schema 1 has no digest to check
+    /// ([`crate::project::Project::vault_replaced_by`] says where one is refused).
     ///
     /// **Authenticating against the roster the payload names, not always the current one**, is
     /// what keeps an authentic older vault readable. A vault written before a membership change
@@ -591,23 +648,24 @@ impl Vault {
                      this member was added: restore it from git history, or have a member who \
                      can open it re-encrypt it.",
                     current.roster_version,
-                    crate::roster::display_name(&member.name)
+                    display_name(&member.name)
                 )),
                 _ => e,
             }
         })?;
-        let document: Document = serde_json::from_slice(&plaintext).map_err(Error::serde)?;
-        crate::error::check_schema("vault", document.schema_version, SCHEMA_VERSION)?;
+        let document: Document = crate::error::from_json("vault", &plaintext, SCHEMA_VERSION)?;
         if document.env != expected_env {
             return Err(Error::VaultOrigin(format!(
                 "env mismatch: vault says '{}', loaded from '{}'",
-                document.env, expected_env
+                display_name(&document.env),
+                expected_env
             )));
         }
         if document.project_id != current.project_id {
             return Err(Error::VaultOrigin(format!(
                 "project mismatch: vault says '{}', this project is '{}'",
-                document.project_id, current.project_id
+                display_name(&document.project_id),
+                current.project_id
             )));
         }
 
@@ -643,7 +701,7 @@ impl Vault {
             return Err(Error::VaultOrigin(format!(
                 "the '{expected_env}' vault's signature does not verify; its contents were \
                  modified after '{}' signed it",
-                crate::roster::display_name(&member.name)
+                display_name(&member.name)
             )));
         }
         // The audience: the ciphertext must open for that roster and for nobody else. A member
@@ -664,6 +722,23 @@ impl Vault {
             }
         }
 
+        // Two branches can each hold a roster of this version. A vault copied from one to the
+        // other would be encrypted again by the next write, to a member whom its own roster
+        // removed.
+        let digest = match written_for {
+            _ if !document.names_roster_by_digest() => None,
+            Some(roster) => Some(roster.digest()?),
+            None => document.roster_digest.as_deref().map(str::to_string),
+        };
+        if document.roster_digest.as_deref() != digest.as_deref() {
+            return Err(Error::VaultOrigin(format!(
+                "the '{expected_env}' vault was written for another roster v{} than the one \
+                 here. Someone copied vault.enc from another branch, or replaced keys.json: take \
+                 the environment folder whole from one commit.",
+                document.roster_version
+            )));
+        }
+
         // Last, because a name this shape means an authorized writer produced bad content,
         // which is a different report from a forgery - and checking it before the signature
         // would let an unauthenticated payload choose which error the user sees.
@@ -671,9 +746,7 @@ impl Vault {
             crate::dotenv::check_key(key)?;
         }
 
-        let file = version(armored.as_bytes())
-            .zip(document.payload_id(&signing_bytes))
-            .map(|(version, payload)| VaultFile { version, payload });
+        let file = document.file(armored.as_bytes(), &signing_bytes);
         let vars = document.vars.into_owned();
         let admitted = vars
             .keys()
@@ -843,6 +916,7 @@ mod format_vectors {
             project_id: Cow::Owned(roster.project_id.clone()),
             env: Cow::Owned(roster.env.clone()),
             roster_version: roster.roster_version,
+            roster_digest: Some(Cow::Owned(roster.digest().unwrap())),
             vars: Cow::Owned(Secrets(vars)),
             written_at: Cow::Owned(WRITTEN_AT.to_string()),
             signature: Signature::placeholder(),
@@ -975,7 +1049,8 @@ mod format_vectors {
         let expected = concat!(
             "bitfort-vault-v1\n",
             r#"{"env":"development","project_id":"00112233445566778899aabbccddeeff","#,
-            r#""roster_version":1,"schema_version":1,"#,
+            r#""roster_digest":"942b87eff581d52e535fb418af569d04b5a8226d805a72ab22b4b0669c87a674","#,
+            r#""roster_version":1,"schema_version":2,"#,
             r#""vars":{"API_KEY":"sk-test-123","DATABASE_URL":"postgres://localhost/app"},"#,
             r#""written_at":"2026-01-02T03:04:05Z"}"#,
         );
@@ -983,16 +1058,27 @@ mod format_vectors {
             String::from_utf8(doc.signing_bytes().unwrap()).unwrap(),
             expected
         );
-        assert_eq!(doc.signing_bytes().unwrap().len(), 235);
-        assert_eq!(
-            doc.signature.signature,
-            "3PRG0An/6Cy7DrkF8DM44HxNHY8fsSkZXLOGWkH4hXau0b7YbK/jNwka2e/2T5foqgkguN3u7xbnXTTlz8tBCg=="
-        );
+        assert_eq!(doc.signing_bytes().unwrap().len(), 318);
+        assert_eq!(doc.signature.signature, "SS7wFTeeGJErailkcJIcg2cnPcit2fq9sQNUJ5m3llbpHoiR2HSnfhwp+eL/oI+CVeWqnpYeZkeOP56fQspUCw==");
 
         // And the plaintext that gets encrypted is the signed view plus the signature.
         let written = String::from_utf8(serde_jcs::to_vec(&doc).unwrap()).unwrap();
         assert!(written.starts_with(r#"{"env":"development","project_id":"#));
         assert!(written.contains(r#""signer":"ada""#));
+
+        // Schema 1, which is read and no longer written: the same without the digest.
+        let mut old = doc;
+        old.schema_version = 1;
+        let expected = expected
+            .replace(r#""roster_digest":"942b87eff581d52e535fb418af569d04b5a8226d805a72ab22b4b0669c87a674","#, "")
+            .replace(r#""schema_version":2"#, r#""schema_version":1"#);
+        let bytes = old.signing_bytes().unwrap();
+        assert_eq!(String::from_utf8(bytes.clone()).unwrap(), expected);
+        assert_eq!(bytes.len(), 235);
+        assert_eq!(
+            Signature::create(&a, "ada", &bytes).signature,
+            "3PRG0An/6Cy7DrkF8DM44HxNHY8fsSkZXLOGWkH4hXau0b7YbK/jNwka2e/2T5foqgkguN3u7xbnXTTlz8tBCg=="
+        );
     }
 
     /// The invite blob a new member hands a maintainer: the prefix, then standard base64 of
@@ -1232,29 +1318,33 @@ mod format_vectors {
             project_id in text(),
             env in text(),
             roster_version in proptest::arbitrary::any::<u64>(),
+            roster_digest in text(),
             written_at in text(),
+            schema_version in 1..=SCHEMA_VERSION,
         ) {
             let doc = Document {
-                schema_version: SCHEMA_VERSION,
+                schema_version,
                 project_id: Cow::Owned(project_id.clone()),
                 env: Cow::Owned(env.clone()),
                 roster_version,
+                roster_digest: Some(Cow::Owned(roster_digest.clone())),
                 vars: Cow::Owned(Secrets(vars.clone())),
                 written_at: Cow::Owned(written_at.clone()),
                 signature: Signature::placeholder(),
             };
+            let mut view = serde_json::json!({
+                "schema_version": schema_version,
+                "project_id": project_id,
+                "env": env,
+                "roster_version": roster_version,
+                "vars": vars,
+                "written_at": written_at,
+            });
+            if schema_version > 1 {
+                view["roster_digest"] = roster_digest.into();
+            }
             let mut want = String::from("bitfort-vault-v1\n");
-            rfc8785(
-                &serde_json::json!({
-                    "schema_version": 1,
-                    "project_id": project_id,
-                    "env": env,
-                    "roster_version": roster_version,
-                    "vars": vars,
-                    "written_at": written_at,
-                }),
-                &mut want,
-            );
+            rfc8785(&view, &mut want);
             proptest::prop_assert_eq!(String::from_utf8(doc.signing_bytes().unwrap()).unwrap(), want);
         }
 
@@ -1441,17 +1531,19 @@ mod tests {
 
         let read = open(&armored, &alice, &roster, "development").unwrap();
         let file = read.file().unwrap();
+        let payload_id =
+            |armored: &str| open_committed(armored.as_bytes(), key).map(|file| file.payload);
         for copy in [&armored, &again, &edited] {
-            assert_eq!(payload_id(copy.as_bytes(), key), Some(file.payload));
+            assert_eq!(payload_id(copy), Some(file.payload));
         }
         assert_ne!(version(again.as_bytes()), Some(file.version));
 
         // The same values signed again are another payload, in the same second too.
         let signed_again = read.encrypt(&roster, &alice).unwrap();
-        assert_ne!(payload_id(signed_again.as_bytes(), key), Some(file.payload));
+        assert_ne!(payload_id(&signed_again), Some(file.payload));
         // A key it is not encrypted to reads nothing.
         let stranger = Identity::generate().unwrap();
-        assert_eq!(payload_id(armored.as_bytes(), stranger.as_ref()), None);
+        assert!(open_committed(armored.as_bytes(), stranger.as_ref()).is_none());
     }
 
     #[test]
@@ -1812,7 +1904,7 @@ mod tests {
 
         assert!(matches!(
             open(&future, &alice, &r, "development"),
-            Err(Error::UnsupportedSchema("vault", 2, 1))
+            Err(Error::UnsupportedSchema("vault", 3, 2))
         ));
     }
 
@@ -1833,6 +1925,115 @@ mod tests {
             matches!(&err, Error::VaultOrigin(m) if m.contains("does not verify")),
             "expected a signature rejection, got {err:?}"
         );
+    }
+
+    /// `document` signed again as `identity`, and encrypted to `roster`.
+    fn resign(mut document: Document, identity: &Identity, roster: &Roster) -> String {
+        document.signature =
+            Signature::create(identity, "alice", &document.signing_bytes().unwrap());
+        reseal(&document, &roster.recipients().unwrap())
+    }
+
+    /// Two branches can each hold a roster of one version. The payload names the one it was
+    /// written for by digest, so the vault of one is refused beside the other, though the signer
+    /// is in both and both have one number of members.
+    #[test]
+    fn a_vault_of_another_roster_of_the_same_version_is_refused() {
+        let [alice, bob, mallory] = [(); 3].map(|()| Identity::generate().unwrap());
+        let removed = roster(&[(&alice, "alice"), (&bob, "bob")]);
+        let kept = roster(&[(&alice, "alice"), (&mallory, "mallory")]);
+        let armored = sample().encrypt(&removed, &alice).unwrap();
+        assert!(open(&armored, &alice, &removed, "development").is_ok());
+        let refused = |err: Error| {
+            assert!(
+                matches!(&err, Error::VaultOrigin(m) if m.contains("written for another roster v1")),
+                "expected a digest rejection, got {err:?}"
+            );
+        };
+        refused(open(&armored, &alice, &kept, "development").unwrap_err());
+
+        // The link of the chain that the payload names is compared too.
+        let mut chain = Chain::new();
+        chain.append(kept).unwrap();
+        let mut next = roster(&[(&alice, "alice")]);
+        next.roster_version = 2;
+        refused(Vault::decrypt(&armored, &alice, &next, &chain, "development").unwrap_err());
+    }
+
+    /// The payload that builds before 0.4.0 wrote has no digest, and still opens. Neither schema
+    /// can pass for the other.
+    #[test]
+    fn a_payload_without_a_digest_opens_only_as_schema_1() {
+        let alice = Identity::generate().unwrap();
+        let r = roster(&[(&alice, "alice")]);
+        let armored = sample().encrypt(&r, &alice).unwrap();
+        let payload = |schema_version, digest: Option<&str>| {
+            let mut document = document_of(&armored, &alice);
+            document.schema_version = schema_version;
+            document.roster_digest = digest.map(|digest| Cow::Owned(digest.to_string()));
+            open(&resign(document, &alice, &r), &alice, &r, "development")
+        };
+        let digest = r.digest().unwrap();
+        let old = payload(1, None).unwrap();
+        assert_eq!(old.vars(), sample().vars());
+        assert_eq!(old.file().unwrap().named_roster, None);
+        let signer = |vault: Vault| vault.file().unwrap().named_roster.map(|named| named.signer);
+        assert_eq!(
+            signer(payload(2, Some(&digest)).unwrap()),
+            Some(alice.sign_pubkey())
+        );
+        for (schema_version, digest) in [(1, Some(&*digest)), (2, None)] {
+            let err = payload(schema_version, digest).unwrap_err();
+            assert!(matches!(err, Error::VaultOrigin(_)), "{err:?}");
+        }
+        // Schema 1 signs no digest, so one added to it does not break the signature.
+        let mut document = document_of(&armored, &alice);
+        document.schema_version = 1;
+        document.roster_digest = None;
+        let unsigned = document.signing_bytes().unwrap();
+        document.roster_digest = Some(Cow::Owned(digest));
+        assert_eq!(document.signing_bytes().unwrap(), unsigned);
+
+        // What the next write makes of it has the digest.
+        let written = old.encrypt(&r, &alice).unwrap();
+        assert_eq!(
+            signer(open(&written, &alice, &r, "development").unwrap()),
+            Some(alice.sign_pubkey())
+        );
+    }
+
+    /// A payload that names a version no roster here has is left to the check of the versions.
+    #[test]
+    fn a_vault_ahead_of_its_roster_opens_as_ahead() {
+        let alice = Identity::generate().unwrap();
+        let r = roster(&[(&alice, "alice")]);
+        let mut next = r.clone();
+        next.roster_version = 2;
+        let armored = sample().encrypt(&next, &alice).unwrap();
+        let vault = open(&armored, &alice, &r, "development").unwrap();
+        assert!(matches!(vault.drift(&r), Drift::Ahead { .. }));
+    }
+
+    /// What a committed payload says of its roster counts only when the signature verifies.
+    #[test]
+    fn a_committed_vault_names_its_roster_only_when_the_signature_verifies() {
+        let alice = Identity::generate().unwrap();
+        let r = roster(&[(&alice, "alice")]);
+        let armored = sample().encrypt(&r, &alice).unwrap();
+        let named_roster = |armored: &str| {
+            open_committed(armored.as_bytes(), alice.as_ref())
+                .unwrap()
+                .named_roster
+        };
+        let named = NamedRoster {
+            digest: r.digest().unwrap(),
+            signer: alice.sign_pubkey(),
+        };
+        assert_eq!(named_roster(&armored), Some(named));
+        let mut document = document_of(&armored, &alice);
+        document.roster_version += 1;
+        let changed = reseal(&document, &r.recipients().unwrap());
+        assert_eq!(named_roster(&changed), None);
     }
 
     #[test]

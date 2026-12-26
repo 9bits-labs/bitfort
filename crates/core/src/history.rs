@@ -24,11 +24,13 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::chain::Chain;
 use crate::config::ProjectKey;
 use crate::error::{Error, Result};
 use crate::git::{self, Held, Revision, Written};
 use crate::identity::{DecryptionKey, B64};
-use crate::vault::VaultFile;
+use crate::roster::Roster;
+use crate::vault::{NamedRoster, VaultFile};
 
 /// Changed when nothing that an earlier build kept can be read as this one's. A change to the rule
 /// of one field of [`Saved`] renames that field instead, and the others are still read.
@@ -51,12 +53,22 @@ struct Saved {
     /// to 0.3.0 could drop files that are still in the history: a build reads only the walk that
     /// its own rule kept.
     signed_walk: Option<Signed>,
-    /// The content of each roster or chain blob read so far, base64, by blob id. An id names its
+    /// The content of each roster or config blob read so far, base64, by blob id. An id names its
     /// content, so the kept bytes are the blob.
     blobs: BTreeMap<String, String>,
+    /// The rosters of each chain blob read so far, by blob id, each as its key in `links`. Every
+    /// chain repeats the rosters of the ones before it, so all of them as blobs would grow with
+    /// the square of the number of membership changes.
+    #[serde(default)]
+    chains: BTreeMap<String, Vec<String>>,
+    /// Each roster that `chains` names, by the SHA-256 of its JSON, signatures included.
+    #[serde(default)]
+    links: BTreeMap<String, Roster>,
     /// The history of each vault read so far, at the paths it was last read at. Not `vaults`,
     /// which kept one path each up to 0.2.1, nor `vault_listings`, which kept no
-    /// [`Vault::files`] up to 0.2.3: a build reads only the listings it wrote.
+    /// [`Vault::files`] up to 0.2.3: a build reads only the listings it wrote. For the same
+    /// reason what a key found is in [`Vault::opened`], not in `compared`, which kept no
+    /// [`Compared::named`] up to 0.3.1.
     #[serde(default)]
     vault_histories: Vec<Vault>,
     /// The first projects of each `config.toml` read so far, at the paths it was last read at. Not
@@ -74,6 +86,8 @@ impl Saved {
             grafts: grafts.to_string(),
             signed_walk: None,
             blobs: BTreeMap::new(),
+            chains: BTreeMap::new(),
+            links: BTreeMap::new(),
             vault_histories: Vec::new(),
             began_as: Vec::new(),
         }
@@ -100,7 +114,8 @@ struct Vault {
     revisions: Vec<KeptRevision>,
     /// Each file the revisions hold: its version in hex, and its blob id.
     files: Vec<(String, String)>,
-    compared: Option<Compared>,
+    #[serde(default)]
+    opened: Option<Compared>,
 }
 
 /// Which files one key found to hold the same signed payload. Only hashes of the encrypted files
@@ -114,6 +129,16 @@ struct Compared {
     files: BTreeSet<String>,
     /// The versions among them that hold one payload, for each payload in more than one file.
     same: Vec<Vec<String>>,
+    /// The versions among them whose payload names its roster by digest, and what it says.
+    named: Vec<(String, NamedRoster)>,
+}
+
+/// What [`Histories::compare`] found among the files of one vault's history.
+pub(crate) struct Payloads {
+    /// The versions that hold one signed payload, for each payload in more than one file.
+    pub same: Vec<Vec<[u8; 32]>>,
+    /// The versions whose payload names its roster by digest, and what it says.
+    pub named: Vec<([u8; 32], NamedRoster)>,
 }
 
 /// One vault's history: its commits, and the blob id of each version they hold.
@@ -136,7 +161,7 @@ impl VaultListing {
 
     /// The revisions, with one name for every version that holds the same signed payload: that of
     /// `current` for its payload, so [`git::replaced_by`] reads a payload encrypted again as the
-    /// version it repeats. `same` is what [`Histories::same_payloads`] found.
+    /// version it repeats. `same` is [`Payloads::same`].
     pub(crate) fn united(
         &self,
         same: &[Vec<[u8; 32]>],
@@ -161,6 +186,13 @@ impl VaultListing {
     }
 }
 
+/// The rosters of some committed chains.
+pub(crate) struct ChainLinks {
+    /// For each chain asked about, the key in `rosters` of each roster it holds.
+    pub chains: Vec<Vec<String>>,
+    pub rosters: BTreeMap<String, Roster>,
+}
+
 /// A revision as it is kept: commit, parents, and what it holds at each path, a version in hex.
 type KeptRevision = (String, Vec<String>, Vec<Held<String>>);
 
@@ -179,7 +211,7 @@ struct FirstProjects {
 #[derive(Debug)]
 struct Store {
     file: PathBuf,
-    /// The repository's `shallow` file and `info/grafts`, and their digests when it was opened.
+    /// The repository's `shallow` file and `info/grafts`, and their named when it was opened.
     inputs: [PathBuf; 2],
     shallow: String,
     grafts: String,
@@ -305,11 +337,13 @@ impl Histories {
                 .iter()
                 .flat_map(|signed| signed.written.iter().map(|(_, _, id)| id))
                 .collect();
-            let blobs = std::mem::take(&mut kept.saved.blobs);
-            kept.saved.blobs = blobs
-                .into_iter()
-                .filter(|(id, _)| named.contains(id))
-                .collect();
+            let chains = &mut kept.saved.chains;
+            chains.retain(|id, _| named.contains(id));
+            // Up to 0.3.1 the chains were kept here too.
+            let blobs = &mut kept.saved.blobs;
+            blobs.retain(|id, _| named.contains(id) && !chains.contains_key(id));
+            let linked: BTreeSet<&String> = kept.saved.chains.values().flatten().collect();
+            kept.saved.links.retain(|key, _| linked.contains(key));
             if let Some(store) = kept.store.as_ref().filter(|store| store.inputs_unchanged()) {
                 store.save(&kept.saved);
             }
@@ -317,24 +351,24 @@ impl Histories {
         }
     }
 
-    /// [`git::committed_files`] limited to the paths `keep` accepts: every such file a commit in
-    /// the history of `tips` wrote at a path `pattern` matches, each once. Kept from the walk made
-    /// for the same tips; when the tips moved, only the commits new to the walk are read, and the
-    /// files of commits the tips no longer reach are dropped.
+    /// [`git::written_files`] limited to the paths `keep` accepts: every such file a commit in
+    /// the history of `tips` wrote at a path `pattern` matches, with that commit. Kept from the walk
+    /// made for the same tips; when the tips moved, only the commits new to the walk are read, and
+    /// the files of commits the tips no longer reach are dropped.
     pub(crate) fn signed_files(
         &self,
         repo_dir: &Path,
         tips: &[String],
         pattern: &str,
         keep: impl Fn(&[u8]) -> bool,
-    ) -> Result<Vec<(Vec<u8>, String)>> {
+    ) -> Result<Vec<Written>> {
         let prior = self.with(repo_dir, |kept| {
             let signed = kept.saved.signed_walk.as_ref()?;
             (signed.pattern == pattern)
                 .then(|| Some((decode_written(&signed.written)?, signed.tips.clone())))?
         });
-        let written = match prior {
-            Some((written, walked)) if same_commits(&walked, tips) => written,
+        match prior {
+            Some((written, walked)) if same_commits(&walked, tips) => Ok(written),
             prior => {
                 // On any failure in an update the history is read again in full, which is what
                 // the first walk does.
@@ -350,10 +384,9 @@ impl Histories {
                     kept.saved.signed_walk = Some(signed);
                     kept.changed = true;
                 });
-                written
+                Ok(written)
             }
-        };
-        Ok(git::distinct_files(written))
+        }
     }
 
     /// [`git::read_blobs`], with the content of each blob read once kept.
@@ -389,6 +422,54 @@ impl Histories {
                     .ok_or_else(|| Error::Git("git read fewer blobs than were asked".into()))
             })
             .collect()
+    }
+
+    /// The rosters that each chain in `ids`, blob ids, holds. A blob that is no chain holds none,
+    /// and is read again each time: a later build may read it as one.
+    pub(crate) fn chain_links(&self, repo_dir: &Path, ids: &[String]) -> Result<ChainLinks> {
+        let missing: Vec<String> = self.with(repo_dir, |kept| {
+            let read = &kept.saved.chains;
+            ids.iter()
+                .filter(|id| !read.contains_key(*id))
+                .cloned()
+                .collect()
+        });
+        if !missing.is_empty() {
+            let mut read = Vec::new();
+            git::each_file(repo_dir, &missing, |id, blob| {
+                if let Ok(chain) = Chain::from_json(&blob) {
+                    read.push((id, chain.rosters));
+                }
+            })?;
+            self.with(repo_dir, |kept| -> Result<()> {
+                for (id, rosters) in read {
+                    let mut keys = Vec::with_capacity(rosters.len());
+                    for roster in rosters {
+                        let json = serde_json::to_vec(&roster).map_err(Error::serde)?;
+                        let key = hex::encode(Sha256::digest(json));
+                        kept.saved.links.entry(key.clone()).or_insert(roster);
+                        keys.push(key);
+                    }
+                    kept.saved.chains.insert(id.to_string(), keys);
+                    kept.changed = true;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(self.with(repo_dir, |kept| {
+            let chains: Vec<Vec<String>> = ids
+                .iter()
+                .map(|id| kept.saved.chains.get(id).cloned().unwrap_or_default())
+                .collect();
+            let rosters = chains
+                .iter()
+                .flatten()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter_map(|key| Some((key.clone(), kept.saved.links.get(key)?.clone())))
+                .collect();
+            ChainLinks { chains, rosters }
+        }))
     }
 
     /// [`git::path_history`] at `rel_paths` from `head` (HEAD's commit), each file read as a vault
@@ -457,7 +538,7 @@ impl Histories {
                 .iter()
                 .map(|(version, blob)| (hex::encode(version), blob.clone()))
                 .collect(),
-            compared: None,
+            opened: None,
         };
         // One listing per vault, named by its own path: one read at fewer paths is out of date.
         // What was compared stays true of the files, whatever history holds them.
@@ -467,7 +548,7 @@ impl Histories {
                 .iter()
                 .position(|other| other.paths.first() == rel_paths.first())
             {
-                vault.compared = vaults.swap_remove(at).compared;
+                vault.opened = vaults.swap_remove(at).opened;
             }
             vaults.push(vault);
             kept.changed = true;
@@ -485,14 +566,14 @@ impl Histories {
     /// version with other members, so neither the order of the commits nor the number of keys a
     /// file is encrypted to rules one out. The files compared last are kept, so nothing is opened
     /// again until a new one appears.
-    pub(crate) fn same_payloads(
+    pub(crate) fn compare(
         &self,
         repo_dir: &Path,
         rel_path: &[u8],
         listing: &VaultListing,
         current: &VaultFile,
         key: &DecryptionKey,
-    ) -> Result<Vec<Vec<[u8; 32]>>> {
+    ) -> Result<Payloads> {
         let key_id = hex::encode(Sha256::digest(key.enc_pubkey()));
         let files = || {
             listing
@@ -504,12 +585,23 @@ impl Histories {
         let of_vault = |vault: &&mut Vault| vault.paths.first().is_some_and(|p| p == rel_path);
         let kept = self.with(repo_dir, |kept| {
             let vault = kept.saved.vault_histories.iter_mut().find(of_vault)?;
-            let compared = vault.compared.as_ref()?;
-            (compared.key == key_id && files().all(|file| compared.files.contains(&file)))
-                .then(|| decode_groups(&compared.same))?
+            let opened = vault.opened.as_ref()?;
+            (opened.key == key_id && files().all(|file| opened.files.contains(&file))).then(
+                || {
+                    let named = opened.named.iter();
+                    Some(Payloads {
+                        same: decode_groups(&opened.same)?,
+                        named: named
+                            .map(|(version, roster)| {
+                                Some((decode_version(version)?, roster.clone()))
+                            })
+                            .collect::<Option<_>>()?,
+                    })
+                },
+            )?
         });
-        if let Some(same) = kept {
-            return Ok(same);
+        if let Some(payloads) = kept {
+            return Ok(payloads);
         }
 
         let others: Vec<String> = listing
@@ -519,8 +611,18 @@ impl Histories {
             .map(|(_, blob)| blob.clone())
             .collect();
         let mut by_payload = BTreeMap::from([(current.payload, vec![current.version])]);
-        for (version, payload) in payload_ids(repo_dir, &others, key)? {
-            by_payload.entry(payload).or_default().push(version);
+        // The current file too: what is kept also answers for another one.
+        let own = current.named_roster.clone();
+        let mut named: Vec<_> = own
+            .map(|roster| (current.version, roster))
+            .into_iter()
+            .collect();
+        for file in open_all(repo_dir, &others, key)? {
+            by_payload
+                .entry(file.payload)
+                .or_default()
+                .push(file.version);
+            named.extend(file.named_roster.map(|roster| (file.version, roster)));
         }
         let same: Vec<Vec<[u8; 32]>> = by_payload
             .into_values()
@@ -533,14 +635,18 @@ impl Histories {
                 .iter()
                 .map(|versions| versions.iter().map(hex::encode).collect())
                 .collect(),
+            named: named
+                .iter()
+                .map(|(version, roster)| (hex::encode(version), roster.clone()))
+                .collect(),
         };
         self.with(repo_dir, |kept| {
             if let Some(vault) = kept.saved.vault_histories.iter_mut().find(of_vault) {
-                vault.compared = Some(compared);
+                vault.opened = Some(compared);
                 kept.changed = true;
             }
         });
-        Ok(same)
+        Ok(Payloads { same, named })
     }
 
     /// The projects a `config.toml` named first ([`git::first_versions`]) in the history of `head`,
@@ -602,14 +708,9 @@ impl Histories {
     }
 }
 
-/// The version and the [`crate::vault::payload_id`] of each vault in `ids`, blob ids, that `key`
-/// opens. Opening a file costs far more than reading it, so git's one listing feeds a thread for
+/// Each vault in `ids`, blob ids, that `key` opens. Opening a file costs far more than reading it, so git's one listing feeds a thread for
 /// each processor, through a queue that holds a few files at a time.
-fn payload_ids(
-    repo_dir: &Path,
-    ids: &[String],
-    key: &DecryptionKey,
-) -> Result<Vec<([u8; 32], [u8; 32])>> {
+fn open_all(repo_dir: &Path, ids: &[String], key: &DecryptionKey) -> Result<Vec<VaultFile>> {
     let threads = git::processors().min(ids.len());
     let (send, receive) = mpsc::sync_channel::<Vec<u8>>(threads);
     // Owned by the threads alone: when none is left, a send fails instead of waiting for room.
@@ -624,10 +725,7 @@ fn payload_ids(
                         queue.recv().ok()
                     };
                     std::iter::from_fn(next)
-                        .filter_map(|blob| {
-                            let payload = crate::vault::payload_id(&blob, key)?;
-                            Some((crate::vault::version(&blob)?, payload))
-                        })
+                        .filter_map(|blob| crate::vault::open_committed(&blob, key))
                         .collect::<Vec<_>>()
                 })
             })
@@ -938,7 +1036,7 @@ mod tests {
             .signed_files(repo, tips, PATTERN, |_| true)
             .unwrap();
         histories.flush();
-        files
+        git::distinct_files(files)
     }
 
     /// The listing [`git::path_history`] gives for HEAD, as a set, each file as its bytes.
@@ -1043,7 +1141,7 @@ mod tests {
                     .collect();
                 for version in versions {
                     let answer = |history: &[Revision<Vec<u8>>]| {
-                        git::replaced_by(history, &paths, &version)
+                        git::replaced_by(history, &paths, &version, |_| true)
                             .map(|r| std::mem::discriminant(&r))
                     };
                     prop_assert_eq!(answer(&before), answer(&after), "{} -> {}", old, new);
@@ -1179,13 +1277,11 @@ mod tests {
             added_at: "2026-10-29T00:00:00Z".into(),
         };
         let both = Roster::new_v1("p", "dev", vec![member(&alice, "a"), member(&bob, "b")]);
-        let one = Roster::new_v1("p", "dev", vec![member(&alice, "a")]);
-        // Vaults that hold the same values under one signature: made in one second. A payload
-        // names only the version of its roster, so rosters with other members give one payload.
+        // Vaults that hold the same values under one signature: made in one second.
         let (current, repeated) = loop {
-            let [a, b] = [&both, &one].map(|roster| {
-                let armored = Vault::new("dev").encrypt(roster, &alice).unwrap();
-                Vault::decrypt(&armored, &alice, roster, &Chain::new(), "dev")
+            let [a, b] = [(); 2].map(|()| {
+                let armored = Vault::new("dev").encrypt(&both, &alice).unwrap();
+                Vault::decrypt(&armored, &alice, &both, &Chain::new(), "dev")
                     .map(|vault| (armored, vault.file().unwrap()))
                     .unwrap()
             });
@@ -1221,10 +1317,9 @@ mod tests {
         let head = run_git(repo, &["rev-parse", "HEAD"]).trim().to_string();
         let compare = |listing: &VaultListing, key: &Identity| {
             let histories = Histories::default();
-            let same =
-                histories.same_payloads(repo, VAULT.as_bytes(), listing, &current, key.as_ref());
+            let found = histories.compare(repo, VAULT.as_bytes(), listing, &current, key.as_ref());
             histories.flush();
-            same
+            found.map(|found| (found.same, found.named.into_iter().collect::<BTreeSet<_>>()))
         };
         let histories = Histories::default();
         let mut listing = histories
@@ -1233,14 +1328,25 @@ mod tests {
         histories.flush();
         let repeated = crate::vault::version(versions[0].as_bytes()).unwrap();
         let same = vec![vec![current.version, repeated]];
-        assert_eq!(compare(&listing, &alice).unwrap(), same);
+        let roster = NamedRoster {
+            digest: both.digest().unwrap(),
+            signer: alice.sign_pubkey(),
+        };
+        let [first, second] = versions
+            .each_ref()
+            .map(|armored| crate::vault::version(armored.as_bytes()).unwrap());
+        // The file they are compared with is among them: what is kept also answers for another one.
+        let named = [current.version, first, second].map(|version| (version, roster.clone()));
+        let named = BTreeSet::from(named);
+        let found = (same, named);
+        assert_eq!(compare(&listing, &alice).unwrap(), found);
 
         // A later process with the same key opens no file again: git has no such blobs. Another
         // key opens them.
         for blob in listing.files.values_mut() {
             *blob = "0".repeat(40);
         }
-        assert_eq!(compare(&listing, &alice).unwrap(), same);
+        assert_eq!(compare(&listing, &alice).unwrap(), found);
         assert!(compare(&listing, &bob).is_err());
 
         let record = std::fs::read_to_string(repo.join(".git/bitfort/history")).unwrap();
@@ -1262,10 +1368,11 @@ mod tests {
         let histories = Histories::default();
         histories.vault_history(repo, &ids[0], &paths).unwrap();
         histories.with(repo, |kept| {
-            kept.saved.vault_histories[0].compared = Some(Compared {
+            kept.saved.vault_histories[0].opened = Some(Compared {
                 key: "k".into(),
                 files: BTreeSet::new(),
                 same: Vec::new(),
+                named: Vec::new(),
             });
         });
         histories.vault_history(repo, &ids[1], &paths).unwrap();
@@ -1274,7 +1381,7 @@ mod tests {
                 panic!("one listing for one vault");
             };
             assert_eq!(vault.head, ids[1]);
-            assert_eq!(vault.compared.as_ref().unwrap().key, "k");
+            assert_eq!(vault.opened.as_ref().unwrap().key, "k");
         });
     }
 
@@ -1441,7 +1548,7 @@ mod tests {
 
     #[test]
     fn a_walk_is_not_kept_when_the_history_was_cut_during_it() {
-        // Found in review: the digests of `shallow` and `info/grafts` were read when the record
+        // Found in review: the named of `shallow` and `info/grafts` were read when the record
         // was, so a `git fetch --depth` during a walk kept the walk under the other key.
         let specs: Vec<Spec> = (0..3)
             .map(|i| Spec {
@@ -1465,6 +1572,72 @@ mod tests {
     }
 
     #[test]
+    fn each_roster_of_the_chains_is_kept_once() {
+        let mut rosters = vec![Roster::new_v1("p", "dev", Vec::new())];
+        for _ in 0..2 {
+            rosters.push(rosters.last().unwrap().amend().unwrap());
+        }
+        let chain = |rosters: &[Roster]| {
+            let mut chain = Chain::new();
+            chain.rosters.extend_from_slice(rosters);
+            serde_json::to_string(&chain).unwrap()
+        };
+        let (dir, _) = build_one([8, 8, 8, 8]);
+        let repo = dir.path();
+        let path = repo.join("blob");
+        let blobs = [
+            chain(&rosters[..2]),
+            chain(&rosters),
+            "no chain".to_string(),
+        ];
+        let ids = blobs.map(|text| {
+            std::fs::write(&path, text).unwrap();
+            let id = run_git(repo, &["hash-object", "-w", "blob"]);
+            id.trim().to_string()
+        });
+        let walk = |ids: &[String]| {
+            let written: Vec<Written> = ids
+                .iter()
+                .map(|id| ("c".into(), PATHS[1].into(), id.clone()))
+                .collect();
+            let histories = Histories::default();
+            histories.with(repo, |kept| {
+                kept.saved.signed_walk = Some(encode_signed(PATTERN, &[], &written));
+                // As a record of 0.3.1 holds it.
+                kept.saved.blobs.insert(ids[0].clone(), String::new());
+                kept.changed = true;
+            });
+            histories
+        };
+        for _ in 0..2 {
+            // The second time from the record on disk.
+            let histories = walk(&ids);
+            let read = histories.chain_links(repo, &ids).unwrap();
+            histories.flush();
+            assert_eq!(read.rosters.len(), 3);
+            let versions: Vec<Vec<u64>> = read
+                .chains
+                .iter()
+                .map(|keys| {
+                    keys.iter()
+                        .map(|key| read.rosters[key].roster_version)
+                        .collect()
+                })
+                .collect();
+            assert_eq!(versions, [vec![1, 2], vec![1, 2, 3], vec![]]);
+            let saved = Store::open(repo).unwrap().load();
+            assert_eq!((saved.chains.len(), saved.links.len()), (2, 3));
+            assert!(saved.blobs.is_empty());
+        }
+        // What no chain of the walk holds any more is not kept.
+        for (ids, kept) in [(&ids[..1], (1, 2)), (&ids[2..], (0, 0))] {
+            walk(ids).flush();
+            let saved = Store::open(repo).unwrap().load();
+            assert_eq!((saved.chains.len(), saved.links.len()), kept);
+        }
+    }
+
+    #[test]
     fn a_blob_no_walk_names_is_not_kept() {
         // Found in review: blobs read for a walk that later moved on were kept for good, and could
         // fill the record up to its limit.
@@ -1476,7 +1649,7 @@ mod tests {
         let roster = histories
             .signed_files(repo, &tips, PATTERN, |_| true)
             .unwrap()[0]
-            .1
+            .2
             .clone();
         let other = run_git(repo, &["rev-parse", &format!("{}:{}", ids[0], PATHS[3])]);
         histories
@@ -1557,7 +1730,7 @@ mod tests {
             let files = histories
                 .signed_files(repo, &ids, pattern, |_| true)
                 .unwrap();
-            let paths: Vec<&[u8]> = files.iter().map(|(path, _)| path.as_slice()).collect();
+            let paths: Vec<&[u8]> = files.iter().map(|(_, path, _)| path.as_slice()).collect();
             assert_eq!(paths, [path.as_bytes()]);
         }
     }

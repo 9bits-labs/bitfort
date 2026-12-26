@@ -223,6 +223,29 @@ pub fn git_try(dir: &Path, args: &[&str]) -> bool {
     git_command(dir).args(args).status().unwrap().success()
 }
 
+/// A clone of `from`, made with the extra arguments `args`.
+pub fn clone(from: &Path, args: &[&str]) -> TempDir {
+    let to = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", from.display());
+    git(
+        to.path(),
+        &[&["clone", "-q"][..], args, &[&url, "."]].concat(),
+    );
+    to
+}
+
+/// What a git command in `dir` prints, without the white space around it.
+pub fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = git_command(dir).args(args).output().unwrap();
+    assert!(out.status.success(), "git {args:?} failed");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// The commit id of HEAD.
+pub fn head(dir: &Path) -> String {
+    git_out(dir, &["rev-parse", "HEAD"])
+}
+
 /// The project, through the same API the tool uses, so the on-disk layout is not spelled out
 /// again in each test file.
 pub fn project(dir: &Path) -> Project {
@@ -368,42 +391,21 @@ pub fn help_for(path: &[&str]) -> String {
     String::from_utf8(out.stdout).expect("help output is not UTF-8")
 }
 
-/// Parse the `Commands:` block of a `--help` page into the subcommand names it lists, leaving
-/// out clap's own `help`, which is not a `bitfort` command.
-///
-/// clap indents each entry by two spaces and puts the name first, so the name is the first
-/// token of an indented line. The block ends at the next unindented line (`Options:`).
+/// The subcommand names that a `--help` page lists, without clap's own `help`, which is not a
+/// `bitfort` command. They are the bare words indented by exactly two spaces between the usage
+/// line and the arguments or options, under one `Commands:` heading or, on the top page, under
+/// one heading per task.
 pub fn subcommands(help: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut inside = false;
-    for line in help.lines() {
-        if line.starts_with("Commands:") {
-            inside = true;
-            continue;
-        }
-        if !inside {
-            continue;
-        }
-        // A blank line inside the block separates entries; a non-indented line ends it.
-        if line.trim().is_empty() {
-            continue;
-        }
-        if !line.starts_with("  ") {
-            break;
-        }
-        let Some(name) = line.split_whitespace().next() else {
-            continue;
-        };
-        // Continuation lines of a wrapped description are indented further and start
-        // lowercase mid-sentence; a real entry is a bare word at exactly two spaces.
-        if line.starts_with("   ") {
-            continue;
-        }
-        if name != "help" && name.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
-            names.push(name.to_string());
-        }
-    }
-    names
+    help.lines()
+        .skip_while(|line| !line.starts_with("Usage:"))
+        .take_while(|line| !line.starts_with("Options:") && !line.starts_with("Arguments:"))
+        .filter_map(|line| line.strip_prefix("  "))
+        .filter(|entry| !entry.starts_with(' '))
+        .filter_map(|entry| entry.split_whitespace().next())
+        .filter(|name| *name != "help")
+        .filter(|name| name.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Every command path the binary accepts, as space-joined strings ("run", "member add"), read
@@ -444,6 +446,35 @@ pub fn open_pty() -> (OwnedFd, OwnedFd) {
 
         (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
     }
+}
+
+/// Start `cmd` with a new pty as its stdio and as its *controlling* terminal, in a session of its
+/// own. Returns the child and the master end. Close the master before the wait for the child:
+/// macOS holds a process in its exit until its terminal is read or closed.
+pub fn spawn_on_controlling_terminal(mut cmd: std::process::Command) -> (Child, std::fs::File) {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let (master, slave) = open_pty();
+    cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    // Runs after std has dup2'd the stdio fds, so fd 0 is the pty slave.
+    //
+    // SAFETY: the closure runs between fork and exec and calls only async-signal-safe libc
+    // functions.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // A test run that a script starts with `&` ignores SIGINT, and so would `cmd`.
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    // `cmd` is dropped at the end, and with it the slave ends it holds: only the child keeps the
+    // terminal open.
+    (cmd.spawn().unwrap(), std::fs::File::from(master))
 }
 
 /// Run `cmd` with stdout and stderr on a terminal and stdin closed. Returns its exit code and
@@ -531,6 +562,8 @@ pub fn read_until(master: &mut std::fs::File, needle: &str, budget: Duration) ->
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 sleep(Duration::from_millis(20))
             }
+            // Linux reports a closed terminal as EIO, macOS as the end of the file.
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
             Err(e) => panic!("reading the pty master failed: {e}"),
         }
     }

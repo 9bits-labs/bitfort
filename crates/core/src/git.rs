@@ -99,24 +99,31 @@ impl RepoState {
     }
 }
 
-/// The commits the anti-rollback history starts from: HEAD and the default branch. HEAD alone
-/// let a branch forked before a member was removed (a pull request checked out to review, say)
-/// pass with the older roster. All refs would let a newer roster waiting on an unmerged branch
-/// block the default branch for every clone that fetched it.
+/// The commits the anti-rollback history starts from: HEAD, the default branch, and what an open
+/// merge brings in. HEAD alone let a branch forked before a member was removed (a pull request
+/// checked out to review, say) pass with the older roster. All refs would let a newer roster
+/// waiting on an unmerged branch block the default branch for every clone that fetched it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tips {
     /// The commit HEAD names.
     pub head: String,
     /// The remote's default branch (`origin/HEAD`, which `git clone` sets), else a local `main`,
-    /// else a local `master` (git's own default name): the first that names a commit.
+    /// else a local `master` (git's own default name): the first that names a commit. While git
+    /// rebases that branch, the commit it is rebased onto: the branch still names the commits that
+    /// the rebase replaces, and a roster in one of them would refuse the one made in its place.
     pub default_branch: Option<String>,
+    /// The other parents that an open merge gives its commit. Read before that commit is made, so
+    /// that a roster it would join to this history is refused while the merge can be aborted. Not
+    /// the commit that a rebase or a cherry-pick stopped on, which never becomes a parent.
+    pub merging: Vec<String>,
 }
 
 impl Tips {
-    /// HEAD, then the default branch.
+    /// HEAD, then the others.
     pub fn all(&self) -> Vec<String> {
         std::iter::once(self.head.clone())
             .chain(self.default_branch.clone())
+            .chain(self.merging.iter().cloned())
             .collect()
     }
 }
@@ -483,7 +490,46 @@ fn history_refs(repo_dir: &Path) -> Result<Option<Tips>> {
     Ok(Some(Tips {
         head,
         default_branch: default_branch(repo_dir)?,
+        merging: merge_parents(repo_dir)?,
     }))
+}
+
+/// The commits in `MERGE_HEAD`, one a line, which git keeps while a merge is open. Read from the
+/// file: a tag of the same name is not one, and git's name lookup gives only the first of several.
+fn merge_parents(repo_dir: &Path) -> Result<Vec<String>> {
+    let Some(text) = in_git_dir(repo_dir, "MERGE_HEAD")? else {
+        return Ok(Vec::new());
+    };
+    let text = String::from_utf8_lossy(&text);
+    // A line can name a tag object.
+    let ids: Vec<&str> = text.lines().collect();
+    Ok(commits_named(repo_dir, &ids)?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+/// The file `name` in the git directory of `repo_dir`, `None` where there is none.
+fn in_git_dir(repo_dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let Some((git_dir, _)) = git_dirs_on_disk(repo_dir) else {
+        return Ok(None);
+    };
+    let path = git_dir.join(name);
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::file("read", &path, e)),
+    }
+}
+
+/// The ref of the branch that git is in the middle of rebasing, and the commit it is rebased onto.
+fn open_rebase(repo_dir: &Path) -> Option<(String, String)> {
+    let (git_dir, _) = git_dirs_on_disk(repo_dir)?;
+    ["rebase-merge", "rebase-apply"].iter().find_map(|state| {
+        let read = |name| std::fs::read_to_string(git_dir.join(state).join(name)).ok();
+        let (branch, onto) = (read("head-name")?, read("onto")?);
+        Some((branch.trim().to_string(), onto.trim().to_string()))
+    })
 }
 
 /// The branches [`Tips::default_branch`] is taken from, in order.
@@ -497,6 +543,7 @@ const DEFAULT_BRANCHES: [&str; 3] = [
 /// Git's own name lookup also tries `refs/tags/<name>` where `<name>` is missing, so where the
 /// remote is not called `origin`, or `origin/HEAD` is not set, a pushed tag named
 /// `refs/remotes/origin/HEAD` stood in for the default branch, whose history was then not read.
+/// For a branch that git is rebasing, see [`Tips::default_branch`].
 fn default_branch(repo_dir: &Path) -> Result<Option<String>> {
     let mut args = vec![
         "for-each-ref",
@@ -517,9 +564,13 @@ fn default_branch(repo_dir: &Path) -> Result<Option<String>> {
             found.insert(name.to_string(), commit.to_string());
         }
     }
-    Ok(DEFAULT_BRANCHES
-        .iter()
-        .find_map(|branch| found.remove(*branch)))
+    Ok(DEFAULT_BRANCHES.iter().find_map(|branch| {
+        let commit = found.remove(*branch)?;
+        match open_rebase(repo_dir) {
+            Some((rebased, onto)) if rebased == *branch => Some(onto),
+            _ => Some(commit),
+        }
+    }))
 }
 
 /// The commit each of `names` (`HEAD`, or a ref the caller found exists by its exact name) names,
@@ -606,7 +657,8 @@ pub fn distinct_files(written: Vec<Written>) -> Vec<(Vec<u8>, String)> {
 /// from each of its parents, so git lists that commit however the history is cut into parts,
 /// and `diff-tree` lists the file against each parent. Another listing of the same history can
 /// name another commit that holds a file too, so the set of files is the answer, not which
-/// commit names each.
+/// commit names each. For each file, though, every commit that holds it and has no ancestor that
+/// does is named, for the same reason.
 pub fn written_files(
     repo_dir: &Path,
     tips: &[String],
@@ -842,6 +894,24 @@ pub fn history_of(repo_dir: &Path, tips: &[String]) -> Result<std::collections::
         .collect())
 }
 
+/// A commit and its parents.
+pub type Parents = (String, Vec<String>);
+
+/// Every commit in the history of `tips` with its parents, each commit before its parents whatever
+/// their dates say.
+pub fn ancestry(repo_dir: &Path, tips: &[String]) -> Result<Vec<Parents>> {
+    let mut args = vec!["rev-list", "--topo-order", "--parents"];
+    args.extend(tips.iter().map(String::as_str));
+    let out = git_checked(repo_dir, &args, "git rev-list")?;
+    Ok(String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|line| {
+            let mut ids = line.split(' ').map(str::to_string);
+            Some((ids.next()?, ids.collect()))
+        })
+        .collect())
+}
+
 /// Whether a commit in the history of `new` and not in that of `old` changed one of `rel_paths`
 /// against a parent in that range, as `git rev-list --full-history` lists such commits. `true` can
 /// be wrong where the `false` of [`all_in_history`] can.
@@ -908,24 +978,66 @@ pub fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
-/// The commits that `git` is in the middle of merging, rebasing or cherry-picking into HEAD,
-/// from `MERGE_HEAD`, `REBASE_HEAD` and `CHERRY_PICK_HEAD`: the other side of an unmerged
-/// index, which HEAD's history does not hold.
+/// The commits that `git` is in the middle of merging, rebasing, cherry-picking or reverting into
+/// HEAD: the other side of an unmerged index, which HEAD's history need not hold. They are those in
+/// `MERGE_HEAD`, `REBASE_HEAD` and `CHERRY_PICK_HEAD`, the parents of the one in `REVERT_HEAD`,
+/// whose files a revert brings back, or, with none of these, those that `git merge --squash`
+/// joined, which git lists in `SQUASH_MSG`. That list can be left from an earlier squash, so a
+/// caller that has to know the other side checks it with [`a_tree_holds`]. Git names none for some
+/// commands, such as `git stash pop` and `git cherry-pick --no-commit`.
 pub fn in_progress_heads(repo_dir: &Path) -> Result<Vec<String>> {
-    // Each is a file in the git directory while git is in the middle of that; a tag of the same
-    // name is not.
-    let git_dir = git_dirs_on_disk(repo_dir).map(|(git_dir, _)| git_dir);
-    let names: Vec<&str> = ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"]
-        .into_iter()
-        .filter(|name| git_dir.as_ref().is_some_and(|dir| dir.join(name).is_file()))
-        .collect();
-    if names.is_empty() {
-        return Ok(Vec::new());
+    let mut heads = merge_parents(repo_dir)?;
+    for (name, side) in [
+        ("REBASE_HEAD", "REBASE_HEAD"),
+        ("CHERRY_PICK_HEAD", "CHERRY_PICK_HEAD"),
+        ("REVERT_HEAD", "REVERT_HEAD^@"),
+    ] {
+        // Git answers with the full name of the ref it takes `name` for, so a tag of that name is
+        // told apart. Not every repository keeps these as files (`--ref-format=reftable`).
+        let full = git(repo_dir, &["rev-parse", "--symbolic-full-name", name]);
+        if full
+            .is_some_and(|out| out.status.success() && out.stdout.trim_ascii() == name.as_bytes())
+        {
+            let ids = git_checked(repo_dir, &["rev-parse", side], "git rev-parse")?;
+            heads.extend(String::from_utf8_lossy(&ids).lines().map(str::to_string));
+        }
     }
-    Ok(commits_named(repo_dir, &names)?
+    if !heads.is_empty() {
+        return Ok(heads);
+    }
+    // The messages in the list are bytes of any encoding. Git indents them, so only its own lines
+    // start like this.
+    let squashed = in_git_dir(repo_dir, "SQUASH_MSG")?.unwrap_or_default();
+    let ids: Vec<&str> = squashed
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| std::str::from_utf8(line.strip_prefix(b"commit ")?).ok())
+        .filter(|id| id.len() >= 40 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect();
+    if ids.is_empty() {
+        return Ok(heads);
+    }
+    // Git can have pruned a commit that an old list names.
+    Ok(commits_named(repo_dir, &ids)?
         .into_iter()
         .flatten()
         .collect())
+}
+
+/// Whether the tree of one of `commits` holds the blob `id`, at any path.
+pub fn a_tree_holds(repo_dir: &Path, commits: &[String], id: &str) -> Result<bool> {
+    for commit in commits {
+        let args = ["ls-tree", "-r", "-z", "--full-tree", commit];
+        let tree = git_checked(repo_dir, &args, "git ls-tree")?;
+        // `<mode> blob <id>\t<path>`.
+        let holds = |entry: &[u8]| {
+            let about = entry.split(|&byte| byte == b'\t').next();
+            about.is_some_and(|about| about.ends_with(format!(" {id}").as_bytes()))
+        };
+        if tree.split(|&byte| byte == 0).any(holds) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A git command that stopped part way, on a conflict, and waits for the user to finish it.
@@ -1604,7 +1716,9 @@ fn holds_at<I: Eq>(revision: &Revision<I>, path: usize, version: &I) -> bool {
 /// `current` descends from one that holds it: it is older than `current`, though it can pass.
 /// A pusher who moves the file to a copy folder, and moves another copy onto its path with the
 /// older version written in the same commit, makes the older version a line of its own that
-/// nothing replaced, and `current` a version that line's move replaced.
+/// nothing replaced, and `current` a version that line's move replaced. Nor is one named that
+/// `restorable` refuses: the caller knows more of a version than its place in the history. It
+/// changes only what is named, never whether `current` is one put back.
 ///
 /// The commit graph decides, not the order commits are listed in: commit dates are the
 /// committer's to choose, and following first parents misses a change on the other side of a
@@ -1613,6 +1727,7 @@ pub fn replaced_by<'a, I: Eq + std::hash::Hash>(
     history: &'a [Revision<I>],
     paths: &[Vec<u8>],
     current: &I,
+    restorable: impl Fn(&I) -> bool,
 ) -> Option<Replacement> {
     let mut graph = Graph::new(history);
     let afters: Vec<After<I>> = (0..paths.len())
@@ -1636,18 +1751,19 @@ pub fn replaced_by<'a, I: Eq + std::hash::Hash>(
         .collect();
     // A version can be held by many of these commits, and is judged once.
     let mut judged = std::collections::HashMap::new();
-    let mut restorable = |version: &'a I| {
-        *judged
-            .entry(version)
-            .or_insert_with(|| graph.passes(version) && !graph.precedes(version, current))
+    let mut names = |version: &'a I| {
+        *judged.entry(version).or_insert_with(|| {
+            restorable(version) && graph.passes(version) && !graph.precedes(version, current)
+        })
     };
     let restore = history
         .iter()
         .filter(|revision| later.contains(revision.commit.as_str()))
         .find_map(|revision| {
-            let at = revision.held.iter().position(
-                |kept| matches!(kept, Held::Version(v) if v != current && restorable(v)),
-            )?;
+            let at = revision
+                .held
+                .iter()
+                .position(|kept| matches!(kept, Held::Version(v) if v != current && names(v)))?;
             Some(match at {
                 0 => Replacement::Newer(revision.commit.clone()),
                 at => Replacement::Moved {
@@ -2068,12 +2184,20 @@ pub fn ignored_by_rules(repo_dir: &Path, paths: &[Vec<u8>]) -> Result<Vec<Vec<u8
         .collect())
 }
 
-/// Each attribute among `working-tree-encoding`, `filter` and `ident` that applies to one of
-/// `paths` (relative to `repo_dir`): the path, the attribute and its value. Any of them makes
-/// git store a file in another form than the one checked out, and every check that reads
-/// history reads the stored form. `text` and `eol` change line endings only, which the
-/// parsers of the signed files accept, so they are not listed.
-pub fn converting_attributes(
+/// The attribute that chooses how git merges a file.
+pub const MERGE_ATTRIBUTE: &str = "merge";
+
+/// Each attribute that applies to one of `paths` (relative to `repo_dir`) and that a signed file
+/// must not have: the path, the attribute and its value.
+///
+/// - `working-tree-encoding`, `filter` and `ident` make git store a file in another form than the
+///   one checked out, and every check that reads history reads the stored form. `text` and `eol`
+///   change line endings only, which the parsers of the signed files accept, so they are not
+///   listed.
+/// - `merge`, with any value but the text merge git does by default. `-merge`, which `binary`
+///   includes, keeps one side of a merge and writes no conflict markers, `union` keeps the lines
+///   of both, and a named driver does what the git config of each clone says.
+pub fn refused_attributes(
     repo_dir: &Path,
     paths: &[&str],
 ) -> Result<Vec<(String, String, String)>> {
@@ -2083,6 +2207,7 @@ pub fn converting_attributes(
         "working-tree-encoding",
         "filter",
         "ident",
+        MERGE_ATTRIBUTE,
         "--",
     ];
     args.extend_from_slice(paths);
@@ -2095,7 +2220,10 @@ pub fn converting_attributes(
         .as_chunks::<3>()
         .0
         .iter()
-        .filter(|[_, _, value]| !matches!(value.as_str(), "unspecified" | "unset"))
+        .filter(|[_, attribute, value]| match attribute.as_str() {
+            MERGE_ATTRIBUTE => !matches!(value.as_str(), "unspecified" | "set" | "text"),
+            _ => !matches!(value.as_str(), "unspecified" | "unset"),
+        })
         .map(|[path, attribute, value]| (path.clone(), attribute.clone(), value.clone()))
         .collect())
 }
@@ -2223,7 +2351,7 @@ pub fn stored_apart_from_disk(dir: &Path, files: &[(&str, &str)]) -> Result<Vec<
 }
 
 /// `bytes` with each CRLF read as LF.
-fn without_crlf(bytes: &[u8]) -> Vec<u8> {
+pub fn without_crlf(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     for (i, &byte) in bytes.iter().enumerate() {
         if !(byte == b'\r' && bytes.get(i + 1) == Some(&b'\n')) {
@@ -3022,7 +3150,7 @@ mod tests {
 
         for version in [b"x", b"y"] {
             assert_eq!(
-                replaced_by(&history, &[VAULT.into()], &version.to_vec()),
+                replaced_by(&history, &[VAULT.into()], &version.to_vec(), |_| true),
                 Some(Replacement::Removed(garbage.clone()))
             );
         }
@@ -3183,7 +3311,7 @@ mod tests {
         let paths: Vec<Vec<u8>> = paths.iter().map(|path| path.as_bytes().to_vec()).collect();
         let history =
             path_history(dir, &paths, &["HEAD".to_string()], |_, b| Some(b.to_vec())).unwrap();
-        replaced_by(&history, &paths, &current)
+        replaced_by(&history, &paths, &current, |_| true)
     }
 
     /// The commit `commit` holds the version to restore in `app/`.
@@ -3661,6 +3789,110 @@ mod tests {
     }
 
     #[test]
+    fn the_tips_are_those_that_an_open_merge_or_rebase_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let id = |name: &str| commits_named(root, &[name]).unwrap().remove(0).unwrap();
+        let tips = || history_refs(root).unwrap().unwrap();
+        init_at(root);
+        commit_file(root, VAULT, "x");
+        run_git(root, &["checkout", "-q", "-b", "side"]);
+        commit_file(root, VAULT, "y");
+        run_git(root, &["checkout", "-q", "main"]);
+        commit_file(root, VAULT, "z");
+        let (main, side) = (id("main"), id("side"));
+        let settled = Tips {
+            head: main.clone(),
+            default_branch: Some(main.clone()),
+            merging: Vec::new(),
+        };
+        assert_eq!(tips(), settled);
+
+        merge_expecting_conflict(root, "side");
+        assert_eq!(tips().all(), [main.clone(), main.clone(), side.clone()]);
+        run_git(root, &["merge", "--abort"]);
+        assert_eq!(tips(), settled);
+
+        for backend in ["--merge", "--apply"] {
+            let out = git(root, &["rebase", backend, "side"]).unwrap();
+            assert!(!out.status.success());
+            assert_eq!(tips().all(), [side.clone(), side.clone()], "{backend}");
+            run_git(root, &["rebase", "--abort"]);
+            assert_eq!(tips(), settled);
+        }
+
+        // A cherry-pick makes a commit with one parent.
+        assert!(!git(root, &["cherry-pick", "side"])
+            .unwrap()
+            .status
+            .success());
+        assert_eq!(tips(), settled);
+        run_git(root, &["cherry-pick", "--abort"]);
+
+        // Nor does the commit of a squash get the squashed ones as parents.
+        assert!(in_progress_heads(root).unwrap().is_empty());
+        let out = git(root, &["merge", "--squash", "side"]).unwrap();
+        assert!(!out.status.success());
+        assert_eq!(tips(), settled);
+        assert_eq!(
+            in_progress_heads(root).unwrap(),
+            std::slice::from_ref(&side)
+        );
+        run_git(root, &["commit", "-q", "-am", "squash"]);
+        assert!(in_progress_heads(root).unwrap().is_empty());
+        run_git(root, &["reset", "-q", "--hard", &main]);
+
+        // A list left from a squash: it is not read while git names the commit itself, and a commit
+        // that is gone is not an error.
+        let list = root.join(".git/SQUASH_MSG");
+        std::fs::write(&list, format!("commit {}\n", "1".repeat(40))).unwrap();
+        assert!(in_progress_heads(root).unwrap().is_empty());
+        std::fs::write(&list, format!("commit {main}\n")).unwrap();
+        merge_expecting_conflict(root, "side");
+        assert_eq!(
+            in_progress_heads(root).unwrap(),
+            std::slice::from_ref(&side)
+        );
+        run_git(root, &["merge", "--abort"]);
+        // A list that cannot be read is an error, not an empty one.
+        std::fs::create_dir(&list).unwrap();
+        assert!(in_progress_heads(root).is_err());
+        std::fs::remove_dir(&list).unwrap();
+        // A tag of the name that git keeps the commit under is not that commit.
+        for name in ["CHERRY_PICK_HEAD", "REBASE_HEAD", "REVERT_HEAD"] {
+            run_git(root, &["tag", name, "side"]);
+            assert!(in_progress_heads(root).unwrap().is_empty(), "{name}");
+            run_git(root, &["tag", "-d", name]);
+        }
+
+        // A revert brings back the files of the parent.
+        commit_file(root, VAULT, "w");
+        assert!(!git(root, &["revert", "HEAD~"]).unwrap().status.success());
+        let base = id("main~2");
+        assert_eq!(
+            in_progress_heads(root).unwrap(),
+            std::slice::from_ref(&base)
+        );
+        run_git(root, &["revert", "--abort"]);
+        let blob = |commit: &str| {
+            let name = format!("{commit}:{VAULT}");
+            let out = git(root, &["rev-parse", &name]).unwrap().stdout;
+            String::from_utf8(out).unwrap().trim().to_string()
+        };
+        let holds = |id: &str| a_tree_holds(root, &[base.clone(), side.clone()], id).unwrap();
+        assert!(holds(&blob("side")) && holds(&blob(&base)));
+        assert!(!holds(&blob("main")) && !a_tree_holds(root, &[], &blob("main")).unwrap());
+        run_git(root, &["reset", "-q", "--hard", &main]);
+
+        // A rebase of another branch leaves the default branch as it is.
+        run_git(root, &["checkout", "-q", "-b", "onto", "main~1"]);
+        commit_file(root, VAULT, "v");
+        run_git(root, &["checkout", "-q", "side"]);
+        assert!(!git(root, &["rebase", "onto"]).unwrap().status.success());
+        assert_eq!(tips().default_branch, Some(main));
+    }
+
+    #[test]
     fn operation_in_progress_names_a_stopped_merge_or_rebase_only() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -4054,6 +4286,35 @@ mod tests {
                 path: b"Dir/a b.txt".to_vec()
             }]
         );
+    }
+
+    #[test]
+    fn refused_attributes_lists_every_merge_but_the_text_one() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        for (rule, refused) in [
+            ("-merge", Some(("merge", "unset"))),
+            ("binary", Some(("merge", "unset"))),
+            ("merge=binary", Some(("merge", "binary"))),
+            ("merge=union", Some(("merge", "union"))),
+            ("merge=ours", Some(("merge", "ours"))),
+            ("ident", Some(("ident", "set"))),
+            ("merge", None),
+            ("merge=text", None),
+            ("-diff", None),
+            ("-ident", None),
+        ] {
+            fs::write(repo.path().join(".gitattributes"), format!("f {rule}\n")).unwrap();
+            let expected: Vec<_> = refused
+                .iter()
+                .map(|(name, value)| ("f".to_string(), name.to_string(), value.to_string()))
+                .collect();
+            assert_eq!(
+                refused_attributes(repo.path(), &["f", "other"]).unwrap(),
+                expected,
+                "{rule}"
+            );
+        }
     }
 
     #[test]

@@ -2068,7 +2068,8 @@ pub fn member_add(
             let role = if maintainer { " --maintainer" } else { "" };
             let name = name_override.map_or_else(String::new, |name| {
                 let word = dotenv::shell_word(name.as_ref());
-                format!(" --name {}", word.as_deref().unwrap_or("'<NAME>'"))
+                // With `=`, because a name can start with `-`.
+                format!(" --name={}", word.as_deref().unwrap_or("'<NAME>'"))
             });
             return Err(Failure::hinted(
                 "`-` reads the invite from a pipe, and standard input is a terminal",

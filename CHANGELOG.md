@@ -67,9 +67,10 @@ into that version's GitHub release notes.
   they did as `status` does. Text in a pipe and JSON are the same as before, except the messages
   named here.
 - Text that a repository file chooses is printed with no control characters: the names in a
-  `keys.json` or a vault that does not verify, and the time in a vault. A control character in the
-  project id or the anchor of `config.toml` is an error. Someone who can push could change what the
-  terminal showed for `status`, `verify` and `env list`.
+  `keys.json` or a vault that does not verify, the time in a vault, and what the message about a
+  damaged file quotes from it. A control character in the project id or the anchor of `config.toml`
+  is an error. Someone who can push could change what the terminal showed for `status`, `verify` and
+  `env list`.
 - `bitfort --help` groups the commands by task. The help and the lines of `status` fit a terminal
   of 80 columns.
 - The command that a refused `set`, `unset` or `member rm` suggests keeps your `--env` and `--dir`. It

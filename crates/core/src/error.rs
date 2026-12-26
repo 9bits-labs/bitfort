@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::roster::display_name;
 use thiserror::Error;
 
 /// Errors produced by the crypto, roster, and vault engine.
@@ -216,8 +217,9 @@ impl Error {
     pub(crate) fn decrypt(e: impl std::fmt::Display) -> Self {
         Self::Decrypt(e.to_string())
     }
+    /// The parser quotes a field name or a word of the file, which anyone who can push chooses.
     pub(crate) fn serde(e: impl std::fmt::Display) -> Self {
-        Self::Serde(e.to_string())
+        Self::Serde(display_name(&e.to_string()))
     }
 }
 

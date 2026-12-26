@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::identity::{Identity, B64};
+use crate::roster::display_name;
 
 /// Human-visible tag so a pasted blob is recognizable and versioned.
 const INVITE_PREFIX: &str = "bfinvite1:";
@@ -58,7 +59,8 @@ impl Invite {
             if e.is_eof() {
                 incomplete()
             } else {
-                Error::InvalidKey(format!("invite payload is malformed: {e}"))
+                let why = display_name(&e.to_string());
+                Error::InvalidKey(format!("invite payload is malformed: {why}"))
             }
         })?;
         // The name reaches the signed roster and `member list` from here, so this is the
@@ -100,6 +102,10 @@ mod tests {
             let err = Invite::decode(&blob[..end]).unwrap_err().to_string();
             assert!(err.contains("not complete"), "{end}: {err}");
         }
+        let hostile = B64.encode(r#"{"x\u001b[2K": 1}"#);
+        let err = Invite::decode(&format!("{INVITE_PREFIX}{hostile}")).unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains("[2K") && !err.contains('\x1b'), "{err:?}");
         assert!(Invite::decode("bfinvite1:****")
             .unwrap_err()
             .to_string()

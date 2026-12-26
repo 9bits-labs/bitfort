@@ -231,25 +231,40 @@ fn list_all_names_an_environment_with_no_files() {
         .stderr(predicate::str::contains("it has no files: ghost"));
 }
 
-/// Regression: `keys.json` gives its environment name before any signature is checked, and an
-/// escape sequence in it could draw a row that says "verified".
+/// Regression: `keys.json` is parsed, and its environment name compared, before any signature is
+/// checked. An escape sequence in it could draw a row that says "verified".
 #[test]
-fn a_forged_environment_name_reaches_no_terminal_raw() {
+fn a_forged_roster_draws_nothing_on_a_terminal() {
     let f = init_git_project();
     let roster = bitfort_core::Project::discover(f.dir.path())
         .unwrap()
         .roster_path("development");
-    let mut keys: serde_json::Value =
+    let genuine: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&roster).unwrap()).unwrap();
-    keys["env"] = "x\r\u{1b}[2K  development  verified\u{1b}[8m".into();
-    std::fs::write(&roster, keys.to_string()).unwrap();
-    for args in [&["env", "list"][..], &["status"], &["verify"]] {
-        let mut cmd = raw_bf(f.dir.path(), &f.id);
-        cmd.args(args);
-        let (_, seen) = on_terminal(cmd);
-        assert!(seen.contains("env mismatch"), "{args:?}: {seen:?}");
-        for raw in ["\u{1b}[2K", "\u{1b}[8m", "x\r"] {
-            assert!(!seen.contains(raw), "{args:?}: {seen:?}");
+    let forged = "x\r\u{1b}[2K  development  verified\u{1b}[8m";
+    let (mut env, mut field, mut role) = (genuine.clone(), genuine.clone(), genuine);
+    env["env"] = forged.into();
+    field[forged] = 1.into();
+    role["members"][0]["role"] = forged.into();
+    for (keys, why) in [
+        (env, "env mismatch"),
+        (field, "unknown field"),
+        (role, "unknown variant"),
+    ] {
+        std::fs::write(&roster, keys.to_string()).unwrap();
+        for args in [
+            &["env", "list"][..],
+            &["status"],
+            &["verify"],
+            &["get", "K"],
+        ] {
+            let mut cmd = raw_bf(f.dir.path(), &f.id);
+            cmd.args(args);
+            let (_, seen) = on_terminal(cmd);
+            assert!(seen.contains(why), "{args:?}: {seen:?}");
+            for raw in ["\u{1b}[2K", "\u{1b}[8m", "x\r"] {
+                assert!(!seen.contains(raw), "{args:?}: {seen:?}");
+            }
         }
     }
 }

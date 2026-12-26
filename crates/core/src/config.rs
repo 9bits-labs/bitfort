@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
+use crate::roster::display_name;
 
 /// The variable that pins the trust anchor from outside the repository (docs/SPEC.md §5.1).
 pub const ENV_ANCHOR: &str = "BITFORT_ANCHOR";
@@ -49,7 +50,11 @@ impl Config {
 
     /// Parse a `config.toml` document.
     pub fn from_toml(s: &str) -> Result<Self> {
-        let config: Config = toml::from_str(s).map_err(|e| Error::Config(e.to_string()))?;
+        let config: Config = toml::from_str(s).map_err(|e| {
+            // The message quotes a line of the file, and has line ends of its own.
+            let lines: Vec<_> = e.to_string().lines().map(display_name).collect();
+            Error::Config(lines.join("\n"))
+        })?;
         crate::error::check_schema("config", config.schema_version, SCHEMA_VERSION)?;
         config.check_env_names()?;
         // Commands print both, and the file is unsigned: an escape sequence would change what the
@@ -220,7 +225,8 @@ impl AnchorPin {
 fn check_env_name(name: &str) -> Result<()> {
     if !is_valid_env_name(name) {
         return Err(Error::Config(format!(
-            "`{name}` is not a valid environment name (use letters, digits, '-' or '_')"
+            "`{}` is not a valid environment name (use letters, digits, '-' or '_')",
+            display_name(name)
         )));
     }
     Ok(())
@@ -322,6 +328,17 @@ trust_anchor_fingerprint = "bf1:0"
             );
             let err = Config::from_toml(&text).unwrap_err().to_string();
             assert!(err.contains("holds a control character"), "{err}");
+        }
+        // The parser quotes the line of the first, and the second is no environment name.
+        for text in [
+            "schema_version = 1 \u{1b}[2K\r\n",
+            "schema_version = 1\nproject_id = \"x\"\ndefault_env = \"d\\u001b[2K\"\n\
+             environments = [\"d\"]\ntrust_anchor_fingerprint = \"bf1:0\"\n",
+        ] {
+            let err = Config::from_toml(text).unwrap_err().to_string();
+            assert!(err.contains("[2K"), "{err:?}");
+            let raw = |c: char| c.is_control() && c != '\n';
+            assert!(!err.contains(raw), "{err:?}");
         }
     }
 

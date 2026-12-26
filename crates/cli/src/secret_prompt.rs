@@ -17,6 +17,10 @@ use zeroize::Zeroizing;
 /// another key this fast.
 const PASTE_GAP: libc::c_int = 50;
 
+/// The same for a paste that the terminal marked and whose end has not come: the end is known to
+/// follow, so a slow connection gets more time.
+const MARKED_PASTE_GAP: libc::c_int = 1000;
+
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 const BRACKETED_PASTE_ON: &[u8] = b"\x1b[?2004h";
@@ -44,7 +48,12 @@ pub fn read(prompt: &str) -> io::Result<Option<Zeroizing<String>>> {
     // The rest of a paste, also of one that holds the byte of Ctrl-C, is not for the shell. More
     // line ends, such as the second byte of CR LF, do not make a second line.
     let mut more = !buf[rest].iter().all(is_line_end);
-    while waiting(tty.as_raw_fd())? {
+    let gap = if line.in_paste {
+        MARKED_PASTE_GAP
+    } else {
+        PASTE_GAP
+    };
+    while waiting(tty.as_raw_fd(), gap)? {
         let n = (&tty).read(&mut buf[..])?;
         if n == 0 {
             break;
@@ -73,12 +82,12 @@ fn is_line_end(byte: &u8) -> bool {
     matches!(byte, b'\r' | b'\n')
 }
 
-/// Whether more input comes within [`PASTE_GAP`].
-fn waiting(fd: RawFd) -> io::Result<bool> {
+/// Whether more input comes within `gap` milliseconds.
+fn waiting(fd: RawFd, gap: libc::c_int) -> io::Result<bool> {
     // `select`, not `poll`: on macOS `poll` does not work on `/dev/tty`.
     let mut wait = libc::timeval {
-        tv_sec: 0,
-        tv_usec: (PASTE_GAP * 1000) as libc::suseconds_t,
+        tv_sec: (gap / 1000) as libc::time_t,
+        tv_usec: (gap % 1000 * 1000) as libc::suseconds_t,
     };
     let ready = unsafe {
         let mut fds: libc::fd_set = std::mem::zeroed();

@@ -266,10 +266,36 @@ fn a_hint_keeps_the_environment_and_the_folder() {
 fn the_hint_of_member_add_keeps_the_role_and_the_name() {
     let f = init_project();
     let mut cmd = raw_bf(f.dir.path(), &f.id);
-    cmd.args(["member", "add", "-", "--maintainer", "--name", "team lead"]);
+    cmd.args(["member", "add", "-", "--maintainer", "--name=-team lead"]);
     let seen = session(cmd, &[]);
     assert!(
-        seen.contains("bitfort member add - --maintainer --name 'team lead' < <FILE>"),
+        seen.contains("bitfort member add - --maintainer --name='-team lead' < <FILE>"),
         "{seen}"
     );
+}
+
+/// Regression: the byte of Ctrl-C in a marked paste ended the prompt, and lines that came after a
+/// pause were left for the shell.
+#[test]
+fn a_paste_with_a_ctrl_c_byte_leaves_nothing_for_the_shell() {
+    let f = init_project();
+    let mut sh = with_identity("sh", f.dir.path(), &f.id);
+    sh.arg("-c").arg(format!(
+        "trap : INT; '{}' set PEM; echo '[done]'; exec cat",
+        assert_cmd::cargo::cargo_bin("bitfort").display()
+    ));
+    let (mut child, mut master) = common::spawn_on_controlling_terminal(sh);
+    let wait = Duration::from_secs(10);
+    let mut seen = read_until(&mut master, "Value for PEM: ", wait);
+    master.write_all(b"\x1b[200~a\x03LINEtwo\r").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    master.write_all(b"LINEthree\r\x1b[201~").unwrap();
+    seen += &read_until(&mut master, "[done]", wait);
+    master.write_all(b"[end]\n").unwrap();
+    seen += &read_until(&mut master, "[end]", wait);
+    let _ = child.kill();
+    drop(master);
+    child.wait().unwrap();
+    assert!(seen.contains("[end]") && !seen.contains("LINE"), "{seen}");
+    assert_eq!(value(f.dir.path(), &f.id, "PEM"), None);
 }

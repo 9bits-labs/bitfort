@@ -785,12 +785,15 @@ of the team for good.
 
 `resolve` refuses a side of schema 1 where the history of either side holds schema 2. The member
 aborts the merge, runs `bitfort rotate` on the branch that holds that side, commits, and merges
-again. A rebase replays the commit with schema 1 again, so there too the way out is a merge.
+again. The refusal says to check first who made the last change to that vault: with no schema 2 on
+that branch, `rotate` signs a copied one with no warning. A rebase replays the commit with schema 1
+again, so there too the way out is a merge.
 
 Where this does not protect:
 
 - Before the first write of schema 2 in an environment, a copied vault of schema 1 is accepted, as
-  before. After the upgrade, run `bitfort rotate` in each environment and commit.
+  before, by `rotate` too. After the upgrade, check who made the last change to the vault, then run
+  `bitfort rotate` in each environment and commit.
 - When every member who wrote a schema 2 vault that the identity can open has left, `rotate` accepts
   a copied vault of schema 1, with the warning. Check who made the last change to the vault before
   you commit the result.

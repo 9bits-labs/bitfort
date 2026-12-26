@@ -9,8 +9,9 @@ into that version's GitHub release notes.
 - **Every member of a team and every CI job must upgrade to 0.4.0 together.** The format of
   `vault.enc` changed. 0.4.0 reads a vault that 0.3 wrote, and the next command that writes the vault
   saves the new format, which 0.3.1 and older cannot open. Once the Git history of an environment
-  holds a vault in the new format, 0.4.0 refuses one in the old format there. After the upgrade, run
-  `bitfort rotate` in each environment and commit, so that this protection starts. To merge a branch
+  holds a vault in the new format, 0.4.0 refuses one in the old format there. After the upgrade, check
+  with `git log` that your team made the last change to each vault, then run `bitfort rotate` in each
+  environment and commit, so that this protection starts. To merge a branch
   that still has a 0.3 vault, run `bitfort rotate` on that branch first. When only members who have
   left wrote the new format, `rotate` signs a vault in the old one, with a warning.
 - A vault says which roster it was written for, not only the version of that roster. Two branches can

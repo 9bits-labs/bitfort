@@ -172,7 +172,8 @@ fn resolve_merges_a_branch_of_0_3_1_after_rotate_there() {
         for why in [
             OLD_FORMAT,
             "`git merge --abort`",
-            "run `bitfort rotate` and commit",
+            "check with `git log -- ",
+            "Then run `bitfort rotate` and commit",
         ] {
             refused(dir, &[&["resolve"]], why);
         }
@@ -180,7 +181,12 @@ fn resolve_merges_a_branch_of_0_3_1_after_rotate_there() {
     }
     // A commit of 0.3.1 that git replays: a rebase after `rotate` would replay it again.
     assert!(!git_try(dir, &["rebase", "-q", "main"]));
-    for why in [OLD_FORMAT, "`git rebase --abort`", "with `git merge`"] {
+    for why in [
+        OLD_FORMAT,
+        "`git rebase --abort`",
+        "check with `git log -- ",
+        "with `git merge`",
+    ] {
         refused(dir, &[&["resolve"]], why);
     }
     git(dir, &["rebase", "--abort"]);

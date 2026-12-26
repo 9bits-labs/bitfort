@@ -184,12 +184,14 @@ holds the values of that member. With no identity, as in CI, `bitfort verify` ca
 a vault, and can name the commit of such a one as the newer one.
 
 If `bitfort resolve` gives this message, one of the two branches still has a 0.3 vault. Stop with
-`git merge --abort` or `git rebase --abort`. On the branch with the 0.3 vault, run `bitfort rotate`
-and commit. Then join the branches with `git merge`. If you ran `rotate` on both branches, git also
+`git merge --abort` or `git rebase --abort`. On the branch with the 0.3 vault, run
+`git log -- .bitfort/environments/<env>` and check that your team made the last change to the vault:
+a copy from another branch can hold values that a member there must not read. Then run
+`bitfort rotate` and commit, and join the branches with `git merge`. If you ran `rotate` on both branches, git also
 reports a conflict in `.bitfort/config.toml`, where only the date of the rotation differs: keep one
-side of it, then run `bitfort resolve`. A rebase does not help: it replays the commit
-with the 0.3 vault again. In a `git cherry-pick` or a `git merge --squash`, undo it with
-`git reset --merge`, then repeat the change with `bitfort` commands on your branch.
+side of it, then run `bitfort resolve`. A rebase does not help: it replays the commit with the 0.3
+vault again. In a `git cherry-pick` or a `git merge --squash`, undo it with `git reset --merge`,
+then repeat the change with `bitfort` commands on your branch.
 
 ## The vault was written for another roster
 

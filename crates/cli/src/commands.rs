@@ -3799,16 +3799,22 @@ fn open_vault(
 }
 
 /// The refusal for `err`, a conflict with a 0.3 vault on one side. A rebase done again would replay
-/// the commit that holds it again, so only a merge brings in the vault that `rotate` wrote.
+/// the commit that holds it again, so only a merge brings in the vault that `rotate` wrote. Where
+/// that branch holds no 0.4 vault, `rotate` signs one copied from another branch with no warning, so
+/// the check comes first here.
 fn old_format_side(
     project: &bitfort_core::Project,
     env: &str,
     err: &bitfort_core::Error,
 ) -> anyhow::Error {
+    let path = dotenv::shell_word(project.vault_path(env).as_os_str());
+    let log = path.map(|path| format!(" -- {path}")).unwrap_or_default();
     let again = |abort| {
         format!(
-            "Stop with `git {abort} --abort`. On the branch that holds the 0.3 vault, run `bitfort \
-             rotate` and commit, then join the branches with `git merge`."
+            "Stop with `git {abort} --abort`.\nOn the branch that holds the 0.3 vault, check with \
+             `git log{log}` that your team made the last change to it: a copy from another branch \
+             can hold values that a member there must not read.\nThen run `bitfort rotate` and \
+             commit, and join the branches with `git merge`."
         )
     };
     let way_out = match project.operation_in_progress() {

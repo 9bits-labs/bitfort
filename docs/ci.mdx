@@ -153,8 +153,11 @@ changed:
 Do the upgrade in this order:
 
 1. Install 0.4.0 on every machine, and set `TAG` to `v0.4.0` in every workflow.
-2. Run `bitfort rotate` in each environment and commit. This saves each vault in the new format. From
-   then on BitFort refuses a vault in the old format there, which can be a copy from another branch.
+2. For each environment, run `git log -- .bitfort/environments/<env>` and check that your team made
+   the last change to the vault. BitFort cannot see that a vault in the old format is a copy from
+   another branch.
+3. Run `bitfort rotate` in each environment and commit. This saves each vault in the new format. From
+   then on BitFort refuses a vault in the old format there.
 
 If BitFort refuses a vault after the upgrade, see
 [The vault has the format of bitfort 0.3](/docs/troubleshooting#the-vault-has-the-format-of-bitfort-03).

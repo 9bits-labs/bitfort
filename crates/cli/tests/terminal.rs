@@ -3,7 +3,127 @@
 
 mod common;
 
-use common::{init_git_project, on_terminal, raw_bf};
+use std::process::Stdio;
+
+use bitfort_core::Identity;
+use common::{
+    bf, git_commit_all, init_git_project, init_project, on_terminal, open_pty, raw_bf, read_until,
+};
+use predicates::prelude::*;
+
+/// The key of an agent cannot be added with an invite, so it gets other advice than a person.
+#[test]
+fn status_does_not_send_an_agent_to_keygen() {
+    let f = init_git_project();
+    let agent = Identity::generate().unwrap();
+    bf(f.dir.path(), &agent)
+        .env_remove("BITFORT_SIGN_IDENTITY")
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--env"))
+        .stdout(predicate::str::contains("keygen").not())
+        .stdout(predicate::str::contains("all set").not());
+}
+
+#[test]
+fn a_read_by_someone_who_is_not_a_member_names_the_environment_and_the_way_in() {
+    let f = init_project();
+    for args in [&["list"][..], &["get", "K"], &["run", "--", "true"]] {
+        bf(f.dir.path(), &Identity::generate().unwrap())
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "you are not a member of 'development'",
+            ))
+            .stderr(predicate::str::contains("bitfort keygen"));
+    }
+}
+
+#[test]
+fn a_missing_name_gives_the_nearest_one_and_no_command() {
+    let f = init_project();
+    bf(f.dir.path(), &f.id)
+        .args(["set", "API_KEY=k"])
+        .assert()
+        .success();
+    for (args, near) in [
+        (&["get", "api_key"][..], "API_KEY"),
+        (&["--yes", "unset", "API_KYE"], "API_KEY"),
+        (&["--env", "develop", "list"], "development"),
+    ] {
+        bf(f.dir.path(), &f.id)
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(format!("did you mean `{near}`?")))
+            .stderr(predicate::str::contains("try").not());
+    }
+    bf(f.dir.path(), &f.id)
+        .args(["get", "STRIPE"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("did you mean").not());
+}
+
+/// Regression: the look of an error followed stdout, so `bitfort get X | cat` gave a plain one on
+/// a terminal.
+#[test]
+fn an_error_looks_as_its_own_stream_allows() {
+    let f = init_project();
+    let failing = || {
+        let mut cmd = raw_bf(f.dir.path(), &f.id);
+        cmd.args(["get", "NOPE"]).env("TERM", "xterm");
+        cmd
+    };
+    let (master, slave) = open_pty();
+    let mut cmd = failing();
+    cmd.stdout(Stdio::null()).stderr(Stdio::from(slave));
+    let mut child = cmd.spawn().unwrap();
+    drop(cmd);
+    let mut master = std::fs::File::from(master);
+    let seen = read_until(&mut master, "NOPE", std::time::Duration::from_secs(10));
+    drop(master);
+    child.wait().unwrap();
+    assert!(seen.contains('✗') && seen.contains('\x1b'), "{seen:?}");
+
+    let (_master, slave) = open_pty();
+    let out = failing()
+        .stdout(Stdio::from(slave))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let log = String::from_utf8(out.stderr).unwrap();
+    assert!(log.contains("x no secret named"), "{log:?}");
+    assert!(!log.contains('\x1b'), "{log:?}");
+}
+
+#[test]
+fn the_dead_ends_give_a_next_step() {
+    let f = init_git_project();
+    bf(f.dir.path(), &f.id)
+        .arg("init")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("bitfort status"));
+    bf(f.dir.path(), &f.id)
+        .arg("run")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("bitfort run -- npm run dev"));
+
+    // `env list` on a terminal gives the reason, as it does in a pipe.
+    let roster = bitfort_core::Project::discover(f.dir.path())
+        .unwrap()
+        .roster_path("development");
+    std::fs::write(roster, "{}").unwrap();
+    git_commit_all(f.dir.path(), "damage");
+    let mut cmd = raw_bf(f.dir.path(), &f.id);
+    cmd.args(["env", "list"]);
+    let (_, seen) = on_terminal(cmd);
+    assert!(seen.contains("unverified: "), "{seen}");
+}
 
 /// Regression: `keys.json` gives its environment name before any signature is checked, and an
 /// escape sequence in it could draw a row that says "verified".

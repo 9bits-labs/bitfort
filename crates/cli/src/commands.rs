@@ -40,10 +40,13 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
     // keyring, or walk the user through the wizard, only to refuse because a project exists.
     let bitfort_dir = root.join(bitfort_core::project::DIR_NAME);
     if bitfort_dir.exists() {
-        bail!(
-            "{} already exists; refusing to re-initialize",
-            bitfort_dir.display()
-        );
+        return Err(Failure::hinted(
+            format!(
+                "{} already exists; refusing to re-initialize",
+                bitfort_dir.display()
+            ),
+            "bitfort status",
+        ));
     }
 
     // The same refusal, before anything is written or asked: the commit offer below needs the
@@ -1262,7 +1265,7 @@ pub fn get(start: Option<&Path>, env: Option<&str>, key: &str) -> Result<()> {
     let value = vault
         .vars()
         .get(key)
-        .ok_or_else(|| anyhow!("no secret named `{key}` in '{env}'"))?;
+        .ok_or_else(|| no_secret(&vault, key, env))?;
     eprintln!("warning: exposing the plaintext value of {key}");
     outln!("{value}")?;
     Ok(())
@@ -1271,6 +1274,7 @@ pub fn get(start: Option<&Path>, env: Option<&str>, key: &str) -> Result<()> {
 /// `bitfort unset KEY`: remove a secret and re-encrypt (write path).
 pub fn unset(ui: &Ui, start: Option<&Path>, env: Option<&str>, key: &str, yes: bool) -> Result<()> {
     let opened = open(start, env)?;
+    let hint = |command: &str| suggested(start, env, command);
     let (project, env) = (&opened.project, opened.env.as_str());
 
     // Re-use the verified roster for re-encryption (see `set` for the rationale).
@@ -1280,12 +1284,12 @@ pub fn unset(ui: &Ui, start: Option<&Path>, env: Option<&str>, key: &str, yes: b
     let mut vault = open_vault(project, env, &identity, &verified, Use::Rewrite)?;
     // Reject an absent key before asking to confirm: there is nothing to remove.
     if !vault.vars().contains_key(key) {
-        bail!("no secret named `{key}` in '{env}'");
+        return Err(no_secret(&vault, key, env));
     }
     if !ui.confirm(
         &format!("Remove secret `{key}` from '{env}'?"),
         yes,
-        &format!("bitfort unset {key} --yes"),
+        &hint(&format!("unset {key} --yes")),
     )? {
         ui.line(&ui.dim("aborted."))?;
         return Ok(());
@@ -1426,7 +1430,12 @@ pub fn scan(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<i32> {
     known.dedup();
     let envs = match env {
         Some(env) if known.iter().any(|k| k == env) => vec![env.to_string()],
-        Some(env) => bail!("unknown environment '{env}'; known: {}", known.join(", ")),
+        Some(env) => {
+            return Err(unknown_env(bitfort_core::Error::UnknownEnv {
+                name: env.to_string(),
+                known: known.clone(),
+            }));
+        }
         None => known,
     };
     let staged = project.staged_files()?;
@@ -2067,6 +2076,7 @@ pub fn member_rm(
     yes: bool,
 ) -> Result<()> {
     let opened = open(start, env)?;
+    let hint = |command: &str| suggested(start, env, command);
     let (project, env) = (&opened.project, opened.env.as_str());
 
     let (identity, verified) = authorize_maintainer(&opened, "change membership")?;
@@ -2079,7 +2089,14 @@ pub fn member_rm(
         .members
         .iter()
         .find(|m| m.name == name)
-        .ok_or_else(|| anyhow!("no member named '{shown}' in '{env}'"))?;
+        .ok_or_else(|| {
+            let names = current
+                .members
+                .iter()
+                .map(|m| m.name.as_str())
+                .filter(|n| bitfort_core::roster::validate_member_name(n).is_ok());
+            not_found(format!("no member named '{shown}' in '{env}'"), name, names)
+        })?;
     // Refuse to strip the last maintainer: a roster with none can never authorize a
     // successor and permanently bricks the chain (docs/SPEC.md §5.4). `verify` enforces
     // this too, but failing here gives a clearer message before any write.
@@ -2105,9 +2122,9 @@ pub fn member_rm(
     // The hint has to be runnable. A sanitized name does not match the roster entry, so where
     // the stored name is one the rule refuses, the hint names the flag instead of the member.
     let try_cmd = if bitfort_core::roster::validate_member_name(name).is_ok() {
-        format!("bitfort member rm {name} --yes")
+        hint(&format!("member rm {name} --yes"))
     } else {
-        "bitfort member rm <name> --yes".to_string()
+        hint("member rm <name> --yes")
     };
     if !ui.confirm(
         &format!("Remove member '{shown}' from '{env}' and re-encrypt without their key?"),
@@ -2492,6 +2509,7 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
         plaintext.committed_step(),
         plaintext.cleanup_step(env, start),
     );
+    let access = vault_state.access_step(env);
     let roster_step;
     let next_step = match &roster {
         Err(e) if is_roster_conflict(e) => {
@@ -2513,6 +2531,7 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
                 )
             })
             .or(cleanup.as_deref())
+            .or(access.as_deref())
             .unwrap_or("all set - inject secrets into a process with `bitfort run -- <cmd>`")
     };
 
@@ -2850,8 +2869,11 @@ enum VaultState {
     /// Readable and validly signed, but holding a variable that decides how a process runs, so
     /// `run`, `export` and `resolve` all refuse it. Carries the offending name.
     ProcessControl(String),
-    /// This identity holds no seat in this environment.
-    Locked,
+    /// This identity holds no seat in this environment. `read_only` says that it cannot sign, so
+    /// it is an agent's key, and `keygen` prints no invite for it.
+    Locked {
+        read_only: bool,
+    },
     /// The file opened, but this roster did not authorize its contents.
     Unauthentic(String),
     /// The file is authentic, but its ciphertext is addressed to a different number of keys
@@ -2985,9 +3007,10 @@ impl VaultState {
             ) => Self::Conflicted(e.to_string()),
             // Only a missing seat is benign. A missing or damaged file is a failure, and
             // reporting it as a key problem would blame the wrong thing.
-            Err(bitfort_core::Error::NotARecipient) => {
-                Self::Locked.or_replayed(project.vault_file_replaced_by(env, verified))
+            Err(bitfort_core::Error::NotARecipient) => Self::Locked {
+                read_only: matches!(key, LocalKey::ReadOnly(_)),
             }
+            .or_replayed(project.vault_file_replaced_by(env, verified)),
             Err(e) => Self::Unreadable(e.to_string()),
         }
     }
@@ -3038,7 +3061,7 @@ impl VaultState {
     /// again ([`bitfort_core::project::Replay::encrypted_again`]).
     fn is_unopened(&self) -> bool {
         match self {
-            Self::Locked
+            Self::Locked { .. }
             | Self::NoIdentity
             | Self::NoKeyring { .. }
             | Self::IdentityUnusable(_) => true,
@@ -3064,6 +3087,40 @@ impl VaultState {
             line.push_str("; not checked for an older vault encrypted again");
         }
         (level, line)
+    }
+
+    /// The next action when no key opened the vault, for when nothing else needs one: `run` and
+    /// `get` fail in each of these states, so none of them is "all set". A `match` with every
+    /// variant, as [`Self::next_step`], which comes first.
+    fn access_step(&self, env: &str) -> Option<String> {
+        match self {
+            Self::Locked { read_only: true } => Some(format!(
+                "this key does not open '{env}' - name the environment it was made for with \
+                 `--env`"
+            )),
+            Self::Locked { read_only: false } => {
+                Some("send the invite that `bitfort keygen` prints to a maintainer".to_string())
+            }
+            Self::NoIdentity => {
+                Some("run `bitfort keygen`, and send the invite to a maintainer".to_string())
+            }
+            Self::NoKeyring { empty, .. } => {
+                Some(format!("to open the vault, {}", no_keyring_advice(empty)))
+            }
+            // Opened, or `next_step` answers.
+            Self::Unlocked(_)
+            | Self::Drifted(_)
+            | Self::ProcessControl(_)
+            | Self::Unauthentic(_)
+            | Self::WrongAudience(_)
+            | Self::NotAddressed(_)
+            | Self::Replayed(_)
+            | Self::Unreadable(_)
+            | Self::OldFormat { .. }
+            | Self::Conflicted(_)
+            | Self::IdentityUnusable(_)
+            | Self::NoRoster => None,
+        }
     }
 
     /// What was found, for [`Self::line`].
@@ -3099,7 +3156,7 @@ impl VaultState {
             ),
             // `Current` never reaches here: it is classified as `Unlocked`.
             Self::Drifted(Drift::Current) => (Level::Ok, "current".to_string()),
-            Self::Locked => (
+            Self::Locked { .. } => (
                 Level::Warn,
                 "locked - this identity holds no seat here".to_string(),
             ),
@@ -3210,7 +3267,7 @@ impl VaultState {
             // Nothing to fix, or nothing this readout can fix: a missing local identity and an
             // unverified roster are already reported by their own lines.
             Self::Unlocked(_) | Self::Drifted(Drift::Current) => None,
-            Self::Locked | Self::NoIdentity | Self::NoKeyring { .. } | Self::NoRoster => None,
+            Self::Locked { .. } | Self::NoIdentity | Self::NoKeyring { .. } | Self::NoRoster => None,
         }
     }
 
@@ -3245,7 +3302,7 @@ impl VaultState {
                 })
             }
             Self::Drifted(Drift::Current) => json!({ "unlocked": false, "reason": "current" }),
-            Self::Locked => json!({ "unlocked": false, "reason": "locked" }),
+            Self::Locked { .. } => json!({ "unlocked": false, "reason": "locked" }),
             Self::ProcessControl(key) => {
                 json!({ "unlocked": false, "reason": "process-control", "key": key })
             }
@@ -3329,7 +3386,7 @@ struct Opened {
 fn open(start: Option<&Path>, env: Option<&str>) -> Result<Opened> {
     let project = discover(start)?;
     let config = project.load_config()?;
-    let env = project.resolve_env(env, &config)?;
+    let env = project.resolve_env(env, &config).map_err(unknown_env)?;
     Ok(Opened {
         project,
         config,
@@ -3792,6 +3849,11 @@ fn open_vault(
             e @ bitfort_core::Error::OpenMerge { .. } => {
                 Failure::hinted(e.to_string(), "bitfort resolve")
             }
+            e @ bitfort_core::Error::NotARecipient => anyhow!(e).context(format!(
+                "you are not a member of '{env}', so its vault does not open\nA maintainer adds \
+                 you with the invite that `bitfort keygen` prints.\nThe key of an agent opens \
+                 only the environment it was made for."
+            )),
             e => e.into(),
         })?;
     check_drift(&vault, &verified.roster, env, intent)?;
@@ -4191,6 +4253,77 @@ fn resolve_name(explicit: Option<String>) -> String {
         .unwrap_or_else(|| "owner".to_string())
 }
 
+/// The error of a command that names a secret the vault does not hold.
+fn no_secret(vault: &Vault, key: &str, env: &str) -> anyhow::Error {
+    let keys = vault.vars().keys().map(String::as_str);
+    not_found(format!("no secret named `{key}` in '{env}'"), key, keys)
+}
+
+/// `err`, with the nearest environment when it is [`bitfort_core::Error::UnknownEnv`].
+fn unknown_env(err: bitfort_core::Error) -> anyhow::Error {
+    match &err {
+        bitfort_core::Error::UnknownEnv { name, known } => {
+            not_found(err.to_string(), name, known.iter().map(String::as_str))
+        }
+        _ => err.into(),
+    }
+}
+
+/// `message`, and the one of `known` that `name` looks like, where there is one. Never a command
+/// to paste: after `unset` or `member rm` it could remove the wrong one.
+fn not_found<'a>(
+    message: String,
+    name: &str,
+    known: impl Iterator<Item = &'a str>,
+) -> anyhow::Error {
+    match nearest(name, known) {
+        Some(near) => anyhow!("{message}\ndid you mean `{near}`?"),
+        None => anyhow!(message),
+    }
+}
+
+/// The name in `known` that differs from `name` by a typing slip: another case, a start of the
+/// name that fits no other, or up to a third of its characters added, missing, wrong or swapped.
+fn nearest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let typed: Vec<char> = name.to_lowercase().chars().collect();
+    // A long name is no slip, and the comparison takes time with the product of the lengths.
+    if typed.len() < 2 || typed.len() > 128 {
+        return None;
+    }
+    let known: Vec<(&str, Vec<char>)> = known
+        .map(|k| (k, k.to_lowercase().chars().take(128).collect()))
+        .collect();
+    let mut starts = known.iter().filter(|(_, k)| k.starts_with(&typed));
+    if let (Some((only, _)), None) = (starts.next(), starts.next()) {
+        return Some(only);
+    }
+    known
+        .iter()
+        .map(|(k, chars)| (edits(&typed, chars), *k))
+        .filter(|(n, _)| *n <= (typed.len() / 3).max(1))
+        .min_by_key(|(n, _)| *n)
+        .map(|(_, k)| k)
+}
+
+/// How many characters to add, drop, replace or swap with the next one to turn `a` into `b`.
+fn edits(a: &[char], b: &[char]) -> usize {
+    let mut rows = vec![(0..=b.len()).collect::<Vec<_>>()];
+    for i in 1..=a.len() {
+        let mut row = vec![i];
+        for j in 1..=b.len() {
+            let mut n = (rows[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]))
+                .min(rows[i - 1][j] + 1)
+                .min(row[j - 1] + 1);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                n = n.min(rows[i - 2][j - 2] + 1);
+            }
+            row.push(n);
+        }
+        rows.push(row);
+    }
+    rows[a.len()][b.len()]
+}
+
 /// Spaces to pad `plain`'s visible width out to `width`. Used for table columns whose
 /// rendered cells may carry ANSI color, which would make `{:<width$}` misalign.
 fn pad(plain: &str, width: usize) -> String {
@@ -4307,6 +4440,27 @@ fn warn_oversized(vault: &Vault) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_near_name_is_found_and_a_different_one_is_not() {
+        let keys = ["API_KEY", "DATABASE_URL", "S3_BUCKET", "S3_REGION"];
+        for (typed, want) in [
+            ("api_key", Some("API_KEY")),
+            ("API_KYE", Some("API_KEY")),
+            ("APIKEY", Some("API_KEY")),
+            ("DATABASE", Some("DATABASE_URL")),
+            ("DATABSE_URL", Some("DATABASE_URL")),
+            // Two names start this way, so neither is meant more than the other.
+            ("S3_", None),
+            ("STRIPE_SECRET", None),
+            ("X", None),
+            ("", None),
+        ] {
+            assert_eq!(nearest(typed, keys.into_iter()), want, "{typed}");
+        }
+        assert_eq!(nearest("API_KEY", std::iter::empty()), None);
+        assert_eq!(nearest(&"A".repeat(5000), keys.into_iter()), None);
+    }
 
     /// dotenvx 1.56.0 is the first that runs no command the repository chose: before it, a folder
     /// name or a key from dotenvx Ops can. A version that does not read as one is refused.

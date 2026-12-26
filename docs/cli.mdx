@@ -117,7 +117,8 @@ maintainer adds its invite with `member add`. See [CI and headless use](/docs/ci
 ### `bitfort status`
 
 Show the state of the project on one screen: the roster, the vault, Git, any plain-text `.env`
-files, and the next step to take.
+files, and the next step to take. If you are not a member of the environment, or have no identity,
+the next step says how to get access.
 
 `status` asks Git whether it ignores `.env`, `.env.local` and each other `.env*` file in the
 project root, except a template such as `.env.example`. Git reads every rule that applies: the

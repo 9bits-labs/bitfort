@@ -1346,10 +1346,10 @@ impl Project {
     pub fn resolve_env(&self, requested: Option<&str>, config: &Config) -> Result<String> {
         let env = requested.unwrap_or(&config.default_env);
         if !config.has_env(env) {
-            return Err(Error::Project(format!(
-                "unknown environment '{env}'; known: {}",
-                config.environments.join(", ")
-            )));
+            return Err(Error::UnknownEnv {
+                name: env.to_string(),
+                known: config.environments.clone(),
+            });
         }
         Ok(env.to_string())
     }

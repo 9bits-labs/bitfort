@@ -149,6 +149,10 @@ pub enum Error {
     #[error("{0}")]
     Project(String),
 
+    /// The command names an environment that `config.toml` does not list.
+    #[error("unknown environment '{name}'; known: {}", known.join(", "))]
+    UnknownEnv { name: String, known: Vec<String> },
+
     /// `config.toml` is missing, unparseable, or internally inconsistent.
     #[error("config error: {0}")]
     Config(String),

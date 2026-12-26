@@ -55,10 +55,19 @@ into that version's GitHub release notes.
   lines from the history file, and replace the key. `bitfort set KEY < FILE` stores such a value.
 - An empty answer at that prompt changes nothing. It replaced the secret with an empty value.
   `bitfort set KEY=` still stores one. Ctrl-C at the prompt turns the echo of the terminal back on.
+- `status` tells you how to get access when you cannot open the vault. It said "all set". `run`,
+  `get` and `list` say `you are not a member of 'development', so its vault does not open`, before
+  the message that they had.
 - Text that a repository file chooses is printed with no control characters: the names in a
   `keys.json` or a vault that does not verify, and the time in a vault. A control character in the
   project id or the anchor of `config.toml` is an error. Someone who can push could change what the
   terminal showed for `status`, `verify` and `env list`.
+- The command that a refused `set`, `unset` or `member rm` suggests keeps your `--env` and `--dir`. It
+  left them out, so it acted on the default environment.
+- A name that does not exist gives the nearest one that does, for secrets, environments and
+  members.
+- The color and symbols of an error follow standard error. They followed standard output, so
+  `bitfort get KEY | cat` gave a plain one.
 
 ## 0.3.1 - 2026-12-25
 

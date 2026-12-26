@@ -126,3 +126,37 @@ fn ctrl_c_puts_the_echo_back() {
     assert!(seen.contains("exit 130"), "{seen}");
     assert!(seen.lines().any(|l| l.trim() == "echo"), "{seen}");
 }
+
+/// Regression: the hint left out `--env`, so the command it gave stored a production value in the
+/// default environment, for the members of that one to read.
+#[test]
+fn a_hint_keeps_the_environment_and_the_folder() {
+    let f = init_project();
+    bf(f.dir.path(), &f.id)
+        .args(["env", "add", "production"])
+        .assert()
+        .success();
+    let dir = f.dir.path().to_str().unwrap();
+    for (input, want) in [(KEY.as_bytes(), "set PEM < <FILE>"), (b"\r", "set PEM=")] {
+        let mut cmd = raw_bf(f.dir.path(), &f.id);
+        cmd.args(["--env", "production", "--dir", dir, "set", "PEM"]);
+        let seen = session(cmd, &[("Value for PEM: ", input)]);
+        let hint = seen.split("bitfort --env production --dir ").nth(1);
+        assert!(hint.is_some_and(|rest| rest.contains(want)), "{seen}");
+    }
+    bf(f.dir.path(), &f.id)
+        .args(["--env", "production", "set", "K=v"])
+        .assert()
+        .success();
+    for args in [&["set", "K=w"][..], &["unset", "K"]] {
+        bf(f.dir.path(), &f.id)
+            .args(["--env", "production"])
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains(format!(
+                "bitfort --env production {} K",
+                args[0]
+            )));
+    }
+}

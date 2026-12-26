@@ -73,6 +73,8 @@ pub struct Ui {
     stdin_tty: bool,
     color: bool,
     unicode: bool,
+    stderr_color: bool,
+    stderr_unicode: bool,
     json: bool,
     quiet: bool,
 }
@@ -87,14 +89,21 @@ impl Ui {
     /// machine payload, so it disables every human chrome layer (color, glyphs, tables).
     /// `quiet` is the global `--quiet` flag: it drops the decorative chrome (titles,
     /// next-step hints, spacer lines) while keeping the facts, data, and errors.
+    /// Each stream is resolved by itself: `bitfort export | cat` leaves stderr on the terminal,
+    /// where an error keeps its color and glyph.
     pub fn detect(json: bool, quiet: bool) -> Self {
         let stdout_tty = std::io::stdout().is_terminal();
         let forced = std::env::var("CLICOLOR_FORCE").is_ok_and(|v| !v.is_empty() && v != "0");
+        let no_color = std::env::var_os("NO_COLOR").is_some();
+        let unicode = !json && (stdout_tty || forced);
+        let stderr_unicode = !json && (std::io::stderr().is_terminal() || forced);
         Self {
             stdout_tty,
             stdin_tty: std::io::stdin().is_terminal(),
-            color: !json && (stdout_tty || forced) && std::env::var_os("NO_COLOR").is_none(),
-            unicode: !json && (stdout_tty || forced),
+            color: unicode && !no_color,
+            unicode,
+            stderr_color: stderr_unicode && !no_color,
+            stderr_unicode,
             json,
             quiet,
         }
@@ -138,6 +147,15 @@ impl Ui {
     /// [`Ui::interactive`] stays the gate for tables and chrome; this one gates prompts.
     pub fn can_prompt(&self) -> bool {
         self.interactive() && self.stdin_tty
+    }
+
+    /// These capabilities for text that goes to stderr: errors and questions.
+    fn for_stderr(&self) -> Self {
+        Self {
+            color: self.stderr_color,
+            unicode: self.stderr_unicode,
+            ..*self
+        }
     }
 
     fn paint(&self, style: Style, text: &str) -> String {
@@ -315,14 +333,15 @@ impl Ui {
             }
             let _ = writeln!(stderr, "{}", serde_json::Value::Object(obj));
         } else {
-            let _ = writeln!(stderr, "{}", self.render_error(err));
+            let _ = writeln!(stderr, "{}", self.for_stderr().render_error(err));
         }
     }
 
     /// Print `err` to stderr as [`Ui::report`] does without `--json`, with `mark` in place of the
     /// `✗` glyph. `verify` heads its failure lines with `FAILED:`.
     pub fn report_as(&self, mark: &str, err: &anyhow::Error) {
-        let _ = writeln!(anstream::stderr(), "{}", self.render_error_as(mark, err));
+        let block = self.for_stderr().render_error_as(mark, err);
+        let _ = writeln!(anstream::stderr(), "{block}");
     }
 
     /// Print a machine payload to stdout as a single line of JSON, for the commands that
@@ -351,17 +370,8 @@ impl Ui {
                 try_cmd,
             ));
         }
-        let mut stderr = anstream::stderr();
-        let _ = write!(
-            stderr,
-            "{} {question} {} ",
-            self.mark(Level::Warn),
-            self.dim("[y/N]")
-        );
-        let _ = stderr.flush();
-        let mut answer = String::new();
-        std::io::stdin()
-            .read_line(&mut answer)
+        let (_, answer) = self
+            .ask(Level::Warn, question, "[y/N]")
             .map_err(|e| anyhow::anyhow!("failed to read confirmation: {e}"))?;
         Ok(is_affirmative(&answer))
     }
@@ -375,16 +385,7 @@ impl Ui {
         if !self.can_prompt() {
             return None;
         }
-        let mut stderr = anstream::stderr();
-        let _ = write!(
-            stderr,
-            "{} {question} {} ",
-            self.mark(Level::Info),
-            self.dim("[Y/n]")
-        );
-        let _ = stderr.flush();
-        let mut answer = String::new();
-        let read = std::io::stdin().read_line(&mut answer).unwrap_or(0);
+        let (read, answer) = self.ask(Level::Info, question, "[Y/n]").unwrap_or_default();
         Some(offer_accepted(read, &answer))
     }
 
@@ -396,17 +397,22 @@ impl Ui {
         if !self.can_prompt() {
             return default.to_string();
         }
+        let (read, answer) = self
+            .ask(Level::Info, question, &format!("[{default}]"))
+            .unwrap_or_default();
+        resolve_prompt(read, &answer, default)
+    }
+
+    /// Write `question` and the `answers` it takes to stderr, and read one line. Gives the bytes
+    /// read, 0 at the end of the input, and the line.
+    fn ask(&self, level: Level, question: &str, answers: &str) -> std::io::Result<(usize, String)> {
+        let ui = self.for_stderr();
         let mut stderr = anstream::stderr();
-        let _ = write!(
-            stderr,
-            "{} {question} {} ",
-            self.mark(Level::Info),
-            self.dim(&format!("[{default}]"))
-        );
+        let _ = write!(stderr, "{} {question} {} ", ui.mark(level), ui.dim(answers));
         let _ = stderr.flush();
         let mut answer = String::new();
-        let read = std::io::stdin().read_line(&mut answer).unwrap_or(0);
-        resolve_prompt(read, &answer, default)
+        let read = std::io::stdin().read_line(&mut answer)?;
+        Ok((read, answer))
     }
 }
 
@@ -450,6 +456,8 @@ mod tests {
         stdin_tty: true,
         color: true,
         unicode: true,
+        stderr_color: true,
+        stderr_unicode: true,
         json: false,
         quiet: false,
     };
@@ -459,6 +467,8 @@ mod tests {
         stdin_tty: false,
         color: false,
         unicode: false,
+        stderr_color: false,
+        stderr_unicode: false,
         json: false,
         quiet: false,
     };
@@ -636,6 +646,8 @@ mod tests {
             stdin_tty: false,
             color: false,
             unicode: true,
+            stderr_color: false,
+            stderr_unicode: true,
             json: false,
             quiet: false,
         };

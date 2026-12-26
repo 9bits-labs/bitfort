@@ -2065,10 +2065,15 @@ pub fn member_add(
     // `-` reads it from a pipe. A command line of 2,754 characters is hard to copy whole.
     let invite_blob = match invite_blob {
         "-" if ui.stdin_is_terminal() => {
+            let role = if maintainer { " --maintainer" } else { "" };
+            let name = name_override.map_or_else(String::new, |name| {
+                let word = dotenv::shell_word(name.as_ref());
+                format!(" --name {}", word.as_deref().unwrap_or("'<NAME>'"))
+            });
             return Err(Failure::hinted(
                 "`-` reads the invite from a pipe, and standard input is a terminal",
-                suggested(start, env, "member add - < <FILE>"),
-            ))
+                suggested(start, env, &format!("member add -{role}{name} < <FILE>")),
+            ));
         }
         "-" => {
             use std::io::Read as _;

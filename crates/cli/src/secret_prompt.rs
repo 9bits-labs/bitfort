@@ -30,24 +30,29 @@ pub fn read(prompt: &str) -> io::Result<Option<Zeroizing<String>>> {
     (&tty).write_all(prompt.as_bytes())?;
     let mut line = LineReader::default();
     let mut buf = Zeroizing::new([0u8; 1024]);
-    let end = 'read: loop {
+    let (mut end, rest) = 'read: loop {
         let n = (&tty).read(&mut buf[..])?;
         if n == 0 {
-            break End::Enter;
+            break (End::Enter, 0..0);
         }
         for (i, &byte) in buf[..n].iter().enumerate() {
-            match line.push(byte) {
-                Some(End::Enter) if i + 1 < n || waiting(tty.as_raw_fd())? => {
-                    break 'read End::ManyLines
-                }
-                Some(end) => break 'read end,
-                None => {}
+            if let Some(end) = line.push(byte) {
+                break 'read (end, i + 1..n);
             }
         }
     };
-    // The rest of a paste, also of one that holds the byte of Ctrl-C, is not for the shell.
-    if end != End::Enter {
-        while waiting(tty.as_raw_fd())? && (&tty).read(&mut buf[..])? > 0 {}
+    // The rest of a paste, also of one that holds the byte of Ctrl-C, is not for the shell. More
+    // line ends, such as the second byte of CR LF, do not make a second line.
+    let mut more = !buf[rest].iter().all(is_line_end);
+    while waiting(tty.as_raw_fd())? {
+        let n = (&tty).read(&mut buf[..])?;
+        if n == 0 {
+            break;
+        }
+        more |= !buf[..n].iter().all(is_line_end);
+    }
+    if more && end == End::Enter {
+        end = End::ManyLines;
     }
     drop(hidden);
     (&tty).write_all(b"\n")?;
@@ -62,6 +67,10 @@ pub fn read(prompt: &str) -> io::Result<Option<Zeroizing<String>>> {
             Err(io::ErrorKind::Interrupted.into())
         }
     }
+}
+
+fn is_line_end(byte: &u8) -> bool {
+    matches!(byte, b'\r' | b'\n')
 }
 
 /// Whether more input comes within [`PASTE_GAP`].
@@ -196,14 +205,19 @@ impl LineReader {
             return self.push(byte);
         }
         self.escape.push(byte);
-        // Outside a paste a sequence is a key such as an arrow, which has no use here. `[` or
-        // `O` opens one, and a byte from `@` to `~` ends it.
         if self.escape == PASTE_START {
             self.in_paste = true;
-            self.escape.clear();
-        } else if self.escape.len() > 2 && (b'@'..=b'~').contains(&byte)
-            || self.escape.len() == 2 && !matches!(byte, b'[' | b'O')
-        {
+        }
+        // Outside a paste a sequence is a key such as an arrow, which has no use here.
+        let complete = match self.escape[1] {
+            // A byte from `@` to `~` ends it. F1 on the Linux console is `ESC [ [ A`.
+            b'[' | b'O' => {
+                self.escape.len() > 2 && (b'@'..=b'~').contains(&byte) && self.escape != b"\x1b[["
+            }
+            // Alt and one character. The first byte says how many UTF-8 bytes it has.
+            first => self.escape.len() > first.leading_ones().max(1) as usize,
+        };
+        if complete {
             self.escape.clear();
         }
         None
@@ -211,11 +225,11 @@ impl LineReader {
 
     /// A paste that ends with a line end is submitted, as it was before the terminal marked it.
     fn end_paste(&mut self) -> Option<End> {
-        let end = |b: &u8| matches!(b, b'\r' | b'\n');
-        let kept = self.text.iter().rposition(|b| !end(b)).map_or(0, |i| i + 1);
+        let last = self.text.iter().rposition(|b| !is_line_end(b));
+        let kept = last.map_or(0, |i| i + 1);
         let submitted = kept < self.text.len();
         self.text.truncate(kept);
-        if self.text.iter().any(end) {
+        if self.text.iter().any(is_line_end) {
             return Some(End::ManyLines);
         }
         submitted.then_some(End::Enter)
@@ -259,6 +273,10 @@ mod tests {
             (Some(End::Enter), "s3cret".into())
         );
         assert_eq!(typed(b"a\tb\r").1, "a\tb");
+        assert_eq!(typed(b"ab\x1b[[Acd\r").1, "abcd");
+        for key in ["x", "é", "€", "😀"] {
+            assert_eq!(typed(format!("ab\x1b{key}cd\r").as_bytes()).1, "abcd");
+        }
         assert_eq!(typed(b"a\x1b\r"), (Some(End::Enter), "a".into()));
         assert_eq!(typed(b"a\x1b\x03").0, Some(End::Interrupt));
         assert_eq!(

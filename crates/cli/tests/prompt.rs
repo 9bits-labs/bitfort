@@ -79,6 +79,8 @@ fn one_line_is_stored_typed_or_pasted() {
     for (key, input, want) in [
         ("TYPED", "s3cret\r", "s3cret\n"),
         ("PASTED", "\x1b[200~s3cret\r\x1b[201~", "s3cret\n"),
+        // From a terminal that marks no paste, with the line end of Windows.
+        ("CRLF", "s3cret\r\n", "s3cret\n"),
     ] {
         let mut cmd = raw_bf(f.dir.path(), &f.id);
         cmd.args(["set", key]);
@@ -256,4 +258,18 @@ fn a_hint_keeps_the_environment_and_the_folder() {
                 args[0]
             )));
     }
+}
+
+/// Regression: the hint left out the role and the name, so the command it gave added a maintainer
+/// as a plain member.
+#[test]
+fn the_hint_of_member_add_keeps_the_role_and_the_name() {
+    let f = init_project();
+    let mut cmd = raw_bf(f.dir.path(), &f.id);
+    cmd.args(["member", "add", "-", "--maintainer", "--name", "team lead"]);
+    let seen = session(cmd, &[]);
+    assert!(
+        seen.contains("bitfort member add - --maintainer --name 'team lead' < <FILE>"),
+        "{seen}"
+    );
 }

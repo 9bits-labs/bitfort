@@ -299,3 +299,37 @@ fn a_paste_with_a_ctrl_c_byte_leaves_nothing_for_the_shell() {
     assert!(seen.contains("[end]") && !seen.contains("LINE"), "{seen}");
     assert_eq!(value(f.dir.path(), &f.id, "PEM"), None);
 }
+
+/// Regression: a value pasted at the overwrite question was shown, and the shell ran the lines
+/// after the first.
+#[test]
+fn a_paste_at_the_overwrite_question_is_not_shown_and_leaves_nothing() {
+    let f = init_project();
+    bf(f.dir.path(), &f.id)
+        .args(["set", "PEM=old"])
+        .assert()
+        .success();
+    let bracketed = format!("\x1b[200~{}\x1b[201~", KEY.replace('\n', "\r"));
+    for (paste, says) in [
+        (KEY, "more than one line"),
+        (&bracketed, "more than one line"),
+        ("LINEonly\r", "aborted."),
+    ] {
+        let mut sh = with_identity("sh", f.dir.path(), &f.id);
+        sh.arg("-c").arg(format!(
+            "'{}' set PEM; echo '[done]'; exec cat",
+            assert_cmd::cargo::cargo_bin("bitfort").display()
+        ));
+        let seen = session(
+            sh,
+            &[
+                ("[y/N]", paste.as_bytes()),
+                ("[done]", b"next\n"),
+                ("next", b"[end]\n"),
+            ],
+        );
+        assert!(seen.contains(says), "{seen}");
+        assert!(!seen.contains("LINE") && !seen.contains("-----"), "{seen}");
+        assert_eq!(value(f.dir.path(), &f.id, "PEM").as_deref(), Some("old\n"));
+    }
+}

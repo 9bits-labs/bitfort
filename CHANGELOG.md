@@ -53,6 +53,9 @@ into that version's GitHub release notes.
   prompt took the first line and left the others in the terminal, where the shell ran them as
   commands and saved them in its history file. If you pasted a private key this way, delete those
   lines from the history file, and replace the key. `bitfort set KEY < FILE` stores such a value.
+- When `set KEY` asks to overwrite a secret, it does not show the answer, and it discards a paste. A
+  value that was pasted at that question showed on the terminal, and the shell got the lines after the
+  first.
 - An empty answer at that prompt changes nothing. It replaced the secret with an empty value.
   `bitfort set KEY=` still stores one. Ctrl-C at the prompt turns the echo of the terminal back on.
 - `status` tells you how to get access when you cannot open the vault. It said "all set". `run`,

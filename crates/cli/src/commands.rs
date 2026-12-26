@@ -1144,15 +1144,27 @@ pub fn set(
     let identity = load_identity()?;
     let mut vault = open_vault(project, env, &identity, &verified, Use::Rewrite)?;
     let existed = vault.vars().contains_key(&key);
-    // The `--yes` fix line stops at the key: echoing the assignment would leak an inline
-    // secret value into the error output (docs/SPEC.md §6 secret hygiene).
-    if existed
-        && !ui.confirm(
-            &format!("Overwrite existing secret `{key}` in '{env}'?"),
-            yes,
-            &hint(&format!("set {key}=... --yes")),
-        )?
-    {
+    let question = format!("Overwrite existing secret `{key}` in '{env}'?");
+    let overwrite = if !existed {
+        true
+    } else if inline_value.is_none() && !yes && ui.can_prompt() {
+        // The value is typed next, and may be pasted here instead.
+        let answer = ui.confirm_hidden(&question);
+        answer
+            .context("failed to read confirmation")?
+            .ok_or_else(|| {
+                Failure::hinted(
+                "the answer has more than one line, so nothing changed\nAll of it was discarded. \
+                 Read a value of several lines from a file:",
+                hint(&format!("set {key} --yes < <FILE>")),
+            )
+            })?
+    } else {
+        // The `--yes` fix line stops at the key: echoing the assignment would leak an inline
+        // secret value into the error output (docs/SPEC.md §6 secret hygiene).
+        ui.confirm(&question, yes, &hint(&format!("set {key}=... --yes")))?
+    };
+    if !overwrite {
         ui.line(&ui.dim("aborted."))?;
         return Ok(());
     }

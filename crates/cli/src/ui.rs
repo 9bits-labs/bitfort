@@ -13,6 +13,8 @@ use std::io::{IsTerminal, Write};
 use anstyle::{AnsiColor, Style};
 use anyhow::Context;
 
+use crate::secret_prompt;
+
 /// The error a failed write to stdout becomes, from [`Ui`]'s emitters and from [`outln!`]
 /// alike, so one failure reads the same from every command.
 pub const WRITE_FAILED: &str = "could not write to standard output";
@@ -464,6 +466,23 @@ impl Ui {
                 return Ok(choice);
             }
         }
+    }
+
+    /// Ask a yes/no `question` that comes right before a secret, with the echo off: someone can
+    /// paste the secret here by mistake. `None`: the answer had more than one line, and all of it
+    /// is discarded. The caller checks [`Ui::can_prompt`].
+    pub fn confirm_hidden(&self, question: &str) -> std::io::Result<Option<bool>> {
+        // The prompt goes to the terminal itself, so nothing else strips the color for one that
+        // shows none.
+        let plain =
+            anstream::AutoStream::choice(&std::io::stderr()) == anstream::ColorChoice::Never;
+        let ui = Self {
+            color: self.stderr_color && !plain,
+            ..self.for_stderr()
+        };
+        let prompt = format!("{} {question} {} ", ui.mark(Level::Warn), ui.dim("[y/N]"));
+        let answer = secret_prompt::read(&prompt)?;
+        Ok(answer.map(|answer| is_affirmative(&answer)))
     }
 
     /// Write `question` and the `answers` it takes to stderr, and read one line. Gives the bytes

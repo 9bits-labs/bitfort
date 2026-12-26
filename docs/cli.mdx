@@ -160,6 +160,9 @@ from a file:
 bitfort set TLS_KEY < key.pem
 ```
 
+When the key exists, `set` first asks whether to overwrite it. Your answer to that question does not
+show, because a secret can be pasted there by mistake.
+
 An empty answer at the prompt changes nothing. To store an empty value, run `bitfort set KEY=`.
 
 When standard input is not a terminal, `set` reads the

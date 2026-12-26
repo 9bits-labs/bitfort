@@ -304,6 +304,37 @@ impl Ui {
         }
     }
 
+    /// Advice after a write command: a hint on a terminal, and the stable `piped` sentence
+    /// anywhere else.
+    pub fn advise(&self, hint: &str, piped: &str) -> anyhow::Result<()> {
+        if self.interactive() {
+            self.hint(hint)
+        } else {
+            outln!("{piped}")
+        }
+    }
+
+    /// The commands to run next, each with what it does.
+    pub fn steps(&self, steps: &[(String, &str)]) -> anyhow::Result<()> {
+        if self.quiet {
+            return Ok(());
+        }
+        let width = steps
+            .iter()
+            .filter(|(_, what)| !what.is_empty())
+            .map(|(command, _)| command.chars().count())
+            .max()
+            .unwrap_or(0);
+        for (command, what) in steps {
+            if what.is_empty() {
+                self.emit(format!("  {command}"))?;
+            } else {
+                self.emit(format!("  {command:<width$}  {}", self.dim(what)))?;
+            }
+        }
+        Ok(())
+    }
+
     /// A status line on stderr, for a command whose stdout holds only a payload.
     pub fn notice(&self, level: Level, label: &str, value: &str) {
         let line = self.for_stderr().render_status(level, label, value);

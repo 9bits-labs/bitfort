@@ -63,10 +63,15 @@ into that version's GitHub release notes.
   signed each side. `--ours` and `--theirs` still take one side for all of them.
 - `keygen --invite` prints only the invite, and `member add -` reads one from a pipe. An invite with
   line breaks in it is accepted, and one that was cut says that it is not complete.
+- On a terminal, `init` ends with the commands to run next, and the commands that write show what
+  they did as `status` does. Text in a pipe and JSON are the same as before, except the messages
+  named here.
 - Text that a repository file chooses is printed with no control characters: the names in a
   `keys.json` or a vault that does not verify, and the time in a vault. A control character in the
   project id or the anchor of `config.toml` is an error. Someone who can push could change what the
   terminal showed for `status`, `verify` and `env list`.
+- `bitfort --help` groups the commands by task. The help and the lines of `status` fit a terminal
+  of 80 columns.
 - The command that a refused `set`, `unset` or `member rm` suggests keeps your `--env` and `--dir`. It
   left them out, so it acted on the default environment.
 - A name that does not exist gives the nearest one that does, for secrets, environments and

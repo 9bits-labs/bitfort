@@ -22,7 +22,7 @@ use std::process::ExitCode;
 
 use anyhow::Context;
 use clap::builder::styling::{AnsiColor, Style, Styles};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 /// Every heap block is wiped before it is freed, which reaches the copies `Zeroizing` cannot
 /// (invariant 6). See [`heap`].
@@ -135,6 +135,42 @@ struct Cli {
     command: Command,
 }
 
+/// The commands in `bitfort --help`, by task. clap has no headings for commands.
+const HELP_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Every day",
+        &["run", "set", "get", "unset", "list", "status"],
+    ),
+    ("Set up", &["init", "import", "hook"]),
+    ("Team", &["keygen", "member", "env", "resolve"]),
+    (
+        "Trust and CI",
+        &["verify", "anchor", "rotate", "scan", "export", "identity"],
+    ),
+    ("Shell", &["completions", "man"]),
+];
+
+/// The command line, with the commands of the top help page grouped by [`HELP_GROUPS`].
+fn command() -> clap::Command {
+    use std::fmt::Write as _;
+    let cli = Cli::command();
+    let (head, name) = (HELP_STYLES.get_header(), HELP_STYLES.get_literal());
+    let mut groups = String::new();
+    for (title, commands) in HELP_GROUPS {
+        let _ = writeln!(groups, "{head}{title}:{head:#}");
+        for command in commands.iter().filter_map(|c| cli.find_subcommand(c)) {
+            let about = command.get_about().cloned().unwrap_or_default();
+            let word = command.get_name();
+            let _ = writeln!(groups, "  {name}{word:<11}{name:#}  {about}");
+        }
+        groups.push('\n');
+    }
+    cli.help_template(format!(
+        "{{before-help}}{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{groups}\
+         {head}Options:{head:#}\n{{options}}{{after-help}}"
+    ))
+}
+
 #[derive(Subcommand)]
 enum EnvCommand {
     /// Create a new environment (own roster + vault, same trust anchor).
@@ -206,9 +242,9 @@ enum HookCommand {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show a one-screen readout of the environment's security posture and next step.
+    /// Show the state of the project and the next step.
     Status,
-    /// Create `.bitfort/`, generate the initializer identity, and pin the trust anchor.
+    /// Set up BitFort in this directory.
     Init {
         /// Display name recorded for the initializer in the roster.
         #[arg(long)]
@@ -217,7 +253,7 @@ enum Command {
         #[arg(long)]
         no_agents_md: bool,
     },
-    /// Generate a local identity if none exists (idempotent) and print the invite blob.
+    /// Create your identity if you have none, and print your invite.
     Keygen {
         /// Suggested display name embedded in the invite.
         #[arg(long)]
@@ -226,12 +262,12 @@ enum Command {
         #[arg(long)]
         invite: bool,
     },
-    /// Provision an identity for a machine that has no keyring (CI, containers).
+    /// Make an identity for a machine with no keyring (CI, containers).
     Identity {
         #[command(subcommand)]
         action: IdentityCommand,
     },
-    /// Migrate an existing `.env`-format file into the vault.
+    /// Add the secrets of a `.env` file to the vault.
     ///
     /// Quoting follows the dotenv convention every loader uses, so a value is stored as the
     /// app was already reading it: a double-quoted value is un-escaped (`\n`, `\t`, `\\`,
@@ -247,7 +283,7 @@ enum Command {
         #[arg(long)]
         delete_source: bool,
     },
-    /// Decrypt and print every secret as dotenv/shell/json (exposes all plaintext).
+    /// Print every secret in plain text, as dotenv, shell or JSON.
     Export {
         /// Output format.
         #[arg(long, value_enum, default_value = "dotenv")]
@@ -256,29 +292,29 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Verify the roster: signature chain, anchor pin, env match, anti-rollback.
+    /// Check that the roster and the vault are genuine.
     Verify {
         /// Exit non-zero on any verification failure (CI gate).
         #[arg(long)]
         strict: bool,
     },
-    /// Show the trust anchor (hex + 6-word phrase) to publish out-of-band.
+    /// Show the trust anchor, to publish outside the repository.
     Anchor {
         /// Emit a plain, copy-paste block for a README or Slack instead of styled output.
         #[arg(long)]
         share: bool,
     },
-    /// Add or update a secret. Prompts for the value if `KEY` has no `=VALUE`.
+    /// Add or change a secret. Asks for the value if you give only `KEY`.
     Set {
         /// `KEY` (prompt for value) or `KEY=VALUE`.
         assignment: String,
     },
-    /// Decrypt and print one secret value (exposes plaintext).
+    /// Print the value of one secret in plain text.
     Get {
         /// Secret name to print.
         key: String,
     },
-    /// Remove a secret and re-encrypt.
+    /// Remove a secret.
     Unset {
         /// Secret name to remove.
         key: String,
@@ -294,14 +330,14 @@ enum Command {
         #[command(subcommand)]
         action: EnvCommand,
     },
-    /// Manage the signed member roster of an environment.
+    /// Manage the members of an environment.
     Member {
         #[command(subcommand)]
         action: MemberCommand,
     },
-    /// Re-encrypt the vault to the current roster with fresh ciphertext.
+    /// Encrypt the vault again for the current members.
     Rotate,
-    /// Merge a git-conflicted vault into one clean re-encrypted vault.
+    /// Merge a vault that a git merge or rebase stopped on.
     Resolve {
         /// On a key changed by both sides, keep our value.
         #[arg(long, conflicts_with = "theirs")]
@@ -310,7 +346,7 @@ enum Command {
         #[arg(long)]
         theirs: bool,
     },
-    /// Find vault values in staged files; names the key and file, never the value.
+    /// Find secrets in the files staged for the next commit.
     ///
     /// Matches the exact bytes of each value in every environment this identity can open (or
     /// in --env). A transformed copy, such as base64, is not found. Values shorter than 8 bytes
@@ -321,12 +357,12 @@ enum Command {
         #[arg(long, required = true)]
         staged: bool,
     },
-    /// Manage the git hook that runs `scan --staged` before each commit.
+    /// Manage the git hook that runs `scan` before each commit.
     Hook {
         #[command(subcommand)]
         action: HookCommand,
     },
-    /// Decrypt secrets, inject them into a child process, and run it.
+    /// Run a command with the secrets in its environment.
     Run {
         /// Start from a minimal environment instead of inheriting the parent's.
         #[arg(long)]
@@ -339,12 +375,12 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
         command: Vec<String>,
     },
-    /// Print a shell completion script (e.g. `bitfort completions zsh > _bitfort`).
+    /// Print a completion script for your shell.
     Completions {
         /// Target shell.
         shell: clap_complete::Shell,
     },
-    /// Print the man page in roff (e.g. `bitfort man > bitfort.1`).
+    /// Print the man page (`bitfort man > bitfort.1`).
     Man,
 }
 
@@ -360,7 +396,10 @@ fn main() -> ExitCode {
 
     // Parse by hand so the wordmark can print above clap's own help/version output (on a
     // terminal) before clap prints it and exits.
-    let cli = match Cli::try_parse() {
+    let cli = match command()
+        .try_get_matches()
+        .and_then(|matches| Cli::from_arg_matches(&matches))
+    {
         Ok(cli) => cli,
         Err(err) => {
             print_banner_before_help(&err);
@@ -425,7 +464,7 @@ fn main() -> ExitCode {
             commands::list(&ui, start.as_deref(), env.as_deref()).map(|_| 0)
         }
         Command::Env { action } => match action {
-            EnvCommand::Add { name } => commands::env_add(start.as_deref(), &name).map(|_| 0),
+            EnvCommand::Add { name } => commands::env_add(&ui, start.as_deref(), &name).map(|_| 0),
             EnvCommand::List => commands::env_list(&ui, start.as_deref()).map(|_| 0),
         },
         Command::Member { action } => match action {
@@ -463,7 +502,7 @@ fn main() -> ExitCode {
                 commands::member_list(&ui, start.as_deref(), env.as_deref()).map(|_| 0)
             }
         },
-        Command::Rotate => commands::rotate(start.as_deref(), env.as_deref()).map(|_| 0),
+        Command::Rotate => commands::rotate(&ui, start.as_deref(), env.as_deref()).map(|_| 0),
         Command::Resolve { ours, theirs } => {
             let side = ours
                 .then_some(commands::Side::Ours)
@@ -508,6 +547,28 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_grouped_help_names_every_command_once_and_fits_80_columns() {
+        let mut grouped: Vec<&str> = HELP_GROUPS
+            .iter()
+            .flat_map(|(_, names)| *names)
+            .copied()
+            .collect();
+        let cli = Cli::command();
+        let mut all: Vec<&str> = cli.get_subcommands().map(|c| c.get_name()).collect();
+        grouped.sort_unstable();
+        all.sort_unstable();
+        assert_eq!(grouped, all);
+
+        let help = command().term_width(80).render_long_help().to_string();
+        for name in all {
+            assert!(help.contains(&format!("\n  {name} ")), "{name}: {help}");
+        }
+        for line in help.lines() {
+            assert!(line.chars().count() <= 80, "{line}");
+        }
+    }
 
     /// The wordmark keys off clap's classification of the parse, so assert clap resolves each
     /// case to the kind (help/version vs a normal parse) the banner logic depends on.

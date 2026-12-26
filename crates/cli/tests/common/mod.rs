@@ -391,42 +391,21 @@ pub fn help_for(path: &[&str]) -> String {
     String::from_utf8(out.stdout).expect("help output is not UTF-8")
 }
 
-/// Parse the `Commands:` block of a `--help` page into the subcommand names it lists, leaving
-/// out clap's own `help`, which is not a `bitfort` command.
-///
-/// clap indents each entry by two spaces and puts the name first, so the name is the first
-/// token of an indented line. The block ends at the next unindented line (`Options:`).
+/// The subcommand names that a `--help` page lists, without clap's own `help`, which is not a
+/// `bitfort` command. They are the bare words indented by exactly two spaces between the usage
+/// line and the arguments or options, under one `Commands:` heading or, on the top page, under
+/// one heading per task.
 pub fn subcommands(help: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut inside = false;
-    for line in help.lines() {
-        if line.starts_with("Commands:") {
-            inside = true;
-            continue;
-        }
-        if !inside {
-            continue;
-        }
-        // A blank line inside the block separates entries; a non-indented line ends it.
-        if line.trim().is_empty() {
-            continue;
-        }
-        if !line.starts_with("  ") {
-            break;
-        }
-        let Some(name) = line.split_whitespace().next() else {
-            continue;
-        };
-        // Continuation lines of a wrapped description are indented further and start
-        // lowercase mid-sentence; a real entry is a bare word at exactly two spaces.
-        if line.starts_with("   ") {
-            continue;
-        }
-        if name != "help" && name.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
-            names.push(name.to_string());
-        }
-    }
-    names
+    help.lines()
+        .skip_while(|line| !line.starts_with("Usage:"))
+        .take_while(|line| !line.starts_with("Options:") && !line.starts_with("Arguments:"))
+        .filter_map(|line| line.strip_prefix("  "))
+        .filter(|entry| !entry.starts_with(' '))
+        .filter_map(|entry| entry.split_whitespace().next())
+        .filter(|name| *name != "help")
+        .filter(|name| name.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Every command path the binary accepts, as space-joined strings ("run", "member add"), read

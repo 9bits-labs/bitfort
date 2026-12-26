@@ -127,6 +127,39 @@ fn ctrl_c_puts_the_echo_back() {
     assert!(seen.lines().any(|l| l.trim() == "echo"), "{seen}");
 }
 
+/// The wizard, with Enter at each question. The rollback warning comes only when the commit that
+/// answers it is declined.
+#[test]
+fn init_leads_from_the_import_to_the_next_steps() {
+    for (answer, committed) in [(&b"\r"[..], true), (b"n\r", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        common::git(dir.path(), &["init", "-q"]);
+        std::fs::write(dir.path().join(".env"), "A=1\nB=2\n").unwrap();
+        let mut cmd = raw_bf(dir.path(), &Identity::generate().unwrap());
+        cmd.arg("init");
+        let seen = session(
+            cmd,
+            &[
+                ("Your name?", b"ada\r"),
+                ("First environment?", b"\r"),
+                ("Found .env", b"\r"),
+                ("Commit .bitfort", answer),
+            ],
+        );
+        for text in [
+            "2 secrets into 'development'",
+            "'development' is ready",
+            "only one maintainer",
+            "check the import, then delete .env",
+            "BITFORT_ANCHOR",
+        ] {
+            assert!(seen.contains(text), "no {text:?}: {seen}");
+        }
+        assert_eq!(seen.contains("rollback protection"), !committed, "{seen}");
+        assert_eq!(seen.contains("git add .bitfort"), !committed, "{seen}");
+    }
+}
+
 /// One key from each side, which neither flag can give. An answer that is no side is asked again,
 /// and Ctrl-C after the first answer writes nothing.
 #[test]

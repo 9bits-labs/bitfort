@@ -64,7 +64,7 @@ prints a warning, when the file is a link, is not a regular file, is not UTF-8 t
 start marker and no end marker. `--no-agents-md` skips the block.
 
 In a terminal, `init` asks you questions. It offers to import a `.env` file it finds,
-and to make a commit. The commit includes `AGENTS.md` if `init` created it and Git does not
+and to make a commit. At the end it lists the commands to run next. The commit includes `AGENTS.md` if `init` created it and Git does not
 ignore it. It leaves out an `AGENTS.md` that you already had. With no terminal, `init` uses the
 defaults and asks nothing.
 
@@ -469,8 +469,8 @@ vault without that member. It asks you to confirm first.
 You cannot remove yourself. Ask another maintainer to do it, so that a member who stays signs the
 new vault. You also cannot remove the last maintainer.
 
-The removed member may still know the values they saw. Run `bitfort rotate`, and change those
-credentials where they were issued.
+The removed member may still know the values they saw. Change each credential where it was issued,
+then store the new value with `bitfort set`.
 
 ### `bitfort member list`
 

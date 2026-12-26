@@ -131,40 +131,46 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
     let dotenv_path = root.join(".env");
     let mut imported = false;
     if dotenv_path.is_file()
-        && ui.offer(&format!(
-            "Found {} - import it into '{env}' now?",
-            dotenv_path.display()
-        )) == Some(true)
+        && ui.offer(&format!("Found .env - import it into '{env}'?")) == Some(true)
     {
-        match import(
-            ui,
-            Some(&root),
-            Some(&env),
-            &dotenv_path,
-            ImportFrom::Dotenv,
-            false,
-            false,
-        ) {
+        let import = open(Some(&root), Some(&env)).and_then(|opened| {
+            let verified = verify_quietly_or_refuse(&opened.project, &opened.env, "import")?;
+            let from = ImportFrom::Dotenv;
+            store_import(
+                ui,
+                Some(&root),
+                &opened,
+                &verified,
+                &dotenv_path,
+                from,
+                false,
+            )
+        });
+        match import {
             Ok(()) => imported = true,
             Err(e) => ui.report(&e),
         }
     }
     let committed = offer_initial_commit(ui, &project, &agent_files)?;
+    // The import gave no rollback warning, because the commit offer is what answers it. A commit
+    // answers most of them, but not the one for a shallow clone.
+    if imported {
+        if let Err(e) = verify_or_refuse(&project, &env, "finish the setup") {
+            ui.report(&e);
+        }
+    }
 
     // --- summary ---
     ui.blank()?;
-    ui.header(&format!("Initialized '{env}' in {}", root.display()))?;
+    if ui.interactive() {
+        ui.header(&format!("'{env}' is ready"))?;
+    } else {
+        ui.header(&format!("Initialized '{env}' in {}", root.display()))?;
+    }
     ui.status(Level::Ok, "maintainer", &name)?;
     ui.status(Level::Ok, "anchor", &anchor)?;
     if let Some(words) = wordlist::anchor_words(&anchor) {
         ui.field("words", &words)?;
-    }
-    if imported {
-        ui.status(
-            Level::Ok,
-            "imported",
-            &format!("secrets from {}", dotenv_path.display()),
-        )?;
     }
     if committed {
         ui.status(Level::Ok, "git", "committed .bitfort")?;
@@ -201,6 +207,36 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
             .into_iter()
             .map(file_name),
     );
+    if ui.interactive() {
+        ui.status(
+            Level::Warn,
+            "solo",
+            "only one maintainer: if you lose your key, the vault is lost",
+        )?;
+        ui.blank()?;
+        ui.header("Next")?;
+        let mut steps = Vec::new();
+        if !to_commit.is_empty() {
+            let command = format!("git add {} && git commit", to_commit.join(" "));
+            steps.push((command, ""));
+        }
+        if imported {
+            let what = "check the import, then delete .env";
+            steps.push(("bitfort list".into(), what));
+        } else if dotenv_path.is_file() {
+            steps.push((
+                "bitfort import .env".into(),
+                "move your .env into the vault",
+            ));
+        }
+        steps.push((
+            "bitfort run -- <cmd>".into(),
+            "start your app with the secrets",
+        ));
+        let what = "publish this, and set it as BITFORT_ANCHOR in CI";
+        steps.push(("bitfort anchor --share".into(), what));
+        return ui.steps(&steps);
+    }
     ui.blank()?;
     ui.status(
         Level::Warn,
@@ -209,18 +245,11 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
     )?;
     ui.blank()?;
     ui.hint("publish the anchor out-of-band (README/Slack), and pin it in CI with BITFORT_ANCHOR")?;
-    if !to_commit.is_empty() {
-        let why = if committed {
-            "the instructions for coding agents"
-        } else {
-            "pins the anchor in history"
-        };
-        ui.hint(&format!(
-            "git add {} && git commit   ({why})",
-            to_commit.join(" ")
-        ))?;
-    }
-    if !imported && dotenv_path.is_file() {
+    ui.hint(&format!(
+        "git add {} && git commit   (pins the anchor in history)",
+        to_commit.join(" ")
+    ))?;
+    if dotenv_path.is_file() {
         ui.hint("import an existing .env:  bitfort import .env")?;
     }
     ui.hint("run your app:  bitfort run -- <cmd>")?;
@@ -286,7 +315,12 @@ pub fn keygen(ui: &Ui, name: Option<String>, invite_only: bool) -> Result<()> {
     ui.status(Level::Ok, "identity", status)?;
     // The encryption key is 1,959 characters: the fingerprint names it, and the invite below
     // carries it.
-    ui.field("fingerprint", &identity.fingerprint())?;
+    let label = if ui.interactive() {
+        "enc key"
+    } else {
+        "fingerprint"
+    };
+    ui.field(label, &identity.fingerprint())?;
     ui.field("sign key", &identity.sign_pubkey())?;
     ui.blank()?;
     ui.status(
@@ -491,15 +525,64 @@ pub fn import(
     yes: bool,
 ) -> Result<()> {
     let opened = open(start, env)?;
-    let (project, env) = (&opened.project, opened.env.as_str());
-
     // Write path: refuse to re-encrypt against an unverified roster. Re-use the returned
     // roster for re-encryption so `keys.json` is never read a second, unverified time
     // (closes a verify-then-use window).
     let verified = opened.verified("import")?;
+    store_import(ui, start, &opened, &verified, path, from, yes)?;
 
+    let shown = dotenv::escaped(path.as_os_str().as_encoded_bytes());
+    if delete_source {
+        std::fs::remove_file(path)
+            .with_context(|| format!("imported, but failed to delete {}", path.display()))?;
+        ui.done(
+            "deleted",
+            &shown,
+            &format!("Deleted source file {}.", path.display()),
+        )?;
+    } else if ui.interactive() {
+        let state = match from {
+            ImportFrom::Dotenv => "still holds the secrets in plain text",
+            ImportFrom::Dotenvx => "is still there",
+        };
+        ui.status(Level::Warn, "source", &format!("{shown} {state}"))?;
+        ui.hint("check the import with `bitfort get`, then delete the file")?;
+    } else {
+        let (state, note) = match from {
+            ImportFrom::Dotenv => (
+                "still contains plaintext secrets",
+                " `.env*` is gitignored.",
+            ),
+            ImportFrom::Dotenvx => ("is still there", ""),
+        };
+        outln!(
+            "Source file {} {state} - delete it once you've",
+            path.display()
+        )?;
+        outln!("confirmed the import (or re-run with --delete-source).{note}")?;
+    }
+    if matches!(from, ImportFrom::Dotenvx) {
+        ui.advise(
+            "its dotenvx private key still opens it, and its copies in git history",
+            "Anyone with its dotenvx private key can still read it and its copies in git history.",
+        )?;
+    }
+    Ok(())
+}
+
+/// Read the file at `path` into the vault of `opened`, and report how many secrets it held.
+fn store_import(
+    ui: &Ui,
+    start: Option<&Path>,
+    opened: &Opened,
+    verified: &Verified,
+    path: &Path,
+    from: ImportFrom,
+    yes: bool,
+) -> Result<()> {
+    let (project, env) = (&opened.project, opened.env.as_str());
     let identity = load_identity()?;
-    let mut vault = open_vault(project, env, &identity, &verified, Use::Rewrite)?;
+    let mut vault = open_vault(project, env, &identity, verified, Use::Rewrite)?;
 
     // The command this import suggests for a file that dotenvx encrypted.
     let retry = import_command(path, start, env, " --from dotenvx");
@@ -569,33 +652,17 @@ pub fn import(
 
     project.save_vault(env, &vault, &verified.roster, &identity)?;
 
-    outln!(
-        "Imported {} secret(s) into '{env}' ({added} added, {updated} updated).",
-        added + updated
+    ui.done(
+        "imported",
+        &format!(
+            "{} into '{env}' · {added} added, {updated} updated",
+            count(added + updated, "secret")
+        ),
+        &format!(
+            "Imported {} secret(s) into '{env}' ({added} added, {updated} updated).",
+            added + updated
+        ),
     )?;
-    if delete_source {
-        std::fs::remove_file(path)
-            .with_context(|| format!("imported, but failed to delete {}", path.display()))?;
-        outln!("Deleted source file {}.", path.display())?;
-    } else {
-        let (state, note) = match from {
-            ImportFrom::Dotenv => (
-                "still contains plaintext secrets",
-                " `.env*` is gitignored.",
-            ),
-            ImportFrom::Dotenvx => ("is still there", ""),
-        };
-        outln!(
-            "Source file {} {state} - delete it once you've",
-            path.display()
-        )?;
-        outln!("confirmed the import (or re-run with --delete-source).{note}")?;
-    }
-    if matches!(from, ImportFrom::Dotenvx) {
-        outln!(
-            "Anyone with its dotenvx private key can still read it and its copies in git history."
-        )?;
-    }
     Ok(())
 }
 
@@ -1099,11 +1166,13 @@ pub fn set(
 
     project.save_vault(env, &vault, &verified.roster, &identity)?;
 
-    outln!(
-        "{} {key} in '{env}'.",
-        if existed { "Updated" } else { "Set" }
-    )?;
-    Ok(())
+    let (label, verb) = if existed {
+        ("updated", "Updated")
+    } else {
+        ("set", "Set")
+    };
+    let what = format!("{key} in '{env}'");
+    ui.done(label, &what, &format!("{verb} {what}."))
 }
 
 /// `bitfort verify [--strict]`: check the roster (signature chain, anchor pin, env
@@ -1211,15 +1280,7 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
                 Level::Info
             };
             ui.status(level, "pin", anchor_pin_line(v))?;
-            ui.status(
-                Level::Ok,
-                "roster",
-                &format!(
-                    "v{} verified · {} member(s)",
-                    v.roster.roster_version,
-                    v.roster.members.len()
-                ),
-            )?
+            ui.status(Level::Ok, "roster", &roster_line(ui, &v.roster))?
         }
         Err(e) if is_roster_conflict(e) => {
             ui.report(&roster_conflict(project, env, e));
@@ -1230,8 +1291,9 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
             return Ok(code);
         }
     }
-    let (level, msg) = vault.line();
-    ui.status(level, "vault", &msg)?;
+    for (level, label, msg) in vault.rows(false) {
+        ui.status(level, label, &msg)?;
+    }
     if identity_fails_strict {
         ui.status(
             Level::Fail,
@@ -1252,6 +1314,16 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
         }
     }
     Ok(code)
+}
+
+/// A verified roster, as `status` and `verify` show it.
+fn roster_line(ui: &Ui, roster: &Roster) -> String {
+    let (version, members) = (roster.roster_version, roster.members.len());
+    if ui.interactive() {
+        format!("v{version} verified · {}", count(members, "member"))
+    } else {
+        format!("v{version} verified · {members} member(s)")
+    }
 }
 
 /// Who signed a vault and when, for a terminal.
@@ -1330,8 +1402,8 @@ pub fn unset(ui: &Ui, start: Option<&Path>, env: Option<&str>, key: &str, yes: b
     vault.unset(key);
     project.save_vault(env, &vault, &verified.roster, &identity)?;
 
-    outln!("Removed {key} from '{env}'.")?;
-    Ok(())
+    let what = format!("{key} from '{env}'");
+    ui.done("removed", &what, &format!("Removed {what}."))
 }
 
 /// `bitfort list`: print the vault's keys, never values (read path). On a terminal it
@@ -1369,7 +1441,7 @@ pub fn list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     ui.line(&format!(
         "{}   {}",
         ui.bold(&format!("SECRETS · {env}")),
-        ui.dim(&format!("{} keys", vault.vars().len()))
+        ui.dim(&count(vault.vars().len(), "key"))
     ))?;
     ui.blank()?;
     let keys: Vec<&String> = vault.vars().keys().collect();
@@ -1814,7 +1886,7 @@ pub fn hook_install(ui: &Ui, start: Option<&Path>) -> Result<()> {
 /// empty vault - rooted at the same trust anchor (docs/SPEC.md §4.1, §5.1). Because a
 /// new env's v1 must be self-signed by the pinned anchor, only the anchor holder can
 /// create one.
-pub fn env_add(start: Option<&Path>, name: &str) -> Result<()> {
+pub fn env_add(ui: &Ui, start: Option<&Path>, name: &str) -> Result<()> {
     let project = discover(start)?;
     let mut config = project.load_config()?;
     // Validate before any file I/O; `add_env` re-checks as the authoritative core guard.
@@ -1882,9 +1954,15 @@ pub fn env_add(start: Option<&Path>, name: &str) -> Result<()> {
     config.add_env(name)?;
     project.save_config(&config)?;
 
-    outln!("Created environment '{name}' with maintainer {holder_name}.")?;
-    outln!("Add members to it with `bitfort member add <invite> --env {name}`.")?;
-    Ok(())
+    ui.done(
+        "created",
+        &format!("environment '{name}' · maintainer {holder_name}"),
+        &format!("Created environment '{name}' with maintainer {holder_name}."),
+    )?;
+    ui.advise(
+        &format!("add members to it:  bitfort member add <invite> --env {name}"),
+        &format!("Add members to it with `bitfort member add <invite> --env {name}`."),
+    )
 }
 
 /// `bitfort env list`: show every environment with its verification status (read path).
@@ -1956,7 +2034,7 @@ pub fn env_list(ui: &Ui, start: Option<&Path>) -> Result<()> {
             Ok(v) => (
                 Level::Ok,
                 format!("v{}", v.roster.roster_version),
-                format!("verified · {} member(s)", v.roster.members.len()),
+                format!("verified · {}", count(v.roster.members.len(), "member")),
             ),
             Err(e) => (Level::Fail, "-".to_string(), format!("unverified: {e}")),
         };
@@ -2021,13 +2099,16 @@ pub fn member_add(
     let version = admit(&opened, &identity, &verified, &invite, role)?;
 
     let role = if maintainer { "maintainer" } else { "member" };
-    outln!(
-        "Added {} as {role} to '{}' (roster v{version}).",
-        invite.name,
-        opened.env
+    let (name, env) = (&invite.name, &opened.env);
+    ui.done(
+        "added",
+        &format!("{name} to '{env}' as a {role} · roster v{version}"),
+        &format!("Added {name} as {role} to '{env}' (roster v{version})."),
     )?;
-    outln!("Commit the change and open a PR so reviewers see the signed roster bump.")?;
-    Ok(())
+    ui.advise(
+        "commit the change and open a pull request, so others see the new roster",
+        "Commit the change and open a PR so reviewers see the signed roster bump.",
+    )
 }
 
 /// `bitfort member add --agent <name>`: mint an identity for an AI agent, add it to the target
@@ -2285,15 +2366,22 @@ pub fn member_rm(
 
     reencrypt_to_new_roster(project, env, &identity, &verified, &next)?;
 
-    outln!(
-        "Removed {shown} from '{env}' (roster v{}).",
-        next.roster_version
+    let version = next.roster_version;
+    ui.done(
+        "removed",
+        &format!("{shown} from '{env}' · roster v{version}"),
+        &format!("Removed {shown} from '{env}' (roster v{version})."),
     )?;
-    outln!(
-        "The vault is re-encrypted without their key, but they may retain previously seen \
-         values - run `bitfort rotate` and change any secrets you consider compromised."
-    )?;
-    Ok(())
+    if !ui.interactive() {
+        return outln!(
+            "The vault is re-encrypted without their key, but they may retain previously seen \
+             values - run `bitfort rotate` and change any secrets you consider compromised."
+        );
+    }
+    let left = count(next.members.len(), "member");
+    ui.status(Level::Ok, "vault", &format!("encrypted again for {left}"))?;
+    ui.hint("they can still know the old values: change each credential at its source,")?;
+    ui.hint("then store the new one with `bitfort set`")
 }
 
 /// `bitfort member list`: show the target env's verified roster (read path). Terminal: a
@@ -2409,7 +2497,7 @@ pub fn member_list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<(
 /// `bitfort rotate`: re-encrypt the vault to the current roster with fresh `age`
 /// ciphertext and stamp `rotated_at` (docs/SPEC.md §8). Write path. It cannot change the
 /// secret *values* themselves - that is a human step at each credential's source.
-pub fn rotate(start: Option<&Path>, env: Option<&str>) -> Result<()> {
+pub fn rotate(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     let opened = open(start, env)?;
     let (project, env) = (&opened.project, opened.env.as_str());
     let mut config = opened.config.clone();
@@ -2429,15 +2517,20 @@ pub fn rotate(start: Option<&Path>, env: Option<&str>) -> Result<()> {
     config.rotated_at = Some(clock::now_rfc3339());
     project.save_config(&config)?;
 
-    outln!(
-        "Re-encrypted '{env}' vault to the current roster ({} member(s)).",
-        verified.roster.members.len()
+    let members = verified.roster.members.len();
+    ui.done(
+        "rotated",
+        &format!("'{env}' encrypted again for {}", count(members, "member")),
+        &format!("Re-encrypted '{env}' vault to the current roster ({members} member(s))."),
     )?;
-    outln!(
-        "This refreshes the ciphertext only. To invalidate values a departed member saw, \
-         change the real credentials at their source and `bitfort set` the new values."
-    )?;
-    Ok(())
+    if !ui.interactive() {
+        return outln!(
+            "This refreshes the ciphertext only. To invalidate values a departed member saw, \
+             change the real credentials at their source and `bitfort set` the new values."
+        );
+    }
+    ui.hint("the values are the same: to replace one that a former member saw, change it")?;
+    ui.hint("at its source, then store the new one with `bitfort set`")
 }
 
 /// Which side of a merge conflict `resolve` keeps for a key both sides changed.
@@ -2743,19 +2836,17 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
         ui.field("words", &words)?;
     }
     match &roster {
-        Ok(v) => ui.status(
-            Level::Ok,
-            "roster",
-            &format!(
-                "v{} verified · {} member(s)",
-                v.roster.roster_version,
-                v.roster.members.len()
-            ),
-        )?,
+        Ok(v) => ui.status(Level::Ok, "roster", &roster_line(ui, &v.roster))?,
         Err(e) => ui.status(Level::Fail, "roster", &format!("unverified: {e}"))?,
     }
-    let (vault_level, vault_msg) = vault_state.line();
-    ui.status(vault_level, "vault", &vault_msg)?;
+    if ui.interactive() {
+        for (level, label, msg) in vault_state.rows(true) {
+            ui.status(level, label, &msg)?;
+        }
+    } else {
+        let (level, msg) = vault_state.line();
+        ui.status(level, "vault", &msg)?;
+    }
     let (rollback_level, rollback_msg) = match rollback_warning {
         Some(why) => (Level::Warn, why),
         None if roster.is_err() => (Level::Info, "not checked - the roster does not verify"),
@@ -3271,6 +3362,34 @@ impl VaultState {
         (level, line)
     }
 
+    /// The readout on a terminal, as rows that fit 80 columns: [`Self::line`] without what
+    /// another row or `--json` gives. `next_step` says that the caller prints
+    /// [`Self::access_step`], so a row does not repeat it.
+    fn rows(&self, next_step: bool) -> Vec<(Level, &'static str, String)> {
+        let (level, finding) = self.finding();
+        let finding = match self {
+            Self::Unlocked(vault) => {
+                let secrets = count(vault.vars().len(), "secret");
+                match vault.provenance() {
+                    Some(p) => format!("{secrets} · {}", signed_by(p)),
+                    None => secrets,
+                }
+            }
+            Self::Locked { .. } => "locked - you are not a member of this environment".to_string(),
+            Self::NoIdentity if next_step => "locked - no local identity".to_string(),
+            Self::NoKeyring { why, .. } if next_step => {
+                format!("locked - no local identity: {why}")
+            }
+            _ => finding,
+        };
+        let mut rows = vec![(level, "vault", finding)];
+        if self.is_unopened() {
+            let replay = "not checked for an older vault encrypted again".to_string();
+            rows.push((Level::Info, "replay", replay));
+        }
+        rows
+    }
+
     /// The next action when no key opened the vault, for when nothing else needs one: `run` and
     /// `get` fail in each of these states, so none of them is "all set". A `match` with every
     /// variant, as [`Self::next_step`], which comes first.
@@ -3589,7 +3708,21 @@ fn open(start: Option<&Path>, env: Option<&str>) -> Result<Opened> {
 /// `rotate`, `resolve`, `env add` and the membership commands all write in a shallow clone,
 /// and they used to do it with no word that anti-rollback was off.
 fn verify_or_refuse(project: &bitfort_core::Project, env: &str, action: &str) -> Result<Verified> {
-    let verified = project.verify_roster_for_vault(env).map_err(|e| {
+    let verified = verify_quietly_or_refuse(project, env, action)?;
+    if let Some(why) = verified.guard.warning() {
+        eprintln!("warning: {why}");
+    }
+    Ok(verified)
+}
+
+/// [`verify_or_refuse`] without the rollback warning, for the `init` wizard, which gives it after
+/// the commit offer.
+fn verify_quietly_or_refuse(
+    project: &bitfort_core::Project,
+    env: &str,
+    action: &str,
+) -> Result<Verified> {
+    project.verify_roster_for_vault(env).map_err(|e| {
         let what = match e {
             bitfort_core::Error::Attributes(_) => {
                 format!("a Git attributes rule applies to the signed files of '{env}'")
@@ -3597,11 +3730,7 @@ fn verify_or_refuse(project: &bitfort_core::Project, env: &str, action: &str) ->
             _ => format!("roster verification failed for '{env}'"),
         };
         with_way_out(project, env, e).context(format!("{what}; refusing to {action}"))
-    })?;
-    if let Some(why) = verified.guard.warning() {
-        eprintln!("warning: {why}");
-    }
-    Ok(verified)
+    })
 }
 
 impl Opened {

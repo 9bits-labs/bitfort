@@ -79,6 +79,7 @@ fn settings() -> insta::Settings {
     s.add_filter(r"\b[0-9a-f]{64}\b", "[digest]");
     s.add_filter(r"\b[0-9a-f]{32}\b", "[project id]");
     s.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "[time]");
+    s.add_filter(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC", "[minute]");
     s.add_filter("\r\n", "\n");
     s.add_filter("\x1b", "␛");
     s
@@ -193,4 +194,38 @@ fn read_commands_on_a_terminal() {
             insta::assert_snapshot!(name, shown);
         }
     });
+}
+
+/// Each write command in turn on one project. Piped, the texts are the ones that scripts match
+/// (e2e.rs, team.rs, vault_ops.rs).
+#[test]
+fn write_commands_on_a_terminal() {
+    let dir = project();
+    let (ada, d) = (ada(), dir.path());
+    fs::write(d.join("more.env"), "ONE=1\nAPI_KEY=k3\n").unwrap();
+    let invite = invite_for(&Identity::generate().unwrap(), "eve");
+    let mut seen = String::new();
+    for args in [
+        &["set", "TOKEN=t"][..],
+        &["--yes", "set", "TOKEN=u"],
+        &["--yes", "unset", "TOKEN"],
+        &["import", "more.env"],
+        &["import", "more.env", "--delete-source"],
+        &["member", "add", &invite],
+        &["--yes", "member", "rm", "eve"],
+        &["rotate"],
+        &["env", "add", "staging"],
+        &["list", "--all"],
+    ] {
+        let mut cmd = raw_bf(d, &ada);
+        cmd.args(args);
+        let (code, shown) = on_terminal(cmd);
+        seen += &format!("$ bitfort {}\n{shown}--- exit {code}\n\n", args.join(" "));
+    }
+    settings().bind(|| insta::assert_snapshot!("write_commands_terminal", seen));
+}
+
+#[test]
+fn the_help_page() {
+    settings().bind(|| insta::assert_snapshot!("help", common::help_for(&[])));
 }

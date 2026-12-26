@@ -1,0 +1,71 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+Encrypted project secrets, injected at run time
+
+Usage: bitfort [OPTIONS] <COMMAND>
+
+Every day:
+  run          Run a command with the secrets in its environment
+  set          Add or change a secret. Asks for the value if you give only `KEY`
+  get          Print the value of one secret in plain text
+  unset        Remove a secret
+  list         List secret names (never values)
+  status       Show the state of the project and the next step
+
+Set up:
+  init         Set up BitFort in this directory
+  import       Add the secrets of a `.env` file to the vault
+  hook         Manage the git hook that runs `scan` before each commit
+
+Team:
+  keygen       Create your identity if you have none, and print your invite
+  member       Manage the members of an environment
+  env          Manage environments (each has its own roster and vault)
+  resolve      Merge a vault that a git merge or rebase stopped on
+
+Trust and CI:
+  verify       Check that the roster and the vault are genuine
+  anchor       Show the trust anchor, to publish outside the repository
+  rotate       Encrypt the vault again for the current members
+  scan         Find secrets in the files staged for the next commit
+  export       Print every secret in plain text, as dotenv, shell or JSON
+  identity     Make an identity for a machine with no keyring (CI, containers)
+
+Shell:
+  completions  Print a completion script for your shell
+  man          Print the man page (`bitfort man > bitfort.1`)
+
+Options:
+      --env <ENV>
+          Environment to act on (default: config `default_env`)
+
+      --dir <DIR>
+          Start directory for locating `.bitfort/` (default: current directory)
+
+      --json
+          Emit machine-readable JSON instead of human text.
+          
+          Honored by status, list, verify, anchor, member list, env list, identity new, member add
+          --agent and scan. Other commands keep their text output. Under --json no command asks a
+          question: a confirmation needs --yes, and init takes its defaults. The terminal guards on
+          export, identity new and member add --agent still refuse a terminal. Errors become
+          `{"error": .., "try": ..}` on stderr, except argument errors.
+
+  -y, --yes
+          Skip the confirmation prompt on destructive commands.
+          
+          Applies to `unset`, `member rm`, a `set` that overwrites an existing key, and the key file
+          that `import --from dotenvx` decrypts with; required to run them off an interactive
+          terminal, where there is no one to answer.
+
+  -q, --quiet
+          Drop decorative output, keeping the facts, data, and errors.
+          
+          Suppresses titles, next-step hints, and spacer lines.
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version

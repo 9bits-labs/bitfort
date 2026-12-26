@@ -5,5 +5,5 @@ $ bitfort env list
 ␛[1mENVIRONMENTS␛[0m
 
 ␛[2m  NAME             ROSTER   STATUS␛[0m
-  development ␛[2m*␛[0m    v2       ␛[32m✓␛[0m verified · 2 member(s)
+  development ␛[2m*␛[0m    v2       ␛[32m✓␛[0m verified · 2 members
 --- exit 0

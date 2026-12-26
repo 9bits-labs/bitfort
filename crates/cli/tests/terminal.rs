@@ -12,6 +12,29 @@ use common::{
 };
 use predicates::prelude::*;
 
+/// Regression: `status` said "all set" to someone who cannot open the vault.
+#[test]
+fn status_tells_a_person_with_no_access_how_to_get_it() {
+    let f = init_git_project();
+    let status = |id: &Identity| {
+        let mut cmd = raw_bf(f.dir.path(), id);
+        cmd.arg("status");
+        on_terminal(cmd)
+    };
+    let (code, seen) = status(&Identity::generate().unwrap());
+    assert_eq!(code, 0, "{seen}");
+    for text in [
+        "you are not a member",
+        "send the invite that `bitfort keygen` prints",
+        "not checked for an older vault encrypted again",
+    ] {
+        assert!(seen.contains(text), "no {text:?}: {seen}");
+    }
+    assert!(!seen.contains("all set"), "{seen}");
+    let (_, seen) = status(&f.id);
+    assert!(seen.contains("all set"), "{seen}");
+}
+
 /// The key of an agent cannot be added with an invite, so it gets other advice than a person.
 #[test]
 fn status_does_not_send_an_agent_to_keygen() {

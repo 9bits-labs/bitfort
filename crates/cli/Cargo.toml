@@ -17,7 +17,7 @@ dist = true
 [dependencies]
 bitfort-core = { path = "../core" }
 anyhow = "1.0.103"
-clap = { version = "4.6.1", features = ["derive"] }
+clap = { version = "4.6.1", features = ["derive", "wrap_help"] }
 # Shell-completion and man-page generation for the `completions`/`man` subcommands. Both are
 # clap-ecosystem helpers with no webview, so invariant 5 (no GUI dep in the CLI) still holds.
 clap_complete = "4.6.7"

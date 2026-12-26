@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use common::{exit_within, init_project, open_pty, read_until};
+use common::{exit_within, init_project, read_until};
 
 /// A process terminated by a signal exits as `128 + signal`. Here the child signals
 /// itself, so no delivery to `bitfort` is involved - this isolates the mapping.
@@ -179,35 +179,12 @@ fn a_signal_to_bitfort_reaches_the_whole_group_of_the_child() {
 /// Without a controlling terminal there is no foreground process group, `tcsetpgrp` fails
 /// with ENOTTY, and SIGTTIN is never raised either - a test would pass without proving
 /// anything.
-fn transcript_on_terminal(mut cmd: Command, input: &[u8], needle: &str) -> String {
-    let (master, slave) = open_pty();
-    cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
-        .stdout(Stdio::from(slave.try_clone().unwrap()))
-        .stderr(Stdio::from(slave.try_clone().unwrap()));
-    // Runs after std has dup2'd the stdio fds, so fd 0 is the pty slave.
-    //
-    // SAFETY: the closure runs between fork and exec and calls only async-signal-safe
-    // libc functions.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn().unwrap();
-    // Only the child holds the slave now; keeping it open here would stop the reads below
-    // from ever seeing EOF.
-    drop(slave);
-
-    let mut master = std::fs::File::from(master);
+fn transcript_on_terminal(cmd: Command, input: &[u8], needle: &str) -> String {
+    let (mut child, mut master) = common::spawn_on_controlling_terminal(cmd);
     master.write_all(input).unwrap();
     let transcript = read_until(&mut master, needle, Duration::from_secs(10));
     let _ = child.kill();
+    drop(master);
     let _ = child.wait();
     transcript
 }

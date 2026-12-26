@@ -454,14 +454,6 @@ fn commit_with_path(dir: &Path, id: &Identity, path: impl AsRef<OsStr>, args: &[
     identity_env(&mut cmd, id).output().unwrap()
 }
 
-fn head(dir: &Path) -> String {
-    let out = git_command(dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .unwrap();
-    String::from_utf8(out.stdout).unwrap()
-}
-
 fn install(dir: &Path, id: &Identity) -> Output {
     bf(dir, id).args(["hook", "install"]).output().unwrap()
 }

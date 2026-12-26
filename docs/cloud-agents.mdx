@@ -40,7 +40,7 @@ variable, read on a machine with no keyring.
 | | The agent |
 |---|---|
 | Read the secrets of `agents` | Yes. |
-| Read another environment | No. `bitfort run` stops with `this identity is not a recipient of this vault`. |
+| Read another environment | No. `bitfort run` stops with `you are not a member of 'production', so its vault does not open`. |
 | Change a secret in `agents` | No, by default: `set` stops with `this identity can read but not write`. With `--read-write`, yes, as any member can, and the vault it writes carries its signature. See [Review the agent's pull requests](#review-the-agents-pull-requests). |
 | Add or remove a member | No. Only a maintainer can. |
 | Add an environment | No. Only the person who ran `bitfort init` can. |
@@ -149,7 +149,7 @@ default, and a session there does not install `bitfort`.
          - name: Install bitfort
            env:
              GH_TOKEN: ${{ github.token }}
-             TAG: v0.3.1
+             TAG: v0.4.0
              ARCHIVE: bitfort-x86_64-unknown-linux-musl.tar.xz
            run: |
              cd "$RUNNER_TEMP"
@@ -208,7 +208,8 @@ git commit -m "Remove the copilot agent"
 git push
 ```
 
-A clone of this commit stops with `this identity is not a recipient of this vault`. Then delete
+A clone of this commit stops with
+`you are not a member of 'agents', so its vault does not open`. Then delete
 the agent's values from the platform.
 
 > [!WARNING]

@@ -8,7 +8,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use bitfort_core::Identity;
-use common::{bf, git, git_command, git_commit_all, git_try, invite_for, on_terminal, raw_bf};
+use common::{bf, git, git_commit_all, git_try, head, invite_for, on_terminal, raw_bf};
 use predicates::prelude::*;
 use tempfile::TempDir;
 
@@ -161,14 +161,6 @@ fn both_export(t: &Team, dotenv: &'static str) {
     for (dir, id) in t.clones() {
         bf(dir, id).arg("export").assert().success().stdout(dotenv);
     }
-}
-
-fn head(dir: &Path) -> String {
-    let out = git_command(dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .unwrap();
-    String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
 /// Both clones hold the same commit, and the roster verifies there with anti-rollback enforced.

@@ -64,7 +64,7 @@ prints a warning, when the file is a link, is not a regular file, is not UTF-8 t
 start marker and no end marker. `--no-agents-md` skips the block.
 
 In a terminal, `init` asks you questions. It offers to import a `.env` file it finds,
-and to make a commit. The commit includes `AGENTS.md` if `init` created it and Git does not
+and to make a commit. At the end it lists the commands to run next. The commit includes `AGENTS.md` if `init` created it and Git does not
 ignore it. It leaves out an `AGENTS.md` that you already had. With no terminal, `init` uses the
 defaults and asks nothing.
 
@@ -74,6 +74,13 @@ Create your identity if you do not have one, and print your invite. Send the inv
 maintainer. If you already have an identity, `keygen` keeps it and prints its invite again.
 
 `--name <NAME>` puts a display name in the invite, which the maintainer can change.
+
+An invite has about 2,750 characters. `--invite` prints the invite and nothing else on standard
+output, so you can send it through a pipe and copy all of it:
+
+```bash
+bitfort keygen --invite | pbcopy
+```
 
 ### `bitfort identity new`
 
@@ -117,7 +124,8 @@ maintainer adds its invite with `member add`. See [CI and headless use](/docs/ci
 ### `bitfort status`
 
 Show the state of the project on one screen: the roster, the vault, Git, any plain-text `.env`
-files, and the next step to take.
+files, and the next step to take. If you are not a member of the environment, or have no identity,
+the next step says how to get access.
 
 `status` asks Git whether it ignores `.env`, `.env.local` and each other `.env*` file in the
 project root, except a template such as `.env.example`. Git reads every rule that applies: the
@@ -144,7 +152,20 @@ keys in `.bitfort/scan-ignore`.
 Add or change a secret, then re-encrypt the vault.
 
 Without `=VALUE`, `set` asks for the value in the terminal and does not show what you type, so the
-value stays out of your shell history. When standard input is not a terminal, `set` reads the
+value stays out of your shell history. The prompt takes one line. When you paste more than one,
+`set` stores nothing and discards the paste. Read a value of several lines, such as a private key,
+from a file:
+
+```bash
+bitfort set TLS_KEY < key.pem
+```
+
+When the key exists, `set` first asks whether to overwrite it. Your answer to that question does not
+show, because a secret can be pasted there by mistake.
+
+An empty answer at the prompt changes nothing. To store an empty value, run `bitfort set KEY=`.
+
+When standard input is not a terminal, `set` reads the
 value from standard input and removes one trailing newline:
 
 ```bash
@@ -166,6 +187,17 @@ Remove a secret and re-encrypt the vault. `unset` asks you to confirm first.
 ### `bitfort list`
 
 Print the key of each secret in the vault. `list` never prints a value.
+
+`--all` shows every environment and which keys each one holds, so you can find a key that is
+missing from one of them. An environment that you are not a member of shows as locked. In a pipe,
+each line holds a key and the environments that have it:
+
+```
+API_KEY  development,production
+```
+
+With `--json`, `list --all` prints `environments`, `locked`, `no_files` (listed in `config.toml`
+with no files) and `keys` (each with `key` and `environments`).
 
 ### `bitfort import <PATH>`
 
@@ -312,12 +344,19 @@ published outside the repository. `verify` checks that:
 - the trust anchor and the project id in `config.toml` are the first ones committed in the Git
   history
 - the trust anchor matches `BITFORT_ANCHOR`, when that variable is set
+- each roster version is the first one committed at that version in the Git history
 - the roster version is not lower than the highest version in the Git history
 
 Every command that reads the roster makes these checks too. The check against the first committed
 anchor stops someone who can push from replacing the whole `.bitfort` folder with a project of
 their own. It needs the full Git history, so a shallow clone does not make it. See
 [Pin the trust anchor](#pin-the-trust-anchor) for a check that works there.
+
+The check for the first roster of each version stops a maintainer who was removed. That person can
+still sign a second roster from the one before the removal, with good signatures. When a merge
+joined two rosters of one version, Git shows no order, and every command refuses both. See
+[Two rosters have the same version](/docs/troubleshooting#two-rosters-have-the-same-version). A
+shallow clone does not make this check.
 
 The last check stops an old roster from coming back, because an old roster can still list a
 member that a maintainer removed. `verify` exits non-zero when a check fails.
@@ -389,6 +428,10 @@ Add the identity in an invite to the roster. `member add` raises the roster vers
 the roster, and re-encrypts the vault so the new member can open it. Only a maintainer can run
 it.
 
+Give `-` instead of the invite to read it from standard input, such as
+`pbpaste | bitfort member add -`. Line breaks in an invite do no harm. When a part of the invite is
+missing, `member add` says that it is not complete.
+
 `--maintainer` makes the new member a maintainer. `--name <NAME>` replaces the display name that
 the invite suggests.
 
@@ -429,8 +472,8 @@ vault without that member. It asks you to confirm first.
 You cannot remove yourself. Ask another maintainer to do it, so that a member who stays signs the
 new vault. You also cannot remove the last maintainer.
 
-The removed member may still know the values they saw. Run `bitfort rotate`, and change those
-credentials where they were issued.
+The removed member may still know the values they saw. Change each credential where it was issued,
+then store the new value with `bitfort set`.
 
 ### `bitfort member list`
 
@@ -449,6 +492,11 @@ Every other command refuses a vault that repeats a version a later commit replac
 re-signs it and prints a warning that names the commit that holds a newer one, so it is the way
 to keep that older version on purpose. Check that the vault holds the values you want before you
 run it.
+
+After an upgrade from bitfort 0.3, run `rotate` in each environment and commit. It saves the vault
+in the format of 0.4, which 0.3 cannot open, so upgrade every member and every CI job together. Once
+the history holds the new format, every command refuses a vault in the old one, `rotate` too. When
+only members who have left wrote the new format, `rotate` signs the vault and prints a warning.
 
 ## Environments
 
@@ -469,15 +517,31 @@ Fix a Git merge conflict in a vault. `resolve` reads three versions of the vault
 index: the common ancestor, yours and theirs. It does not use the conflict markers in the file.
 It merges the three and writes one re-encrypted vault.
 
-When both sides changed the same key, choose one value: `--ours` keeps your value, and `--theirs`
-keeps theirs. `resolve` names every secret the merge adds or removes. It warns when there is no
+Git can also keep one side of the vault and leave no conflict markers. The Git setting
+`merge.default=binary` does this. Commands that read the vault then refuse it until you run
+`resolve`. To keep one side as it is, take it with `git checkout --ours` or
+`git checkout --theirs`, then stage it with `git add`.
+
+Every command refuses a `binary`, `-merge` or other `merge` rule for the signed files in
+`.gitattributes`, because Git can then drop the changes of one side. To hide the encrypted text
+in diffs, use `-diff`:
+
+```text
+.bitfort/environments/*/vault.enc -diff
+```
+
+When both sides changed the same key, choose one value. In a terminal, `resolve` shows who signed
+each side and when, and asks for each such key. It writes nothing before you answer for every key.
+`--ours` keeps your value for all of them, and `--theirs` keeps theirs. With no terminal, `resolve`
+needs one of the two flags. `resolve` names every secret the merge adds or removes. It warns when there is no
 common ancestor to merge against.
 
 A membership change is not merged. A teammate added or removed a member while you changed the
 same environment: then Git cannot merge the signed roster, or your side of the vault was written
 for the old roster. That old vault opens for every member of the old roster, a removed member
-too. A merge commit keeps your old commit, and a push sends it to the remote. `bitfort` says so
-and gives these steps:
+too. A merge commit keeps your old commit, and a push sends it to the remote. To take one side of
+`keys.json` does not help: while the merge is open, every command refuses, and in a rebase, a
+cherry-pick or a squash merge `resolve` refuses. `bitfort` says so and gives these steps:
 
 1. Stop the merge with `git merge --abort`, then run `git pull --rebase`.
 2. When the rebase stops on `.bitfort/environments/<env>`, take the remote's side with

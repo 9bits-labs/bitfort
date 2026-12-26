@@ -4,5 +4,8 @@ source: crates/cli/tests/snapshots.rs
 $ bitfort get API_KEY
 --- stdout
 --- stderr
-x this identity is not a recipient of this vault
+x you are not a member of 'development', so its vault does not open
+  A maintainer adds you with the invite that `bitfort keygen` prints.
+  The key of an agent opens only the environment it was made for.
+  this identity is not a recipient of this vault
 --- exit 1

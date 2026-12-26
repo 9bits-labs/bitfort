@@ -117,6 +117,7 @@ fn cases(invite: &str) -> Vec<Case> {
         ),
         case("get", RosterAndVault, Refuse, &["get", "API_KEY"]),
         case("list", RosterAndVault, Refuse, &["list"]),
+        case("list", RosterAndVault, Refuse, &["list", "--all"]),
         case("export", RosterAndVault, Refuse, &["export"]),
         // Reads every environment; `base` stages a file so it has something to scan.
         case("scan", RosterAndVault, Refuse, &["scan", "--staged"]),
@@ -291,6 +292,12 @@ fn tampers() -> Vec<Tamper> {
             },
         },
         Tamper {
+            // Git would keep one side of a later merge, with no conflict markers in the file.
+            name: "a .gitattributes rule stops the merge of the signed files",
+            hits: Roster,
+            apply: |dir, _| fs::write(dir.join(".gitattributes"), ".bitfort/** binary\n").unwrap(),
+        },
+        Tamper {
             // The same with a submodule: each later write would be recorded in its repository.
             name: "the environment made a submodule",
             hits: Roster,
@@ -324,6 +331,26 @@ fn tampers() -> Vec<Tamper> {
                 project
                     .commit_amendment(ENV, &current, &next, &vault, &mallory)
                     .unwrap();
+            },
+        },
+        Tamper {
+            // Every signature is good: a maintainer who was removed can still sign a second roster
+            // from the one before the removal. Only the git history shows which came first.
+            name: "keys.json signed a second time at its version",
+            hits: Roster,
+            apply: |dir, maintainer| {
+                let project = project(dir);
+                let chain = project.load_chain(ENV).unwrap();
+                let mut second = chain.rosters.last().unwrap().amend().unwrap();
+                let current = project.load_roster(ENV).unwrap();
+                second.members.extend_from_slice(&current.members[1..]);
+                let mallory = Identity::generate().unwrap();
+                second
+                    .members
+                    .push(member(&mallory, "mallory", Role::Maintainer));
+                second.sign(maintainer, "alice").unwrap();
+                project.save_roster(ENV, &second).unwrap();
+                write_vault(dir, ENV, &second, maintainer, &[("API_KEY", FORGED)]);
             },
         },
         Tamper {

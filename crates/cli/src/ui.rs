@@ -13,6 +13,8 @@ use std::io::{IsTerminal, Write};
 use anstyle::{AnsiColor, Style};
 use anyhow::Context;
 
+use crate::secret_prompt;
+
 /// The error a failed write to stdout becomes, from [`Ui`]'s emitters and from [`outln!`]
 /// alike, so one failure reads the same from every command.
 pub const WRITE_FAILED: &str = "could not write to standard output";
@@ -73,6 +75,8 @@ pub struct Ui {
     stdin_tty: bool,
     color: bool,
     unicode: bool,
+    stderr_color: bool,
+    stderr_unicode: bool,
     json: bool,
     quiet: bool,
 }
@@ -87,14 +91,21 @@ impl Ui {
     /// machine payload, so it disables every human chrome layer (color, glyphs, tables).
     /// `quiet` is the global `--quiet` flag: it drops the decorative chrome (titles,
     /// next-step hints, spacer lines) while keeping the facts, data, and errors.
+    /// Each stream is resolved by itself: `bitfort export | cat` leaves stderr on the terminal,
+    /// where an error keeps its color and glyph.
     pub fn detect(json: bool, quiet: bool) -> Self {
         let stdout_tty = std::io::stdout().is_terminal();
         let forced = std::env::var("CLICOLOR_FORCE").is_ok_and(|v| !v.is_empty() && v != "0");
+        let no_color = std::env::var_os("NO_COLOR").is_some();
+        let unicode = !json && (stdout_tty || forced);
+        let stderr_unicode = !json && (std::io::stderr().is_terminal() || forced);
         Self {
             stdout_tty,
             stdin_tty: std::io::stdin().is_terminal(),
-            color: !json && (stdout_tty || forced) && std::env::var_os("NO_COLOR").is_none(),
-            unicode: !json && (stdout_tty || forced),
+            color: unicode && !no_color,
+            unicode,
+            stderr_color: stderr_unicode && !no_color,
+            stderr_unicode,
             json,
             quiet,
         }
@@ -138,6 +149,15 @@ impl Ui {
     /// [`Ui::interactive`] stays the gate for tables and chrome; this one gates prompts.
     pub fn can_prompt(&self) -> bool {
         self.interactive() && self.stdin_tty
+    }
+
+    /// These capabilities for text that goes to stderr: errors and questions.
+    fn for_stderr(&self) -> Self {
+        Self {
+            color: self.stderr_color,
+            unicode: self.stderr_unicode,
+            ..*self
+        }
     }
 
     fn paint(&self, style: Style, text: &str) -> String {
@@ -276,6 +296,53 @@ impl Ui {
         self.emit("")
     }
 
+    /// Report what a write command did: a status line on a terminal, and `piped`, the stable
+    /// sentence a script matches, anywhere else.
+    pub fn done(&self, label: &str, value: &str, piped: &str) -> anyhow::Result<()> {
+        if self.interactive() {
+            self.status(Level::Ok, label, value)
+        } else {
+            outln!("{piped}")
+        }
+    }
+
+    /// Advice after a write command: a hint on a terminal, and the stable `piped` sentence
+    /// anywhere else.
+    pub fn advise(&self, hint: &str, piped: &str) -> anyhow::Result<()> {
+        if self.interactive() {
+            self.hint(hint)
+        } else {
+            outln!("{piped}")
+        }
+    }
+
+    /// The commands to run next, each with what it does.
+    pub fn steps(&self, steps: &[(String, &str)]) -> anyhow::Result<()> {
+        if self.quiet {
+            return Ok(());
+        }
+        let width = steps
+            .iter()
+            .filter(|(_, what)| !what.is_empty())
+            .map(|(command, _)| command.chars().count())
+            .max()
+            .unwrap_or(0);
+        for (command, what) in steps {
+            if what.is_empty() {
+                self.emit(format!("  {command}"))?;
+            } else {
+                self.emit(format!("  {command:<width$}  {}", self.dim(what)))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A status line on stderr, for a command whose stdout holds only a payload.
+    pub fn notice(&self, level: Level, label: &str, value: &str) {
+        let line = self.for_stderr().render_status(level, label, value);
+        let _ = writeln!(anstream::stderr(), "{line}");
+    }
+
     /// Emit a pre-composed line verbatim, for command-built tables.
     pub fn line(&self, text: &str) -> anyhow::Result<()> {
         self.emit(text)
@@ -315,14 +382,15 @@ impl Ui {
             }
             let _ = writeln!(stderr, "{}", serde_json::Value::Object(obj));
         } else {
-            let _ = writeln!(stderr, "{}", self.render_error(err));
+            let _ = writeln!(stderr, "{}", self.for_stderr().render_error(err));
         }
     }
 
     /// Print `err` to stderr as [`Ui::report`] does without `--json`, with `mark` in place of the
     /// `✗` glyph. `verify` heads its failure lines with `FAILED:`.
     pub fn report_as(&self, mark: &str, err: &anyhow::Error) {
-        let _ = writeln!(anstream::stderr(), "{}", self.render_error_as(mark, err));
+        let block = self.for_stderr().render_error_as(mark, err);
+        let _ = writeln!(anstream::stderr(), "{block}");
     }
 
     /// Print a machine payload to stdout as a single line of JSON, for the commands that
@@ -351,17 +419,8 @@ impl Ui {
                 try_cmd,
             ));
         }
-        let mut stderr = anstream::stderr();
-        let _ = write!(
-            stderr,
-            "{} {question} {} ",
-            self.mark(Level::Warn),
-            self.dim("[y/N]")
-        );
-        let _ = stderr.flush();
-        let mut answer = String::new();
-        std::io::stdin()
-            .read_line(&mut answer)
+        let (_, answer) = self
+            .ask(Level::Warn, question, "[y/N]")
             .map_err(|e| anyhow::anyhow!("failed to read confirmation: {e}"))?;
         Ok(is_affirmative(&answer))
     }
@@ -375,16 +434,7 @@ impl Ui {
         if !self.can_prompt() {
             return None;
         }
-        let mut stderr = anstream::stderr();
-        let _ = write!(
-            stderr,
-            "{} {question} {} ",
-            self.mark(Level::Info),
-            self.dim("[Y/n]")
-        );
-        let _ = stderr.flush();
-        let mut answer = String::new();
-        let read = std::io::stdin().read_line(&mut answer).unwrap_or(0);
+        let (read, answer) = self.ask(Level::Info, question, "[Y/n]").unwrap_or_default();
         Some(offer_accepted(read, &answer))
     }
 
@@ -396,18 +446,70 @@ impl Ui {
         if !self.can_prompt() {
             return default.to_string();
         }
-        let mut stderr = anstream::stderr();
-        let _ = write!(
-            stderr,
-            "{} {question} {} ",
-            self.mark(Level::Info),
-            self.dim(&format!("[{default}]"))
-        );
-        let _ = stderr.flush();
-        let mut answer = String::new();
-        let read = std::io::stdin().read_line(&mut answer).unwrap_or(0);
+        let (read, answer) = self
+            .ask(Level::Info, question, &format!("[{default}]"))
+            .unwrap_or_default();
         resolve_prompt(read, &answer, default)
     }
+
+    /// Ask for one of two `options`, until the answer is the word of one or its first letter.
+    /// There is no default. The end of the input is an error, so no choice is made that nobody
+    /// gave. The caller checks [`Ui::can_prompt`].
+    pub fn choose<T: Copy>(&self, question: &str, options: [(&str, T); 2]) -> anyhow::Result<T> {
+        let words = format!("[{}/{}]", options[0].0, options[1].0);
+        loop {
+            let (read, answer) = self.ask(Level::Info, question, &words)?;
+            if read == 0 {
+                anyhow::bail!("no answer, so nothing changed");
+            }
+            if let Some(choice) = chosen(&answer, options) {
+                return Ok(choice);
+            }
+        }
+    }
+
+    /// Ask a yes/no `question` that comes right before a secret, with the echo off: someone can
+    /// paste the secret here by mistake. `None`: the answer had more than one line, and all of it
+    /// is discarded. The caller checks [`Ui::can_prompt`].
+    pub fn confirm_hidden(&self, question: &str) -> std::io::Result<Option<bool>> {
+        // The prompt goes to the terminal itself, so nothing else strips the color for one that
+        // shows none.
+        let plain =
+            anstream::AutoStream::choice(&std::io::stderr()) == anstream::ColorChoice::Never;
+        let ui = Self {
+            color: self.stderr_color && !plain,
+            ..self.for_stderr()
+        };
+        let prompt = format!("{} {question} {} ", ui.mark(Level::Warn), ui.dim("[y/N]"));
+        let answer = secret_prompt::read(&prompt)?;
+        Ok(answer.map(|answer| is_affirmative(&answer)))
+    }
+
+    /// Write `question` and the `answers` it takes to stderr, and read one line. Gives the bytes
+    /// read, 0 at the end of the input, and the line.
+    fn ask(&self, level: Level, question: &str, answers: &str) -> std::io::Result<(usize, String)> {
+        let ui = self.for_stderr();
+        let mut stderr = anstream::stderr();
+        let _ = write!(stderr, "{} {question} {} ", ui.mark(level), ui.dim(answers));
+        let _ = stderr.flush();
+        let mut answer = String::new();
+        let read = std::io::stdin().read_line(&mut answer)?;
+        Ok((read, answer))
+    }
+}
+
+/// The option that an answer to [`Ui::choose`] picks: its word or the first letter, in any case.
+fn chosen<T: Copy>(answer: &str, options: [(&str, T); 2]) -> Option<T> {
+    let answer = answer.trim().to_ascii_lowercase();
+    options
+        .into_iter()
+        .find(|(word, _)| answer == *word || answer == word[..1])
+        .map(|(_, option)| option)
+}
+
+/// `n` of `noun` in words: `1 secret`, `2 secrets`.
+pub fn count(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
 /// Resolve a text prompt from the bytes read, the raw answer, and the default. Zero bytes
@@ -450,6 +552,8 @@ mod tests {
         stdin_tty: true,
         color: true,
         unicode: true,
+        stderr_color: true,
+        stderr_unicode: true,
         json: false,
         quiet: false,
     };
@@ -459,9 +563,24 @@ mod tests {
         stdin_tty: false,
         color: false,
         unicode: false,
+        stderr_color: false,
+        stderr_unicode: false,
         json: false,
         quiet: false,
     };
+
+    #[test]
+    fn a_choice_takes_a_word_or_its_first_letter_and_nothing_else() {
+        let pick = |answer| chosen(answer, [("ours", 1), ("theirs", 2)]);
+        for answer in ["o", "O\n", " ours \r\n"] {
+            assert_eq!(pick(answer), Some(1), "{answer:?}");
+        }
+        assert_eq!(pick("t\n"), Some(2));
+        assert_eq!(pick("Theirs"), Some(2));
+        for answer in ["", "\n", "y", "our", "ot"] {
+            assert_eq!(pick(answer), None, "{answer:?}");
+        }
+    }
 
     #[test]
     fn json_mode_disables_every_chrome_layer() {
@@ -636,6 +755,8 @@ mod tests {
             stdin_tty: false,
             color: false,
             unicode: true,
+            stderr_color: false,
+            stderr_unicode: true,
             json: false,
             quiet: false,
         };

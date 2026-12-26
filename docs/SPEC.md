@@ -55,7 +55,7 @@ the SOPS/age model with a signed team roster and a runtime injector, packaged as
 | Attacker with repo write access replacing the **whole `.bitfort/`** with a project of their own, the members' public keys in its roster | Yes, where the first `config.toml` is in a full git history, or with the anchor pinned | Every signature in such a project is good, and nothing signs `config.toml`. Every command compares its trust anchor and project id with the first ones committed in HEAD's history, and with `BITFORT_ANCHOR` where that is set, which needs no history (§5.1). Without the pin it is not seen in a shallow clone, on a branch with unrelated history, after a history rewrite in a fresh clone, or as a new project in another folder (§5.1). |
 | Attacker with repo write access restoring an **older, validly-signed** `vault.enc` from history, to bring back a superseded value | Yes, for a vault whose history git holds, in a full git repository | A payload signed for an older `roster_version` is refused on every read, which covers the case that matters most: a vault predating a `member rm` cannot be replayed to hand back what the removed member knew. A vault restored from *within the same roster version* (an ordinary `set`, later changed) verifies, so git is the witness: a `vault.enc` that repeats a version that a later commit in HEAD's history replaced is refused (§4.4), at every path the project was committed at, so a commit that moves or renames the project folder, or replaces it with a submodule, does not start the vault's history again. Like anti-rollback, this needs the history; outside a repository or in a shallow clone it cannot run, and that is reported (§4.3). The same signed payload encrypted again by a holder of a decryption key, which makes a file no commit holds, is refused by a read that opens the vault; a read with no identity reports that it did not check for one (§4.4, §7.2). It does not see a version that only ever existed on a branch HEAD's history does not hold (§4.4). A copy of `.bitfort/` committed in another folder is refused while git tracks both (§4.4). Rotating the underlying credential remains the real fix for a leaked value (§8). |
 | Replaying a valid vault from another environment or another project | Yes | The signed payload carries `env` and `project_id`; both are checked on decrypt (§4.4). |
-| A secret removed with `bitfort unset` coming back through an ordinary merge, so a value withdrawn on one branch is live again | Partially | `resolve` merges three-way against the common ancestor, so an *accidental* merge no longer undoes a deletion (§4.5). All three inputs are index stages, never the conflict markers in the file, so nobody can hand the merge a chosen ancestor or force it onto a two-way path by writing `vault.enc`. What remains is that whoever can push chooses the *branch point*, and so the ancestor: a branch taken before a secret was first set makes their side read as **adding** it, which is an ordinary conflict-free merge, and a branch taken before the vault existed produces an add/add with no ancestor at all. Both are indistinguishable from a teammate legitimately adding that name. `resolve` therefore names every secret a merge adds, changes or removes, and warns whenever it has no ancestor. Closing it needs a monotonic vault version or deletion tombstones in the signed payload (§4.4). |
+| A secret removed with `bitfort unset` coming back through an ordinary merge, so a value withdrawn on one branch is live again | Partially | `resolve` merges three-way against the common ancestor, so an *accidental* merge no longer undoes a deletion (§4.5). All three inputs are index stages, never the conflict markers in the file, so nobody can hand the merge a chosen ancestor or force it onto a two-way path by writing `vault.enc`. What remains is that whoever can push chooses the *branch point*, and so the ancestor: a branch taken before a secret was first set makes their side read as **adding** it, which is an ordinary conflict-free merge, and a branch taken before the vault existed produces an add/add with no ancestor at all. A merge commit that holds the vault of one side unchanged is accepted too: a person can choose that side on purpose. Both are indistinguishable from a teammate legitimately adding that name. `resolve` therefore names every secret a merge adds, changes or removes, and warns whenever it has no ancestor. Closing it needs a monotonic vault version or deletion tombstones in the signed payload (§4.4). |
 | A **roster member** re-encrypting the vault to their own extra key, so someone with no seat can read every value | Partially | A signature says who wrote a file, not who can open it, so every read also checks that the ciphertext carries exactly as many recipient stanzas as the roster it was written for has members (§4.4). Only the size of the audience is checkable - a stanza does not name its recipient - and a member who can read the values can pass them on by other means; the check catches the file that quietly stays readable to an outsider. |
 | A **roster member** (or anyone who compromises one member's key) putting `LD_PRELOAD`, `PATH`, `NODE_OPTIONS`, `GIT_CONFIG_*`, ... in the vault, to run their own code in every teammate's `bitfort run` | Partially | A signature says a member wrote the vault, not that a member may execute code on every teammate's machine. No command writes such a name into a vault, and `run` and `export` refuse to turn one into an environment (§7), which bounds the blast radius; it is a bound, not a sandbox, since an interpreter has other hooks. |
 | A secret's **name** being a shell command (`BAD; touch /tmp/PWNED #`), to run under the documented `eval "$(bitfort export --format shell)"` recipe | Yes | Every name entering a vault must be an environment variable name, checked on `set`, on a merge, and on decrypt; both exporters refuse to render one that is not (§4.4, §6). |
@@ -260,13 +260,18 @@ is a folder of whatever repository the command runs in; one that holds the progr
 - **Anti-rollback (monotonic version).** A validly-signed *old* roster is still a valid roster, so
   signature-checking alone does not stop a revert that silently re-adds a removed member. `verify`
   and every write path therefore also require `roster_version` to be **>= the highest version ever
-  committed for this environment's `keys.json`** (`git rev-list --full-history` over HEAD and the
-  default branch, counting only revisions signed by a maintainer of the roster being verified, so
-  neither unsigned garbage in history nor a roster that a removed maintainer signs with their old
-  key can wedge the project; and the verified roster counts as superseded when any committed
-  `chain.json` holds it with a next link that one of its maintainers signed, because a squash merge
-  can commit several membership changes as one, the last signed by a maintainer the verified roster
-  does not list, and can commit `keys.json` and `chain.json` apart). The history read is that of
+  committed for this environment's `keys.json`** (`git rev-list --full-history` over HEAD, the
+  default branch and the other side of an open merge, counting only revisions signed by a maintainer
+  of the roster being verified, so neither unsigned garbage in history nor a roster that a removed
+  maintainer signs with their old key can wedge the project; and the verified roster counts as
+  superseded when any committed
+  `keys.json` or `chain.json` holds a next roster that one of its maintainers signed, because a
+  squash merge can commit several membership changes as one, the last signed by a maintainer the
+  verified roster does not list, and can commit `keys.json` and `chain.json` apart; and a next
+  roster that only a `chain.json` at another path holds would otherwise lie there unseen until a
+  removal and then count as the first one, §4.5). Two rosters that follow the same one are the case
+  a version cannot decide: §4.5 says which counts, and a roster that follows one that came later
+  does not raise the ceiling. The history read is that of
   every path that ever held this environment's `keys.json` (each name compared as the disk compares
   it: without case, and on macOS with the folds that reach ASCII, `ſ` for `s`, the Kelvin sign for
   `k`, `ß` for `ss` and the ligatures `ﬀ` to `ﬆ`), in the repository and, for a project inside a
@@ -328,7 +333,10 @@ is a folder of whatever repository the command runs in; one that holds the progr
   default branch is `origin/HEAD`, else a local `main`, else a local `master`, each read by its
   exact name: git's own lookup also tries a tag of that name, and a pushed tag named
   `refs/remotes/origin/HEAD` stood in for the default branch of a clone whose remote has another
-  name. It is read beside
+  name. While git rebases that branch, the commit it is rebased onto is read in its place, because
+  the branch still names the commits that the rebase replaces. While a merge is open, `MERGE_HEAD`
+  is read too: its commits are in the history as soon as the merge is committed, and before that it
+  can still be aborted. The default branch is read beside
   HEAD so that a branch forked before a member was removed - a pull request checked out to review -
   does not pass with the older roster; other branches are not read, so a newer roster waiting on an
   unmerged branch does not block the default branch for every clone that fetched it. A checked-out
@@ -370,8 +378,9 @@ is a folder of whatever repository the command runs in; one that holds the progr
   checkout can move during the walk; it is read again unless HEAD moved on to a commit whose
   history holds the old one and git lists no commit between them as changing the vault. Every
   commit between them then holds the old HEAD's file, so a listing from the new HEAD differs at
-  most by such commits, which change no answer. A record that does not read back with its SHA-256
-  is ignored, one larger than 16 MiB is not written (anyone who can push can commit files at as
+  most by such commits, which change no answer. The rosters of the committed chains
+  are kept once each, since every chain repeats the ones before it. A record that does not read back
+  with its SHA-256 is ignored, one larger than 16 MiB is not written (anyone who can push can commit files at as
   many paths as they like), and where the git directory cannot be written each run walks, as
   before.
   The git directory is the one place a commit or a push cannot write, and whoever can write it can
@@ -388,10 +397,11 @@ conflicts as text; see §4.5) encrypted to every `enc_pubkey` in the roster of t
 environment. Plaintext payload before encryption is JCS-canonical JSON:
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "project_id": "b3f1c2...",
   "env": "development",
   "roster_version": 7,
+  "roster_digest": "hex(SHA-256(signing bytes of roster v7))",
   "vars": { "DATABASE_URL": "postgres://...", "API_KEY": "..." },
   "written_at": "2026-09-05T00:00:00Z",
   "signature": { "signer": "alice", "sign_pubkey": "ed25519:MCowBQ...", "signature": "base64(...)" }
@@ -407,8 +417,10 @@ cleanly, and `run` would inject its values - `LD_PRELOAD`, `NODE_OPTIONS` - into
 build starts. Sign-then-encrypt closes it, and putting the signature in the payload rather than a
 sibling file means a vault without one is not representable.
 
-- **Signing bytes**: JCS of `{schema_version, project_id, env, roster_version, vars, written_at}`
-  (the object without `signature`), prefixed with the domain tag `"bitfort-vault-v1\n"`.
+- **Signing bytes**: JCS of `{schema_version, project_id, env, roster_version, roster_digest, vars,
+  written_at}` (the object without `signature`), prefixed with the domain tag
+  `"bitfort-vault-v1\n"`. A payload of schema 1 has no `roster_digest`, in the object or in the
+  signing bytes; §4.6 says where one is still read.
 - **Every read verifies**, and refuses: the signature must verify, its `sign_pubkey` must belong
   to a member of the roster the payload was **written for**, and `env` and `project_id` must
   match the environment the file was loaded from. `signature.signer` is a display name outside
@@ -422,6 +434,13 @@ sibling file means a vault without one is not representable.
   `rotate` has to read the file to re-sign it. Staleness is a separate question, answered by the
   drift rules below. A payload naming a version neither file holds is checked against `keys.json`
   and refused on drift.
+- **`roster_digest` must be the digest of that roster.** A version does not name one roster: two
+  branches can each hold a roster v5, one that removed a member and one that did not. With the
+  version alone, anyone who could push could copy the vault of the first branch beside the roster of
+  the second. The signer was in both, and with one number of members in both the audience matched,
+  so the vault opened there, and the next `set` or `rotate` encrypted it to the removed member. A
+  payload naming a version neither file holds has no roster to compare with, and is refused on
+  drift.
 - **Only a member may write one**: encryption requires an identity listed in the roster.
 - **The audience must be the roster.** A vault must carry exactly as many recipient stanzas as
   the roster it was written for has members, or it is refused. A member is authorized to write
@@ -464,7 +483,8 @@ sibling file means a vault without one is not representable.
     is re-signed at the current version, so an accepted side becomes a vault every later read
     trusts: it is the laundering path around every other refusal, and it is closed. A side
     that repeats an older version (above) is refused too, read against the history of HEAD and
-    of the other commit being merged, `MERGE_HEAD`, `REBASE_HEAD` or `CHERRY_PICK_HEAD`.
+    of the other commit being merged, `MERGE_HEAD`, `REBASE_HEAD` or `CHERRY_PICK_HEAD`,
+    the parent of `REVERT_HEAD`, or those that `git merge --squash` lists in `SQUASH_MSG`.
 - **An older vault under the same roster version** verifies: it is authentic and written for the
   current roster. Git is the witness for it, as it is for `keys.json` (§4.3): a `vault.enc` that
   repeats a version that a later commit in HEAD's history replaced is refused by every read
@@ -487,7 +507,9 @@ sibling file means a vault without one is not representable.
   first, so that its path holds nothing when the merge leaves the line's copy out, makes the older
   vault written back at the path after the merge one that the rotated vault came before. A version
   is never named as the one to restore when every commit that holds the refused one descends from
-  a commit that holds it: it is older, though it can pass. A `set` never writes the same version
+  a commit that holds it: it is older, though it can pass. Nor is a vault of schema 2 (§4.6) named
+  when it is not one of this environment, or its author is no longer a member; seeing that takes an
+  identity that can open it. A `set` never writes the same version
   twice (each encryption is fresh), so ordinary use never repeats a version; a `git revert` of a
   secret change does, and is refused too, since the commit that put the file back says nothing
   about who chose it. The commit graph decides, not commit dates or first parents, which the
@@ -640,6 +662,26 @@ the usual sense. The v1 stance:
   - no unmerged entry - nothing to resolve. If the file carries conflict markers anyway, the merge
     state was dropped (`git add` on the path, or a committed merge) or never came from a merge;
     `resolve` refuses and names `git checkout --merge -- <path>`, which restores all three inputs.
+- **A merge can be open with no conflict markers in the file.** Where git does not merge the vault
+  as text, it keeps our side in the working tree and only the index says that the path is
+  unmerged. The file decrypts, and holds none of the other side's changes. So a vault whose index
+  entry holds stages 2 and 3, and whose content is one of the two unchanged (line endings set
+  aside), counts as not merged: `resolve` merges it, and every command that reads the vault
+  refuses it. Any other content was written after the merge stopped, by `resolve` or by a later
+  `set`, and `resolve` leaves it alone. `git add` ends the merge, so a side taken on purpose
+  is staged. The check is for the vault only, and is part of the read that needs a key: with no
+  identity, `verify` and `status` report a vault that is locked.
+- **A `merge` attribute on `keys.json`, `chain.json` or `vault.enc` is refused by every command**,
+  unless it asks for the text merge that is git's default. `-merge`, which `binary` includes, and
+  `merge=binary` cause the state above, and a developer who stages the file and commits brings back
+  each secret that the other side rotated or removed, in a vault that is new and validly signed.
+  `merge=union` joins the lines of both files, and `merge=<driver>` does what the git config of
+  each clone says: `merge.ours.driver=true` keeps our side and reports no conflict. The rule is
+  looked up as the converting attributes are (§4.3), so CI refuses it too. `merge.default=binary` in
+  the git config does the same with no attribute, and only the check above sees it.
+- **Not seen: a merge commit that already holds one side.** History does not say whether a person
+  chose that side, so no command refuses it. After a merge rule is removed, the values need a
+  check.
 - **The ancestor's `roster_version` is not policed the way a side's is.** An ancestor is expected
   to predate a membership change, and it contributes no value to the output - every value the
   merge keeps comes from one of the two sides. An ancestor *newer* than the roster is still
@@ -660,13 +702,47 @@ the usual sense. The v1 stance:
   such a side is not safe, since a branch taken after the later change can put the older file
   back and look the same. Restoring the newer version as the message says, then staging and
   committing it, completes the merge correctly.
-- **`roster_version` collisions** (two maintainers both bump v7 -> v8 on separate branches) are a
-  **defined error**, not undefined behavior: `verify` detects two distinct v8 rosters in history
-  and refuses until one maintainer rebases and re-signs the loser as v9. Version is authoritative
-  and must stay unique per environment.
+- **Two rosters that follow the same one: the first one committed counts.** Every maintainer of v7
+  can sign a v8, so two can exist: two maintainers changed the members at the same time, or a
+  maintainer removed in v8 signed another v8 from v7 and committed it over the team's. Every
+  signature in both is good, and neither the keys nor the version say which is the team's: a roster
+  signed for a pull request that was abandoned is another v8 by an honest maintainer, a removed
+  maintainer can leave the others out of theirs, and the line from it can be longer or shorter than
+  the team's. So every path that verifies a roster compares each roster of its line, from v1 to the
+  one in `keys.json`, with every other one in history that a maintainer of the same predecessor
+  signed (at v1, the trust anchor), in any committed `keys.json` or `chain.json` of the environment:
+  - The one in the line came first when each commit that holds the other has an ancestor that holds
+    it. Then the other changes nothing, and no roster that follows it raises the ceiling (§4.3).
+  - The other came first: the line is refused, and the message names the commit that holds the first
+    one. `git revert` of the later one takes it out. Its vault counts as a newer version in the
+    vault's history (§4.4), so the restored vault is refused until `rotate`.
+  - Neither came first, because a merge joined the two lines, or one commit holds both: both are
+    refused. Git cannot tell which side of a merge is the team's, since whoever pushes chooses the
+    order of the parents and the dates, and a revert leaves both in history. The way out of an
+    unpushed change is to take the remote's branch and make the change again. For a pushed merge it
+    is to reset the branch to the commit before the merge and force-push. A removed maintainer who
+    can still push can cause this state, so remove their push access too.
+
+  While a merge that would join two such rosters is open, every command refuses already and names the
+  way out below. The commit that a rebase or a cherry-pick replays, and those that a squash joins,
+  never become part of the history, so only `resolve` compares their rosters: it would encrypt the
+  secrets of that commit to the members of the roster in `keys.json`, one whom that commit removed
+  included, and no later check could see it. The other commands do not, or they would refuse the
+  rebase that is the way out. `resolve` merges only when the other side of the vault is in the tree
+  of a commit that git names. `git stash pop`, `git am`, `git cherry-pick --no-commit` and
+  `git checkout --merge` leave a conflict and name none, so nothing shows the roster that side was
+  written for.
+
+  The order is that of the commit graph, never of dates. It is read in each repository whose history
+  is full; a shallow one can have cut the first of the two, so it is not judged there, the
+  anti-rollback guard reports it, and `--strict` fails. A copy that no maintainer of the predecessor
+  signed counts for neither side, or anyone who can push could commit one early. An environment
+  whose folder was removed and that `env add` made again starts from another v1, and is refused for
+  the same reason: give it another name. Not seen: a history rewritten to leave out the first
+  roster, in a fresh clone (§5.1).
 - **A membership change that meets another change in a merge is redone on a rebase, never
-  merged.** Two rosters at one version leave git conflict markers in `keys.json`, and a signed
-  roster cannot be merged line by line; every command names the file and the way out instead of
+  merged.** Two rosters at one version usually leave git conflict markers in `keys.json`, and a
+  signed roster cannot be merged line by line; every command names the file and the way out instead of
   a parse error. A vault side written for an older roster is the other case (`resolve` refuses
   it): a merge commit keeps that commit as a parent, so a push publishes its vault to every
   member of the roster it was written for, a removed one included. The way out is the same for
@@ -675,7 +751,54 @@ the usual sense. The v1 stance:
   conflict), and repeat the local `set` or `member` change on it. The rebase replays the local
   commit, so the one written for the older roster never reaches the remote.
 - A future `.gitattributes` entry will mark the vault/roster paths so a custom merge driver can be
-  slotted in without changing the format. Not written yet - `init` writes only `.gitignore`.
+  slotted in without changing the format. Not written yet - `init` writes only `.gitignore` - and
+  the refusal of `merge` attributes has to admit that driver first.
+
+### 4.6 Format compatibility
+
+Each file carries a `schema_version`. A build refuses a file with a higher one than it knows. A
+change to an on-disk format follows these rules:
+
+1. **A new build reads the previous format**, so a project keeps working after the upgrade.
+2. **The next write saves the new format.** Nothing converts a file without a write.
+3. **Where the previous format is weaker, the new build refuses it once the history holds the new
+   one.** Without this rule, whoever can push could put the previous format back, and the new one
+   would protect nothing.
+4. **The previous build need not read the new format.** It refuses the file by its
+   `schema_version`, or as one with an unknown field (0.3.1 and older). So every member of a team,
+   and every CI job, upgrades together.
+
+**The vault, schema 2 (0.4.0).** Schema 1 has no `roster_digest` (§4.4), so it is weaker, and rule 3
+applies. The history is that of HEAD, as for an older vault put back (§4.4), and in `resolve` that
+of the other side too. A command that opens the vault finds the versions of schema 2 among those its
+identity can open. Only one written for a roster of the verified line, by a member of it, counts:
+anyone who can push can commit another file here, such as the vault of another environment, and it
+would refuse the vault of a team that has not written schema 2 yet. Every command refuses, `rotate`
+too: it would encrypt the vault to a roster that need not be the one the vault was written for. The
+way out is to restore the newer vault from the commit that the message names. A value set with 0.3
+after that commit is not in it.
+
+When every member who wrote a schema 2 vault that the identity can open has left, there is no newer
+vault to restore: a removed member can write one for the roster they were in. Every command refuses
+there too, except `rotate`, which warns and signs the vault. Else that member could refuse the vault
+of the team for good.
+
+`resolve` refuses a side of schema 1 where the history of either side holds schema 2. The member
+aborts the merge, runs `bitfort rotate` on the branch that holds that side, commits, and merges
+again. The refusal says to check first who made the last change to that vault: with no schema 2 on
+that branch, `rotate` signs a copied one with no warning. A rebase replays the commit with schema 1
+again, so there too the way out is a merge.
+
+Where this does not protect:
+
+- Before the first write of schema 2 in an environment, a copied vault of schema 1 is accepted, as
+  before, by `rotate` too. After the upgrade, check who made the last change to the vault, then run
+  `bitfort rotate` in each environment and commit.
+- When every member who wrote a schema 2 vault that the identity can open has left, `rotate` accepts
+  a copied vault of schema 1, with the warning. Check who made the last change to the vault before
+  you commit the result.
+- Outside a repository and in a shallow clone, there is no history to read, and with no identity no
+  version can be opened. A vault of schema 1 is then not refused.
 
 ---
 
@@ -837,26 +960,26 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 |---|---|
 | `bitfort status` | One-screen readout of the environment's security posture (roster, vault, git/gitignore state, plaintext `.env*` files in the project root) and the next step. Git says whether `.env`, `.env.local` and each `.env*` file in the project root that is not a template are ignored (`git check-ignore --no-index`, so a rule in a parent `.gitignore`, `.git/info/exclude` or `core.excludesFile` counts, a later `!` rule undoes an earlier one, and a tracked file a rule matches counts as ignored: it is reported as tracked); the line names each one git does not ignore. Outside a git repository nothing commits a file, so it is not checked, and `dotenv_gitignored` in `--json` is null. Read path (see "Plaintext `.env` files in `status`" below). |
 | `bitfort init [--name <n>] [--no-agents-md]` | Create `.bitfort/`, generate initializer identity, pin anchor fingerprint, write `development` roster v1 + empty vault. Ensures `.env*` is gitignored: it adds the line `.env*` to the root `.gitignore` when the line is missing, or, in a git repository, when git still does not ignore `.env` or `.env.local` (a later `!.env`, say; the line added last wins). A root `.gitignore` that is a link, or not a regular file, stops it, because git does not follow such a link and a read of a pipe would hang. Writes the block for coding agents into `AGENTS.md` and an existing `CLAUDE.md` (§7.2) unless `--no-agents-md`; a file larger than 16 MiB is left alone. On a TTY it is a guided wizard (prompts name/first env, offers to import a discovered `.env` and to `git init`+commit); off a TTY it stays fully non-interactive with defaults. |
-| `bitfort keygen [--name <n>]` | Generate a local identity if none exists (idempotent); print public keys / invite blob. `--name` is the display name embedded in the invite. |
+| `bitfort keygen [--name <n>] [--invite]` | Generate a local identity if none exists (idempotent); print public keys / invite blob. `--name` is the display name embedded in the invite. `--invite` prints only the blob on stdout. |
 | `bitfort identity new [--name <n>] [--force]` | Mint a fresh identity for a machine with no keyring (CI, containers) and print both secrets plus its invite blob (§7.1); never touches the keyring. Refuses a terminal without `--force`. `--json` prints one object with the keys `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY` and `invite`; that form is not an identity file. |
 | `bitfort import <path> [--env <name>] [--from dotenvx] [--delete-source]` | Migrate an existing `.env` (or dotenv-format file) into the vault. A file larger than 16 MiB stops it, so a link to a file that does not end (`/proc/self/pagemap` on Linux) cannot make it read forever; a pipe such as `<(command)` is read to its end. The adoption on-ramp; advises deleting the source `.env` (or deletes it with `--delete-source`). A value that starts with `encrypted:` stops it: that is a file dotenvx encrypted, and the value is ciphertext. `--from dotenvx` reads such a file through `dotenvx get --format json --strict --overload`, so it stores the values `dotenvx run` gives the app (decrypted, `${VAR}` expanded, `$(...)` run), through a pipe and never a file. dotenvx runs each `$(...)` as it reads the file, even without the key, so a `$(` on any line stops the import before dotenvx starts (a line that starts with `#` too: inside a double-quoted value that spans lines, dotenvx reads it as part of the value): `status` suggests this import for a file that a cloned repository chooses. Ciphertext is base64 and holds none. A command inside an encrypted value runs when dotenvx holds its key, and dotenvx reads `.env.keys` beside the file, so a `.env.keys` that git tracks stops the import too: it came with the repository, which then chose both the command and its key. Every repository whose work tree holds the file's folder is asked, from its top, where git uses that `.git` and never a bare repository planted below it; tracked files and their folders are compared with the key file and its folder by identity, not by name, because a file system that ignores case puts a committed `app/.env.keys`, or a superproject's file, into the folder `App` of the file or of a submodule. Where a `.git` exists above the file and git cannot answer (a repository that another user owns), the import stops too. The file is named by its real folder and its own name, and the `$(` check, the key-file check and dotenvx all read that path (dotenvx resolves `..` as text); dotenvx runs in an empty folder that `import` makes for it (mode 0700, in the temp folder, removed after), never in the file's folder: dotenvx 1.30 to 1.72 run a program or module from their working folder as they read a file (`node_modules/.bin/dotenvx-pro`, `dotenvx-ops`, `dotenvx-vlt`, `dotenvx-armor`, or `@dotenvx/dotenvx-pro`), and with a `DOTENV_PRIVATE_KEY*` variable set dotenvx also reads `.env.keys` from there. dotenvx before 1.55.0 puts the `-f` path into a shell command line, where a folder name can run a command, and dotenvx 1.55 asks a `dotenvx-ops` on `PATH` for the private key whatever the environment says, so `import` first asks `dotenvx --version` in that folder and stops on a version below 1.56.0 or one it cannot read. A file or a `.env.keys` that is a symbolic link stops the import: dotenvx would follow it on its own (one through `/proc/self/cwd` follows each process's working folder), and resolving the file here would move the key file to wherever the link points. A path that has a comma, ends in white space or is not UTF-8 stops it as well, because dotenvx 2.x splits `-f` at commas and trims each piece, and so would read files that no check read; and dotenvx does not get `DOTENV_CONVENTION` or `DOTENV_CONFIG_CONVENTION`, which make dotenvx 2.x also read `.env.local` and the like. A key file that git does not track may still not be the user's: a tool such as a package manager can write one, and the repository decides what git ignores, so nothing in git tells the two apart. So `import` shows the key file's path and asks whether it is the user's before dotenvx starts; off a terminal it needs `--yes`. A failed `dotenvx` run or a value still encrypted stops it, and the `dotenvx` child does not get the identity variables. dotenvx 2.x reads an `op://` value from the user's 1Password (`op read`) and a `bw://` value from Bitwarden (`bw get`), so a value a repository wrote would copy one of the user's secrets into the vault: dotenvx gets `DOTENVX_NO_1PASSWORD` and `DOTENVX_NO_BITWARDEN` set to `true`, which leave such a value as text (dotenvx 1.x reads neither), and such a value stops the import. dotenvx 2.x also finds a private key by the public key a file names, in the user's OS keychain, 1Password, Bitwarden or dotenvx Armor; such a key serves every folder and the public key is public, so a repository could ship a file encrypted to it with a `$(...)` in a value, and no question would come. dotenvx 1.56 to 1.72 kept keys in dotenvx Ops, through a `dotenvx-ops`, `dotenvx-vlt` or `dotenvx-armor` program. dotenvx gets `DOTENVX_NO_NATIVE`, `DOTENVX_NO_ARMOR`, `DOTENVX_NO_OPS`, `DOTENVX_NO_VLT` and `DOTENVX_OPS_OFF` set to `true` too, which with the two above turn every store off: only the `.env.keys` beside the file, asked about as above, or a `DOTENV_PRIVATE_KEY*` variable the user sets, decrypts. When dotenvx fails with no `.env.keys` there, the error says to set that variable. Both forms skip `DOTENV_PUBLIC_KEY*`, dotenvx's public key, and stop on a `DOTENV_PRIVATE_KEY*` name, which means the file is `.env.keys`. |
 | `bitfort anchor [--share]` | Print the trust anchor (hex + 6-word phrase) to publish out-of-band; `--share` emits a plain paste block. |
 | `bitfort verify [--strict]` | Verify roster: signature chain, anti-rollback vs git history, anchor vs git history and `BITFORT_ANCHOR`, env match. Exits non-zero on any hard failure; `--strict` also fails when protection is best-effort (e.g. outside a git repo), for CI. |
-| `bitfort set KEY[=VALUE]` | Add/update a secret. With the value omitted it is read without echo from the terminal (no shell history leak), or from stdin when stdin is not a terminal - `printf %s "$SECRET" \| bitfort set KEY`, the headless path, one trailing newline stripped. Re-encrypts. Overwriting an existing key confirms first (skip with `-y`). |
+| `bitfort set KEY[=VALUE]` | Add/update a secret. With the value omitted it is read without echo from the terminal (no shell history leak): one line, an empty answer changes nothing, and a paste of several lines is refused and discarded whole, because the lines left in the terminal would run in the shell and stay in its history. Or it is read from stdin when stdin is not a terminal - `printf %s "$SECRET" \| bitfort set KEY`, the headless path, one trailing newline stripped. Re-encrypts. Overwriting an existing key confirms first (skip with `-y`). |
 | `bitfort unset KEY` | Remove a secret. Re-encrypts. Confirms first (skip with `-y`). |
 | `bitfort get KEY` | Decrypt and print one value (guarded; warns it exposes plaintext). |
-| `bitfort list` | List secret **keys** (never values). |
+| `bitfort list [--all]` | List secret **keys** (never values). `--all` shows which environment holds which key; one where this identity holds no seat shows as locked, and any other failure stops the command. |
 | `bitfort run [--clean] [--redact] -- <cmd> [args...]` | Decrypt in-process, inject into child env, exec, forward signals, propagate exit code. `--clean` starts from a minimal env. `--redact` replaces each value in the child's piped output with `[REDACTED:KEY]` (§7). |
 | `bitfort export [--format dotenv\|shell\|json] [--force]` | Print decrypted secrets (explicit, for CI bridges). Warns loudly; refuses to print to a terminal without `--force`. |
 | `bitfort scan --staged [--env <name>]` | Find vault values in the files staged for the next commit, by exact bytes, and exit 1 when there is one. Names the file, line and key, never the value. A read path in every environment it can open, or in `--env` alone (see "Scanning staged files" below). |
 | `bitfort hook install` | Write a git pre-commit hook that runs `bitfort scan --staged`. Never edits a hook it did not write; where one exists, or `core.hooksPath` is set, it prints the line to add. |
 | `bitfort env add <name>` | Create a new environment (own roster + vault), rooted at the same trust anchor. Anchor-holder only. |
 | `bitfort env list` | List environments and per-env roster/verification status. |
-| `bitfort member add <invite> [--maintainer] [--name <n>]` / `bitfort member add --agent <name> [--read-write] [--force]` | (maintainer) Add recipient to the target env, bump+sign roster, re-encrypt. With `--agent`, mint the recipient's identity, add it as a plain member, and print its `BITFORT_IDENTITY`, which reads only; `--read-write` also prints its `BITFORT_SIGN_IDENTITY` (§7.2). Works on a roster that is not committed yet, because its predecessor is in `chain.json`; until `.bitfort` is committed, git cannot witness the version, so the command warns and `verify --strict` fails (§4.3). A display name must be printable ASCII (U+0020 to U+007E) of at most 64 characters, so it cannot forge a row in `member list` nor impersonate another member with an invisible character. |
+| `bitfort member add <invite>\|- [--maintainer] [--name <n>]` / `bitfort member add --agent <name> [--read-write] [--force]` | (maintainer) Add recipient to the target env, bump+sign roster, re-encrypt. With `--agent`, mint the recipient's identity, add it as a plain member, and print its `BITFORT_IDENTITY`, which reads only; `--read-write` also prints its `BITFORT_SIGN_IDENTITY` (§7.2). Works on a roster that is not committed yet, because its predecessor is in `chain.json`; until `.bitfort` is committed, git cannot witness the version, so the command warns and `verify --strict` fails (§4.3). A display name must be printable ASCII (U+0020 to U+007E) of at most 64 characters, so it cannot forge a row in `member list` nor impersonate another member with an invisible character. |
 | `bitfort member rm <name>` | (maintainer) Remove recipient, bump+sign roster, re-encrypt (see rotate). Refuses the last maintainer. Confirms first (skip with `-y`). |
 | `bitfort member list` | Show the target env's verified roster. Refuses a roster that does not verify (§5.5). |
 | `bitfort rotate` | Re-encrypt vault to current roster with fresh ciphertext; advises rotating the upstream values via `bitfort set`. |
-| `bitfort resolve [--ours\|--theirs]` | After a merge/rebase conflict, merge both vault sides and re-encrypt cleanly; a key changed on both sides needs `--ours`/`--theirs` (see §4.5). |
+| `bitfort resolve [--ours\|--theirs]` | After a merge/rebase conflict, merge both vault sides and re-encrypt cleanly; a key changed on both sides needs `--ours`/`--theirs`, or an answer for each such key on a terminal (see §4.5). |
 | `bitfort completions <shell>` | Print a shell completion script (bash/zsh/fish/…) to stdout. |
 | `bitfort man` | Print the man page in roff to stdout. |
 
@@ -874,8 +997,9 @@ Almost every command is environment-scoped; `--env` selects which roster+vault u
 terminals. With stdout on a terminal and stdin on a pipe the piped bytes would answer every
 prompt in turn, so `printf 'name\nstaging\n' | bitfort init` would record that name and that
 environment, and accept the git commit it is offered next. Layout does not care where stdin
-points, so tables and chrome still follow stdout alone. The one read that follows stdin instead
-is `set`'s value, which is a value to store rather than an answer to a question.
+points, so tables and chrome still follow stdout alone. The reads that follow stdin instead
+are `set`'s value and the invite of `member add -`, which are data and not answers to a question.
+The look of an error or a question follows stderr, where it is written.
 
 **Rendering secrets safely.** `export` writes text that a shell or a dotenv reader then
 interprets, so both exporters are escaping code, not formatting code:

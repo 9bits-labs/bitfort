@@ -1,0 +1,56 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort set TOKEN=t
+  ␛[32m✓␛[0m set         TOKEN in 'development'
+--- exit 0
+
+$ bitfort --yes set TOKEN=u
+  ␛[32m✓␛[0m updated     TOKEN in 'development'
+--- exit 0
+
+$ bitfort --yes unset TOKEN
+  ␛[32m✓␛[0m removed     TOKEN from 'development'
+--- exit 0
+
+$ bitfort import more.env
+  ␛[32m✓␛[0m imported    2 secrets into 'development' · 1 added, 1 updated
+  ␛[33m⚠␛[0m source      more.env still holds the secrets in plain text
+␛[2m→ check the import with `bitfort get`, then delete the file␛[0m
+--- exit 0
+
+$ bitfort import more.env --delete-source
+  ␛[32m✓␛[0m imported    2 secrets into 'development' · 0 added, 2 updated
+  ␛[32m✓␛[0m deleted     more.env
+--- exit 0
+
+$ bitfort member add [invite]
+  ␛[32m✓␛[0m added       eve to 'development' as a member · roster v3
+␛[2m→ commit the change and open a pull request, so others see the new roster␛[0m
+--- exit 0
+
+$ bitfort --yes member rm eve
+  ␛[32m✓␛[0m removed     eve from 'development' · roster v4
+  ␛[32m✓␛[0m vault       encrypted again for 2 members
+␛[2m→ they can still know the old values: change each credential at its source,␛[0m
+␛[2m→ then store the new one with `bitfort set`␛[0m
+--- exit 0
+
+$ bitfort rotate
+  ␛[32m✓␛[0m rotated     'development' encrypted again for 2 members
+␛[2m→ the values are the same: to replace one that a former member saw, change it␛[0m
+␛[2m→ at its source, then store the new one with `bitfort set`␛[0m
+--- exit 0
+
+$ bitfort env add staging
+  ␛[32m✓␛[0m created     environment 'staging' · maintainer ada
+␛[2m→ add members to it:  bitfort member add <invite> --env staging␛[0m
+--- exit 0
+
+$ bitfort list --all
+warning: this roster has never been committed - rollback protection is not enforced here; commit .bitfort so history can witness its version
+  ␛[1mSECRETS␛[0m        ␛[2mdevelopment   staging␛[0m
+  API_KEY        ␛[32myes␛[0m           ␛[2m-␛[0m
+  DATABASE_URL   ␛[32myes␛[0m           ␛[2m-␛[0m
+  ONE            ␛[32myes␛[0m           ␛[2m-␛[0m
+--- exit 0

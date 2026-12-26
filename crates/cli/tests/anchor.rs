@@ -13,7 +13,6 @@ use std::path::Path;
 use bitfort_core::Identity;
 use common::*;
 use predicates::prelude::*;
-use tempfile::TempDir;
 
 const REFUSAL: &str = "names another project than the first one committed";
 
@@ -77,16 +76,6 @@ fn merged() -> Merged {
         mallory,
         real,
     }
-}
-
-fn clone(from: &Path, args: &[&str]) -> TempDir {
-    let to = tempfile::tempdir().unwrap();
-    let url = format!("file://{}", from.display());
-    let mut all = vec!["clone", "-q"];
-    all.extend(args);
-    all.extend([url.as_str(), "."]);
-    git(to.path(), &all);
-    to
 }
 
 fn refuses(dir: &Path, id: &Identity) {

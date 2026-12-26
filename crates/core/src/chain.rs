@@ -53,9 +53,7 @@ impl Chain {
     /// understands. The single deserialization chokepoint for `chain.json`, mirroring
     /// [`Roster::from_json`].
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
-        let chain: Chain = serde_json::from_slice(bytes).map_err(Error::serde)?;
-        crate::error::check_schema("chain", chain.schema_version, SCHEMA_VERSION)?;
-        Ok(chain)
+        crate::error::from_json("chain", bytes, SCHEMA_VERSION)
     }
 
     /// The highest version the chain holds, or 0 when it is empty.
@@ -343,10 +341,19 @@ mod tests {
 
     #[test]
     fn from_json_rejects_a_future_schema() {
-        let bytes = br#"{"schema_version": 2, "rosters": []}"#;
+        // With a field of that schema too: the version is what the reader has to know.
+        for bytes in [
+            &br#"{"schema_version": 2, "rosters": []}"#[..],
+            br#"{"schema_version": 2, "rosters": [], "later": 1}"#,
+        ] {
+            assert!(matches!(
+                Chain::from_json(bytes),
+                Err(Error::UnsupportedSchema("chain", 2, 1))
+            ));
+        }
         assert!(matches!(
-            Chain::from_json(bytes),
-            Err(Error::UnsupportedSchema("chain", 2, 1))
+            Chain::from_json(br#"{"schema_version": 1, "rosters": [], "later": 1}"#),
+            Err(Error::Serde(_))
         ));
     }
 

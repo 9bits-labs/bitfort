@@ -10,6 +10,9 @@ with dist) builds, signs, notarizes and publishes; these are the steps around it
   `TAG: v<version>`) in `README.md` and `docs/*.mdx`, and renames `## Unreleased` in
   `CHANGELOG.md` to `## <version> - <YYYY-MM-DD>`, with today's UTC date. The test
   `install_pins_name_this_version` fails while a pin differs from `Cargo.toml`.
+- Before 1.0, a change to an on-disk format gets a new minor version, as 0.4.0 did, never a patch
+  version. The release notes say that every member of a team and every CI pin upgrade together,
+  because the previous version need not read the new format (`docs/SPEC.md` §4.6).
 - The date in the heading is the UTC date of the tag: change it if you tag on another day.
   Check that the section lists every change a user sees since the last release. dist uses this
   section as the release notes and its heading as the release title.

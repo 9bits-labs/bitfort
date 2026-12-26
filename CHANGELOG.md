@@ -4,6 +4,85 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## 0.4.0 - 2026-12-26
+
+- **Every member of a team and every CI job must upgrade to 0.4.0 together.** The format of
+  `vault.enc` changed. 0.4.0 reads a vault that 0.3 wrote, and the next command that writes the vault
+  saves the new format, which 0.3.1 and older cannot open. Once the Git history of an environment
+  holds a vault in the new format, 0.4.0 refuses one in the old format there. After the upgrade, check
+  with `git log` that your team made the last change to each vault, then run `bitfort rotate` in each
+  environment and commit, so that this protection starts. To merge a branch
+  that still has a 0.3 vault, run `bitfort rotate` on that branch first. When only members who have
+  left wrote the new format, `rotate` signs a vault in the old one, with a warning.
+- A vault says which roster it was written for, not only the version of that roster. Two branches can
+  each hold a roster of the same version, one that removed a member and one that did not. Someone who
+  could push, with no key, could copy the vault of the first branch to the second. It opened there,
+  `verify --strict` passed, and the next `bitfort set` encrypted the secrets to the removed member.
+- A second roster signed from the one before a removal is refused. A maintainer who was removed
+  could still sign one with good signatures, add a key of their own, set their own values, and push
+  it over the team's: `run` and `get` gave their values, `verify --strict` passed, also with
+  `BITFORT_ANCHOR` set, and they could read what the team wrote later. Every command that reads the
+  roster now compares it with every other roster in the Git history that follows the same one, and
+  accepts only the one that was committed first, whatever versions the two lines have reached. After
+  you take the later one out with `git revert`, a maintainer checks the values and runs
+  `bitfort rotate`.
+- When a merge joined two rosters of one version, Git shows no order, and every command refuses
+  both. This includes a merge of two member changes that was settled by keeping one side. Reset the
+  branch to the commit before the merge, and make the other change again. While the merge is open,
+  every command refuses already and prints the steps to redo it as a rebase. An environment that was
+  deleted and created again under the same name is refused too.
+- A next roster that is only in a committed `chain.json` counts as a newer version.
+- `resolve` refuses when the other side of a merge, squash, rebase or cherry-pick was made on another
+  roster of the same version. When someone settled `keys.json` with one side first, `resolve` merged
+  the vault and encrypted the secrets of both sides to the members of that one, so a member whom the
+  other side removed could read a secret set after the removal. It also refuses when git does not
+  record the commit of the other side, as after `git stash pop`, `git am` or
+  `git cherry-pick --no-commit`: take the vault from `HEAD`, and run your `bitfort set` commands
+  again.
+- A merge can no longer drop the vault changes of one side without a word. With a `binary` or
+  `-merge` rule in `.gitattributes`, or `merge.default=binary` in the git config, Git keeps one
+  side of `vault.enc` and leaves no conflict markers. `resolve` said that the vault had already been
+  resolved, and after the commit a rotated secret had its old value again, a removed one was back,
+  and `verify --strict` passed. `resolve` now merges such a vault, and commands that read it refuse
+  it until then. Every command also refuses a `merge` rule on `keys.json`, `chain.json` or
+  `vault.enc`. If your project has one, remove it, or use `-diff` to hide the diff only, and check
+  the values: a merge that was already committed is not found.
+- The refusal of a Git attributes rule on the signed files says so, also for `filter`, `ident` and
+  `working-tree-encoding`. It said that the roster verification failed.
+- A paste of several lines at the prompt of `bitfort set KEY` is refused, and nothing is stored. The
+  prompt took the first line and left the others in the terminal, where the shell ran them as
+  commands and saved them in its history file. If you pasted a private key this way, delete those
+  lines from the history file, and replace the key. `bitfort set KEY < FILE` stores such a value.
+- When `set KEY` asks to overwrite a secret, it does not show the answer, and it discards a paste. A
+  value that was pasted at that question showed on the terminal, and the shell got the lines after the
+  first.
+- An empty answer at that prompt changes nothing. It replaced the secret with an empty value.
+  `bitfort set KEY=` still stores one. Ctrl-C at the prompt turns the echo of the terminal back on.
+- `status` tells you how to get access when you cannot open the vault. It said "all set". `run`,
+  `get` and `list` say `you are not a member of 'development', so its vault does not open`, before
+  the message that they had.
+- `list --all` shows which environment holds which key.
+- On a terminal, `resolve` asks which side to keep for each key that both sides changed, and shows who
+  signed each side. `--ours` and `--theirs` still take one side for all of them.
+- `keygen --invite` prints only the invite, and `member add -` reads one from a pipe. An invite with
+  line breaks in it is accepted, and one that was cut says that it is not complete.
+- On a terminal, `init` ends with the commands to run next, and the commands that write show what
+  they did as `status` does. Text in a pipe and JSON are the same as before, except the messages
+  named here.
+- Text that a repository file chooses is printed with no control characters: the names in a
+  `keys.json` or a vault that does not verify, the time in a vault, and what the message about a
+  damaged file quotes from it. A control character in the project id or the anchor of `config.toml`
+  is an error. Someone who can push could change what the terminal showed for `status`, `verify` and
+  `env list`.
+- `bitfort --help` groups the commands by task. The help and the lines of `status` fit a terminal
+  of 80 columns.
+- The command that a refused `set`, `unset` or `member rm` suggests keeps your `--env` and `--dir`. It
+  left them out, so it acted on the default environment.
+- A name that does not exist gives the nearest one that does, for secrets, environments and
+  members.
+- The color and symbols of an error follow standard error. They followed standard output, so
+  `bitfort get KEY | cat` gave a plain one.
+
 ## 0.3.1 - 2026-12-25
 
 - Commits with old dates can no longer hide a newer `keys.json` or the first `config.toml` from a

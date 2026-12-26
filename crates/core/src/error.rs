@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::roster::display_name;
 use thiserror::Error;
 
 /// Errors produced by the crypto, roster, and vault engine.
@@ -65,9 +66,33 @@ pub enum Error {
     #[error("{} holds git conflict markers", crate::dotenv::quoted_path(.path))]
     Conflicted { path: PathBuf },
 
+    /// Git has a merge open on the vault, and the file is still one side of it with no conflict
+    /// markers: `merge.default=binary` leaves it so, and so does `git checkout --ours`. It
+    /// decrypts, but the changes of the other side are not in it.
+    #[error("the '{env}' vault has an open merge, and the file holds only one side of it")]
+    OpenMerge { env: String },
+
+    /// A merge, squash, rebase or cherry-pick that git has open brings in another roster that
+    /// follows the same one as this roster, and this one did not come first. Kept apart from
+    /// [`Error::Verification`] because the way out is to undo that command first. A competitor that
+    /// was committed before it shows as that error then.
+    #[error("roster verification failed: {0}")]
+    CompetingMerge(String),
+
+    /// Git names no commit that holds the other side of the conflict in the vault, so the roster it
+    /// was written for cannot be compared with this one.
+    #[error("git does not record which commit the other side of the '{env}' vault came from")]
+    UnknownSide { env: String },
+
     /// Roster failed verification (bad signature chain, downgrade, or env mismatch).
     #[error("roster verification failed: {0}")]
     Verification(String),
+
+    /// A Git attributes rule applies to a signed file and changes how git stores or merges it.
+    /// Kept apart from [`Error::Verification`]: nothing is wrong with the roster, and the way out
+    /// is to remove the rule.
+    #[error("{0}")]
+    Attributes(String),
 
     /// A vault decrypted, but nothing authorized to write it produced those bytes: the
     /// payload signature is bad, its signer is not in the roster, or it belongs to another
@@ -75,6 +100,24 @@ pub enum Error {
     /// identity could not open the file at all - the two have different fixes.
     #[error("vault authentication failed: {0}")]
     VaultOrigin(String),
+
+    /// A vault of schema 1, which does not say which roster of its version it was written for, in
+    /// a history that already holds one that does. No build that reads the newer one writes the
+    /// older schema, so this one was written by an older build or copied from another branch.
+    ///
+    /// `former_member` when only members who have left signed such a newer one, so that there is
+    /// none to restore: `commit` names one of those, and `rotate` is the way out.
+    #[error(
+        "the '{env}' vault has the format of bitfort 0.3, but commit {} in this history holds one \
+         in the format of 0.4{}",
+        crate::git::short(commit),
+        if *former_member { ", signed by a member who has left" } else { "" }
+    )]
+    OldVaultFormat {
+        env: String,
+        commit: String,
+        former_member: bool,
+    },
 
     /// A vault decrypted and was signed by a member of the roster it names, but its
     /// ciphertext is addressed to a different number of keys than that roster has members.
@@ -107,6 +150,10 @@ pub enum Error {
     #[error("{0}")]
     Project(String),
 
+    /// The command names an environment that `config.toml` does not list.
+    #[error("unknown environment '{name}'; known: {}", known.join(", "))]
+    UnknownEnv { name: String, known: Vec<String> },
+
     /// `config.toml` is missing, unparseable, or internally inconsistent.
     #[error("config error: {0}")]
     Config(String),
@@ -136,6 +183,25 @@ pub(crate) fn check_schema(kind: &'static str, found: u32, supported: u32) -> Re
     Ok(())
 }
 
+/// Parse the JSON payload `bytes`, and refuse one whose `schema_version` is newer than
+/// `supported` ([`check_schema`]), also when a field of the newer format does not parse here: up to
+/// 0.3.1 such a file was reported as one with an unknown field, which does not say to upgrade.
+pub(crate) fn from_json<'a, T: serde::Deserialize<'a>>(
+    kind: &'static str,
+    bytes: &'a [u8],
+    supported: u32,
+) -> Result<T> {
+    #[derive(serde::Deserialize)]
+    struct Versioned {
+        schema_version: u32,
+    }
+    let parsed = serde_json::from_slice(bytes);
+    // The version alone parses from every format.
+    let found = serde_json::from_slice::<Versioned>(bytes).map_or(0, |v| v.schema_version);
+    check_schema(kind, found, supported)?;
+    parsed.map_err(Error::serde)
+}
+
 impl Error {
     /// The error for a failed operation on `path`. `action` completes "cannot ...".
     pub(crate) fn file(action: &'static str, path: &Path, error: std::io::Error) -> Self {
@@ -151,8 +217,9 @@ impl Error {
     pub(crate) fn decrypt(e: impl std::fmt::Display) -> Self {
         Self::Decrypt(e.to_string())
     }
+    /// The parser quotes a field name or a word of the file, which anyone who can push chooses.
     pub(crate) fn serde(e: impl std::fmt::Display) -> Self {
-        Self::Serde(e.to_string())
+        Self::Serde(display_name(&e.to_string()))
     }
 }
 

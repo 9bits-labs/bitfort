@@ -2,11 +2,12 @@
 //! maintainer (docs/SPEC.md §5.2). It carries only public key material, so it is safe
 //! to send over Slack/email. `member add` decodes it.
 
-use base64::Engine;
+use base64::{DecodeError, Engine};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::identity::{Identity, B64};
+use crate::roster::display_name;
 
 /// Human-visible tag so a pasted blob is recognizable and versioned.
 const INVITE_PREFIX: &str = "bfinvite1:";
@@ -40,14 +41,28 @@ impl Invite {
     /// Decode a `bfinvite1:...` blob, rejecting a missing/incorrect prefix. The key material
     /// inside is still untrusted at this point; [`Invite::validate_keys`] checks it.
     pub fn decode(blob: &str) -> Result<Self> {
-        let b64 = blob.trim().strip_prefix(INVITE_PREFIX).ok_or_else(|| {
+        // A chat, a mail or a terminal pane can break the line; base64 holds no white space.
+        let blob: String = blob.split_whitespace().collect();
+        let b64 = blob.strip_prefix(INVITE_PREFIX).ok_or_else(|| {
             Error::InvalidKey(format!("invite must start with `{INVITE_PREFIX}`"))
         })?;
-        let json = B64
-            .decode(b64)
-            .map_err(|e| Error::InvalidKey(format!("invite is not valid base64: {e}")))?;
-        let invite: Self = serde_json::from_slice(&json)
-            .map_err(|e| Error::InvalidKey(format!("invite payload is malformed: {e}")))?;
+        let incomplete = || {
+            Error::InvalidKey("the invite is not complete: a part of it was not copied".to_string())
+        };
+        let json = B64.decode(b64).map_err(|e| match e {
+            DecodeError::InvalidByte(..) => {
+                Error::InvalidKey(format!("invite is not valid base64: {e}"))
+            }
+            _ => incomplete(),
+        })?;
+        let invite: Self = serde_json::from_slice(&json).map_err(|e| {
+            if e.is_eof() {
+                incomplete()
+            } else {
+                let why = display_name(&e.to_string());
+                Error::InvalidKey(format!("invite payload is malformed: {why}"))
+            }
+        })?;
         // The name reaches the signed roster and `member list` from here, so this is the
         // boundary that has to refuse a name carrying a newline or a bidi character.
         crate::roster::validate_member_name(&invite.name)?;
@@ -70,6 +85,32 @@ impl Invite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blob_with_line_breaks_decodes_and_a_cut_one_says_so() {
+        let id = Identity::generate().unwrap();
+        let blob = Invite::from_identity(&id, "ada").encode().unwrap();
+        let rows: Vec<&str> = blob
+            .as_bytes()
+            .chunks(80)
+            .map(|row| std::str::from_utf8(row).unwrap())
+            .collect();
+        for broken in [rows.join("\n"), rows.join("\r\n  ")] {
+            assert_eq!(Invite::decode(&broken).unwrap().name, "ada");
+        }
+        for end in 11..blob.len() - 2 {
+            let err = Invite::decode(&blob[..end]).unwrap_err().to_string();
+            assert!(err.contains("not complete"), "{end}: {err}");
+        }
+        let hostile = B64.encode(r#"{"x\u001b[2K": 1}"#);
+        let err = Invite::decode(&format!("{INVITE_PREFIX}{hostile}")).unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains("[2K") && !err.contains('\x1b'), "{err:?}");
+        assert!(Invite::decode("bfinvite1:****")
+            .unwrap_err()
+            .to_string()
+            .contains("not valid base64"));
+    }
 
     #[test]
     fn roundtrips_public_material() {

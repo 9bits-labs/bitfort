@@ -207,7 +207,9 @@ fn import_does_not_echo_the_line_it_could_not_parse() {
             .stderr(predicate::str::contains("MIIEow").not())
             .stdout(predicate::str::contains("MIIEow").not())
             // The way out stays: `import` adds it, since the shared parser cannot.
-            .stderr(predicate::str::contains("add them with `bitfort set`"));
+            .stderr(predicate::str::contains(
+                "add them with `bitfort set KEY < FILE`",
+            ));
     }
 }
 

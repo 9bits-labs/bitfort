@@ -22,6 +22,7 @@ use bitfort_core::{
     Invite, Member, Role, Roster, Vault,
 };
 
+use crate::secret_prompt;
 use crate::ui::{outln, Failure, Level, Ui, WRITE_FAILED};
 
 /// `bitfort init`: a guided setup that creates `.bitfort/`, generates/adopts the
@@ -585,6 +586,18 @@ pub fn import(
     Ok(())
 }
 
+/// `bitfort <command>` for a hint, with the `--env` and the `--dir` (`start`) that the user gave.
+/// Without them the command acts on another environment than the one the message is about. A
+/// folder that has no shell word ([`dotenv::shell_word`]) shows as a quoted placeholder.
+fn suggested(start: Option<&Path>, env: Option<&str>, command: &str) -> String {
+    let env = env.map_or_else(String::new, |env| format!(" --env {env}"));
+    let dir = start.map_or_else(String::new, |dir| {
+        let word = dotenv::shell_word(dir.as_os_str());
+        format!(" --dir {}", word.as_deref().unwrap_or("'<DIR>'"))
+    });
+    format!("bitfort{env}{dir} {command}")
+}
+
 /// The `bitfort import` command for `path`, with `flags`, and the environment and `--dir`
 /// (`start`) of the command that suggests it. Where a name has no shell word
 /// ([`dotenv::shell_word`]), placeholders take the place of both. The file comes last, so a
@@ -625,7 +638,10 @@ fn read_dotenv(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
     // shape a multi-line value's later lines take.
     let pairs = dotenv::parse(&contents).map_err(|e| match e {
         bitfort_core::Error::NotAnAssignment(_) => {
-            anyhow!("{e}. Multi-line values are not supported here - add them with `bitfort set`.")
+            anyhow!(
+                "{e}. Multi-line values are not supported here - add them with \
+                 `bitfort set KEY < FILE`."
+            )
         }
         e => e.into(),
     })?;
@@ -1027,6 +1043,7 @@ pub fn set(
     yes: bool,
 ) -> Result<()> {
     let opened = open(start, env)?;
+    let hint = |command: &str| suggested(start, env, command);
     let (project, env) = (&opened.project, opened.env.as_str());
 
     // Re-use the verified roster for re-encryption (see `import` for the rationale).
@@ -1053,7 +1070,7 @@ pub fn set(
         && !ui.confirm(
             &format!("Overwrite existing secret `{key}` in '{env}'?"),
             yes,
-            &format!("bitfort set {key}=... --yes"),
+            &hint(&format!("set {key}=... --yes")),
         )?
     {
         ui.line(&ui.dim("aborted."))?;
@@ -1062,7 +1079,7 @@ pub fn set(
 
     let value = match inline_value {
         Some(v) => v,
-        None => read_value(ui, &key)?,
+        None => read_value(ui, &key, hint)?,
     };
     vault.set(&key, value)?;
     warn_oversized(&vault);
@@ -4234,10 +4251,22 @@ fn refuse_process_control_vars(vault: &Vault, action: &str) -> Result<()> {
 ///
 /// Everything stdin holds is the value, minus one trailing newline, so a multi-line secret
 /// survives and `echo "$SECRET" | bitfort set KEY` does not store the shell's newline.
-fn read_value(ui: &Ui, key: &str) -> Result<String> {
+fn read_value(ui: &Ui, key: &str, hint: impl Fn(&str) -> String) -> Result<String> {
     if ui.stdin_is_terminal() {
-        return rpassword::prompt_password(format!("Value for {key}: "))
-            .context("failed to read value");
+        let answer =
+            secret_prompt::read(&format!("Value for {key}: ")).context("failed to read value")?;
+        return match answer {
+            Some(value) if value.is_empty() => Err(Failure::hinted(
+                format!("no value for `{key}`, so nothing changed\nTo store an empty one, write:"),
+                hint(&format!("set {key}=")),
+            )),
+            Some(mut value) => Ok(std::mem::take(&mut *value)),
+            None => Err(Failure::hinted(
+                "the value has more than one line, so nothing was stored\nThe prompt takes one \
+                 line, and the other pasted lines were discarded. Read the value from a file:",
+                hint(&format!("set {key} < <FILE>")),
+            )),
+        };
     }
     use std::io::Read as _;
 
@@ -4260,7 +4289,7 @@ fn read_value(ui: &Ui, key: &str) -> Result<String> {
                 "no value for `{key}` on stdin\nstdin is not a terminal, so the value has to \
                  be piped in; write `bitfort set {key}=` to store an empty one"
             ),
-            format!("printf %s \"$SECRET\" | bitfort set {key}"),
+            format!("printf %s \"$SECRET\" | {}", hint(&format!("set {key}"))),
         ));
     }
     Ok(value.to_string())

@@ -9,6 +9,11 @@
 mod commands;
 mod heap;
 mod run;
+#[cfg(unix)]
+mod secret_prompt;
+#[cfg(not(unix))]
+#[path = "secret_prompt_other.rs"]
+mod secret_prompt;
 mod ui;
 
 use std::io::{IsTerminal, Write};

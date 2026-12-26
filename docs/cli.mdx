@@ -144,7 +144,17 @@ keys in `.bitfort/scan-ignore`.
 Add or change a secret, then re-encrypt the vault.
 
 Without `=VALUE`, `set` asks for the value in the terminal and does not show what you type, so the
-value stays out of your shell history. When standard input is not a terminal, `set` reads the
+value stays out of your shell history. The prompt takes one line. When you paste more than one,
+`set` stores nothing and discards the paste. Read a value of several lines, such as a private key,
+from a file:
+
+```bash
+bitfort set TLS_KEY < key.pem
+```
+
+An empty answer at the prompt changes nothing. To store an empty value, run `bitfort set KEY=`.
+
+When standard input is not a terminal, `set` reads the
 value from standard input and removes one trailing newline:
 
 ```bash

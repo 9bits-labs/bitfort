@@ -469,6 +469,35 @@ pub fn open_pty() -> (OwnedFd, OwnedFd) {
     }
 }
 
+/// Start `cmd` with a new pty as its stdio and as its *controlling* terminal, in a session of its
+/// own. Returns the child and the master end. Close the master before the wait for the child:
+/// macOS holds a process in its exit until its terminal is read or closed.
+pub fn spawn_on_controlling_terminal(mut cmd: std::process::Command) -> (Child, std::fs::File) {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let (master, slave) = open_pty();
+    cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    // Runs after std has dup2'd the stdio fds, so fd 0 is the pty slave.
+    //
+    // SAFETY: the closure runs between fork and exec and calls only async-signal-safe libc
+    // functions.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // A test run that a script starts with `&` ignores SIGINT, and so would `cmd`.
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    // `cmd` is dropped at the end, and with it the slave ends it holds: only the child keeps the
+    // terminal open.
+    (cmd.spawn().unwrap(), std::fs::File::from(master))
+}
+
 /// Run `cmd` with stdout and stderr on a terminal and stdin closed. Returns its exit code and
 /// everything the terminal showed.
 ///
@@ -554,6 +583,8 @@ pub fn read_until(master: &mut std::fs::File, needle: &str, budget: Duration) ->
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 sleep(Duration::from_millis(20))
             }
+            // Linux reports a closed terminal as EIO, macOS as the end of the file.
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
             Err(e) => panic!("reading the pty master failed: {e}"),
         }
     }

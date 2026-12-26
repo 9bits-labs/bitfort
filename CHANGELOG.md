@@ -49,6 +49,12 @@ into that version's GitHub release notes.
   the values: a merge that was already committed is not found.
 - The refusal of a Git attributes rule on the signed files says so, also for `filter`, `ident` and
   `working-tree-encoding`. It said that the roster verification failed.
+- A paste of several lines at the prompt of `bitfort set KEY` is refused, and nothing is stored. The
+  prompt took the first line and left the others in the terminal, where the shell ran them as
+  commands and saved them in its history file. If you pasted a private key this way, delete those
+  lines from the history file, and replace the key. `bitfort set KEY < FILE` stores such a value.
+- An empty answer at that prompt changes nothing. It replaced the secret with an empty value.
+  `bitfort set KEY=` still stores one. Ctrl-C at the prompt turns the echo of the terminal back on.
 
 ## 0.3.1 - 2026-12-25
 

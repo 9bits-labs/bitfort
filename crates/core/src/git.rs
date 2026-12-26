@@ -1716,7 +1716,9 @@ fn holds_at<I: Eq>(revision: &Revision<I>, path: usize, version: &I) -> bool {
 /// `current` descends from one that holds it: it is older than `current`, though it can pass.
 /// A pusher who moves the file to a copy folder, and moves another copy onto its path with the
 /// older version written in the same commit, makes the older version a line of its own that
-/// nothing replaced, and `current` a version that line's move replaced.
+/// nothing replaced, and `current` a version that line's move replaced. Nor is one named that
+/// `restorable` refuses: the caller knows more of a version than its place in the history. It
+/// changes only what is named, never whether `current` is one put back.
 ///
 /// The commit graph decides, not the order commits are listed in: commit dates are the
 /// committer's to choose, and following first parents misses a change on the other side of a
@@ -1725,6 +1727,7 @@ pub fn replaced_by<'a, I: Eq + std::hash::Hash>(
     history: &'a [Revision<I>],
     paths: &[Vec<u8>],
     current: &I,
+    restorable: impl Fn(&I) -> bool,
 ) -> Option<Replacement> {
     let mut graph = Graph::new(history);
     let afters: Vec<After<I>> = (0..paths.len())
@@ -1748,18 +1751,19 @@ pub fn replaced_by<'a, I: Eq + std::hash::Hash>(
         .collect();
     // A version can be held by many of these commits, and is judged once.
     let mut judged = std::collections::HashMap::new();
-    let mut restorable = |version: &'a I| {
-        *judged
-            .entry(version)
-            .or_insert_with(|| graph.passes(version) && !graph.precedes(version, current))
+    let mut names = |version: &'a I| {
+        *judged.entry(version).or_insert_with(|| {
+            restorable(version) && graph.passes(version) && !graph.precedes(version, current)
+        })
     };
     let restore = history
         .iter()
         .filter(|revision| later.contains(revision.commit.as_str()))
         .find_map(|revision| {
-            let at = revision.held.iter().position(
-                |kept| matches!(kept, Held::Version(v) if v != current && restorable(v)),
-            )?;
+            let at = revision
+                .held
+                .iter()
+                .position(|kept| matches!(kept, Held::Version(v) if v != current && names(v)))?;
             Some(match at {
                 0 => Replacement::Newer(revision.commit.clone()),
                 at => Replacement::Moved {
@@ -3146,7 +3150,7 @@ mod tests {
 
         for version in [b"x", b"y"] {
             assert_eq!(
-                replaced_by(&history, &[VAULT.into()], &version.to_vec()),
+                replaced_by(&history, &[VAULT.into()], &version.to_vec(), |_| true),
                 Some(Replacement::Removed(garbage.clone()))
             );
         }
@@ -3307,7 +3311,7 @@ mod tests {
         let paths: Vec<Vec<u8>> = paths.iter().map(|path| path.as_bytes().to_vec()).collect();
         let history =
             path_history(dir, &paths, &["HEAD".to_string()], |_, b| Some(b.to_vec())).unwrap();
-        replaced_by(&history, &paths, &current)
+        replaced_by(&history, &paths, &current, |_| true)
     }
 
     /// The commit `commit` holds the version to restore in `app/`.

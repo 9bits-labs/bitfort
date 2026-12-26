@@ -95,6 +95,9 @@ when any of these holds:
 Mark each finding that survives as reproduced (give the command and its output) or as read from
 the code only.
 
+A change to an on-disk format follows SPEC §4.6 "Format compatibility", with a test for each of its
+rules (`crates/cli/tests/vault_format.rs` has those of the vault).
+
 Every change gets test coverage: a new function gets a unit test; a bug fix gets a regression
 test that fails before the fix.
 
@@ -197,7 +200,8 @@ Load-bearing. A change that breaks one is a regression even if tests pass. Detai
    POSIX `sh` reads as literal `$` plus a plain quoted string, turning an escaped `'` into
    command injection.
 7. **Vault origin authentication.** Every vault read verifies the payload signature and refuses a
-   vault that no member of its roster signed, or that names another project or environment.
+   vault that no member of its roster signed, that names another project or environment, or that
+   names another roster of the same version (`roster_digest`).
    Encryption proves nothing about authorship here - the roster's `enc_pubkey` values are public
    - so a decrypt path that skips this check hands an attacker's values to `run`. Only a roster
    member may write a vault, and the signature stays inside the payload: never move it to a

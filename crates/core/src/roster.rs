@@ -226,9 +226,7 @@ impl Roster {
     /// [`crate::config::Config::from_toml`] and [`crate::vault::Vault::decrypt`], so every
     /// load path validates the schema without repeating the check.
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
-        let roster: Roster = serde_json::from_slice(bytes).map_err(Error::serde)?;
-        crate::error::check_schema("roster", roster.schema_version, SCHEMA_VERSION)?;
-        Ok(roster)
+        crate::error::from_json("roster", bytes, SCHEMA_VERSION)
     }
 
     /// The exact bytes signed and verified: domain tag followed by JCS of the

@@ -30,7 +30,7 @@ use crate::error::{Error, Result};
 use crate::git::{self, Held, Revision, Written};
 use crate::identity::{DecryptionKey, B64};
 use crate::roster::Roster;
-use crate::vault::VaultFile;
+use crate::vault::{NamedRoster, VaultFile};
 
 /// Changed when nothing that an earlier build kept can be read as this one's. A change to the rule
 /// of one field of [`Saved`] renames that field instead, and the others are still read.
@@ -66,7 +66,9 @@ struct Saved {
     links: BTreeMap<String, Roster>,
     /// The history of each vault read so far, at the paths it was last read at. Not `vaults`,
     /// which kept one path each up to 0.2.1, nor `vault_listings`, which kept no
-    /// [`Vault::files`] up to 0.2.3: a build reads only the listings it wrote.
+    /// [`Vault::files`] up to 0.2.3: a build reads only the listings it wrote. For the same
+    /// reason what a key found is in [`Vault::opened`], not in `compared`, which kept no
+    /// [`Compared::named`] up to 0.3.1.
     #[serde(default)]
     vault_histories: Vec<Vault>,
     /// The first projects of each `config.toml` read so far, at the paths it was last read at. Not
@@ -112,7 +114,8 @@ struct Vault {
     revisions: Vec<KeptRevision>,
     /// Each file the revisions hold: its version in hex, and its blob id.
     files: Vec<(String, String)>,
-    compared: Option<Compared>,
+    #[serde(default)]
+    opened: Option<Compared>,
 }
 
 /// Which files one key found to hold the same signed payload. Only hashes of the encrypted files
@@ -126,6 +129,16 @@ struct Compared {
     files: BTreeSet<String>,
     /// The versions among them that hold one payload, for each payload in more than one file.
     same: Vec<Vec<String>>,
+    /// The versions among them whose payload names its roster by digest, and what it says.
+    named: Vec<(String, NamedRoster)>,
+}
+
+/// What [`Histories::compare`] found among the files of one vault's history.
+pub(crate) struct Payloads {
+    /// The versions that hold one signed payload, for each payload in more than one file.
+    pub same: Vec<Vec<[u8; 32]>>,
+    /// The versions whose payload names its roster by digest, and what it says.
+    pub named: Vec<([u8; 32], NamedRoster)>,
 }
 
 /// One vault's history: its commits, and the blob id of each version they hold.
@@ -148,7 +161,7 @@ impl VaultListing {
 
     /// The revisions, with one name for every version that holds the same signed payload: that of
     /// `current` for its payload, so [`git::replaced_by`] reads a payload encrypted again as the
-    /// version it repeats. `same` is what [`Histories::same_payloads`] found.
+    /// version it repeats. `same` is [`Payloads::same`].
     pub(crate) fn united(
         &self,
         same: &[Vec<[u8; 32]>],
@@ -198,7 +211,7 @@ struct FirstProjects {
 #[derive(Debug)]
 struct Store {
     file: PathBuf,
-    /// The repository's `shallow` file and `info/grafts`, and their digests when it was opened.
+    /// The repository's `shallow` file and `info/grafts`, and their named when it was opened.
     inputs: [PathBuf; 2],
     shallow: String,
     grafts: String,
@@ -525,7 +538,7 @@ impl Histories {
                 .iter()
                 .map(|(version, blob)| (hex::encode(version), blob.clone()))
                 .collect(),
-            compared: None,
+            opened: None,
         };
         // One listing per vault, named by its own path: one read at fewer paths is out of date.
         // What was compared stays true of the files, whatever history holds them.
@@ -535,7 +548,7 @@ impl Histories {
                 .iter()
                 .position(|other| other.paths.first() == rel_paths.first())
             {
-                vault.compared = vaults.swap_remove(at).compared;
+                vault.opened = vaults.swap_remove(at).opened;
             }
             vaults.push(vault);
             kept.changed = true;
@@ -553,14 +566,14 @@ impl Histories {
     /// version with other members, so neither the order of the commits nor the number of keys a
     /// file is encrypted to rules one out. The files compared last are kept, so nothing is opened
     /// again until a new one appears.
-    pub(crate) fn same_payloads(
+    pub(crate) fn compare(
         &self,
         repo_dir: &Path,
         rel_path: &[u8],
         listing: &VaultListing,
         current: &VaultFile,
         key: &DecryptionKey,
-    ) -> Result<Vec<Vec<[u8; 32]>>> {
+    ) -> Result<Payloads> {
         let key_id = hex::encode(Sha256::digest(key.enc_pubkey()));
         let files = || {
             listing
@@ -572,12 +585,23 @@ impl Histories {
         let of_vault = |vault: &&mut Vault| vault.paths.first().is_some_and(|p| p == rel_path);
         let kept = self.with(repo_dir, |kept| {
             let vault = kept.saved.vault_histories.iter_mut().find(of_vault)?;
-            let compared = vault.compared.as_ref()?;
-            (compared.key == key_id && files().all(|file| compared.files.contains(&file)))
-                .then(|| decode_groups(&compared.same))?
+            let opened = vault.opened.as_ref()?;
+            (opened.key == key_id && files().all(|file| opened.files.contains(&file))).then(
+                || {
+                    let named = opened.named.iter();
+                    Some(Payloads {
+                        same: decode_groups(&opened.same)?,
+                        named: named
+                            .map(|(version, roster)| {
+                                Some((decode_version(version)?, roster.clone()))
+                            })
+                            .collect::<Option<_>>()?,
+                    })
+                },
+            )?
         });
-        if let Some(same) = kept {
-            return Ok(same);
+        if let Some(payloads) = kept {
+            return Ok(payloads);
         }
 
         let others: Vec<String> = listing
@@ -587,8 +611,18 @@ impl Histories {
             .map(|(_, blob)| blob.clone())
             .collect();
         let mut by_payload = BTreeMap::from([(current.payload, vec![current.version])]);
-        for (version, payload) in payload_ids(repo_dir, &others, key)? {
-            by_payload.entry(payload).or_default().push(version);
+        // The current file too: what is kept also answers for another one.
+        let own = current.named_roster.clone();
+        let mut named: Vec<_> = own
+            .map(|roster| (current.version, roster))
+            .into_iter()
+            .collect();
+        for file in open_all(repo_dir, &others, key)? {
+            by_payload
+                .entry(file.payload)
+                .or_default()
+                .push(file.version);
+            named.extend(file.named_roster.map(|roster| (file.version, roster)));
         }
         let same: Vec<Vec<[u8; 32]>> = by_payload
             .into_values()
@@ -601,14 +635,18 @@ impl Histories {
                 .iter()
                 .map(|versions| versions.iter().map(hex::encode).collect())
                 .collect(),
+            named: named
+                .iter()
+                .map(|(version, roster)| (hex::encode(version), roster.clone()))
+                .collect(),
         };
         self.with(repo_dir, |kept| {
             if let Some(vault) = kept.saved.vault_histories.iter_mut().find(of_vault) {
-                vault.compared = Some(compared);
+                vault.opened = Some(compared);
                 kept.changed = true;
             }
         });
-        Ok(same)
+        Ok(Payloads { same, named })
     }
 
     /// The projects a `config.toml` named first ([`git::first_versions`]) in the history of `head`,
@@ -670,14 +708,9 @@ impl Histories {
     }
 }
 
-/// The version and the [`crate::vault::payload_id`] of each vault in `ids`, blob ids, that `key`
-/// opens. Opening a file costs far more than reading it, so git's one listing feeds a thread for
+/// Each vault in `ids`, blob ids, that `key` opens. Opening a file costs far more than reading it, so git's one listing feeds a thread for
 /// each processor, through a queue that holds a few files at a time.
-fn payload_ids(
-    repo_dir: &Path,
-    ids: &[String],
-    key: &DecryptionKey,
-) -> Result<Vec<([u8; 32], [u8; 32])>> {
+fn open_all(repo_dir: &Path, ids: &[String], key: &DecryptionKey) -> Result<Vec<VaultFile>> {
     let threads = git::processors().min(ids.len());
     let (send, receive) = mpsc::sync_channel::<Vec<u8>>(threads);
     // Owned by the threads alone: when none is left, a send fails instead of waiting for room.
@@ -692,10 +725,7 @@ fn payload_ids(
                         queue.recv().ok()
                     };
                     std::iter::from_fn(next)
-                        .filter_map(|blob| {
-                            let payload = crate::vault::payload_id(&blob, key)?;
-                            Some((crate::vault::version(&blob)?, payload))
-                        })
+                        .filter_map(|blob| crate::vault::open_committed(&blob, key))
                         .collect::<Vec<_>>()
                 })
             })
@@ -1111,7 +1141,7 @@ mod tests {
                     .collect();
                 for version in versions {
                     let answer = |history: &[Revision<Vec<u8>>]| {
-                        git::replaced_by(history, &paths, &version)
+                        git::replaced_by(history, &paths, &version, |_| true)
                             .map(|r| std::mem::discriminant(&r))
                     };
                     prop_assert_eq!(answer(&before), answer(&after), "{} -> {}", old, new);
@@ -1247,13 +1277,11 @@ mod tests {
             added_at: "2026-10-29T00:00:00Z".into(),
         };
         let both = Roster::new_v1("p", "dev", vec![member(&alice, "a"), member(&bob, "b")]);
-        let one = Roster::new_v1("p", "dev", vec![member(&alice, "a")]);
-        // Vaults that hold the same values under one signature: made in one second. A payload
-        // names only the version of its roster, so rosters with other members give one payload.
+        // Vaults that hold the same values under one signature: made in one second.
         let (current, repeated) = loop {
-            let [a, b] = [&both, &one].map(|roster| {
-                let armored = Vault::new("dev").encrypt(roster, &alice).unwrap();
-                Vault::decrypt(&armored, &alice, roster, &Chain::new(), "dev")
+            let [a, b] = [(); 2].map(|()| {
+                let armored = Vault::new("dev").encrypt(&both, &alice).unwrap();
+                Vault::decrypt(&armored, &alice, &both, &Chain::new(), "dev")
                     .map(|vault| (armored, vault.file().unwrap()))
                     .unwrap()
             });
@@ -1289,10 +1317,9 @@ mod tests {
         let head = run_git(repo, &["rev-parse", "HEAD"]).trim().to_string();
         let compare = |listing: &VaultListing, key: &Identity| {
             let histories = Histories::default();
-            let same =
-                histories.same_payloads(repo, VAULT.as_bytes(), listing, &current, key.as_ref());
+            let found = histories.compare(repo, VAULT.as_bytes(), listing, &current, key.as_ref());
             histories.flush();
-            same
+            found.map(|found| (found.same, found.named.into_iter().collect::<BTreeSet<_>>()))
         };
         let histories = Histories::default();
         let mut listing = histories
@@ -1301,14 +1328,25 @@ mod tests {
         histories.flush();
         let repeated = crate::vault::version(versions[0].as_bytes()).unwrap();
         let same = vec![vec![current.version, repeated]];
-        assert_eq!(compare(&listing, &alice).unwrap(), same);
+        let roster = NamedRoster {
+            digest: both.digest().unwrap(),
+            signer: alice.sign_pubkey(),
+        };
+        let [first, second] = versions
+            .each_ref()
+            .map(|armored| crate::vault::version(armored.as_bytes()).unwrap());
+        // The file they are compared with is among them: what is kept also answers for another one.
+        let named = [current.version, first, second].map(|version| (version, roster.clone()));
+        let named = BTreeSet::from(named);
+        let found = (same, named);
+        assert_eq!(compare(&listing, &alice).unwrap(), found);
 
         // A later process with the same key opens no file again: git has no such blobs. Another
         // key opens them.
         for blob in listing.files.values_mut() {
             *blob = "0".repeat(40);
         }
-        assert_eq!(compare(&listing, &alice).unwrap(), same);
+        assert_eq!(compare(&listing, &alice).unwrap(), found);
         assert!(compare(&listing, &bob).is_err());
 
         let record = std::fs::read_to_string(repo.join(".git/bitfort/history")).unwrap();
@@ -1330,10 +1368,11 @@ mod tests {
         let histories = Histories::default();
         histories.vault_history(repo, &ids[0], &paths).unwrap();
         histories.with(repo, |kept| {
-            kept.saved.vault_histories[0].compared = Some(Compared {
+            kept.saved.vault_histories[0].opened = Some(Compared {
                 key: "k".into(),
                 files: BTreeSet::new(),
                 same: Vec::new(),
+                named: Vec::new(),
             });
         });
         histories.vault_history(repo, &ids[1], &paths).unwrap();
@@ -1342,7 +1381,7 @@ mod tests {
                 panic!("one listing for one vault");
             };
             assert_eq!(vault.head, ids[1]);
-            assert_eq!(vault.compared.as_ref().unwrap().key, "k");
+            assert_eq!(vault.opened.as_ref().unwrap().key, "k");
         });
     }
 
@@ -1509,7 +1548,7 @@ mod tests {
 
     #[test]
     fn a_walk_is_not_kept_when_the_history_was_cut_during_it() {
-        // Found in review: the digests of `shallow` and `info/grafts` were read when the record
+        // Found in review: the named of `shallow` and `info/grafts` were read when the record
         // was, so a `git fetch --depth` during a walk kept the walk under the other key.
         let specs: Vec<Spec> = (0..3)
             .map(|i| Spec {

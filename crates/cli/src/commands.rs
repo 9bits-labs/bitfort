@@ -2295,6 +2295,7 @@ pub fn resolve(start: Option<&Path>, env: Option<&str>, side: Option<Side>) -> R
         .load_vault_conflict(env, &identity, &verified)
         .map_err(|e| match e {
             e @ bitfort_core::Error::UnknownSide { .. } => unknown_side(project, env, &e),
+            e @ bitfort_core::Error::OldVaultFormat { .. } => old_format_side(project, env, &e),
             e => with_way_out(project, env, e),
         })?;
     let (base, sides) = match conflict {
@@ -2851,6 +2852,11 @@ enum VaultState {
     Replayed(Replay),
     /// The file is missing or damaged - not a key problem.
     Unreadable(String),
+    /// A 0.3 vault in a history that holds a 0.4 one ([`bitfort_core::Error::OldVaultFormat`]).
+    OldFormat {
+        why: String,
+        former_member: bool,
+    },
     /// A merge or rebase stopped on the file: it holds git conflict markers, or only one side
     /// of the merge. Kept apart from [`VaultState::Unreadable`], whose way out is git history:
     /// this one's is `resolve`.
@@ -2907,6 +2913,10 @@ impl VaultState {
         match replaced {
             Ok(Some(replay)) => Self::Replayed(replay),
             Ok(None) => self,
+            Err(e @ bitfort_core::Error::OldVaultFormat { former_member, .. }) => Self::OldFormat {
+                why: e.to_string(),
+                former_member,
+            },
             Err(e) => Self::Unreadable(e.to_string()),
         }
     }
@@ -2991,6 +3001,7 @@ impl VaultState {
                 | Self::WrongAudience(_)
                 | Self::NotAddressed(_)
                 | Self::Unreadable(_)
+                | Self::OldFormat { .. }
                 | Self::Conflicted(_)
                 | Self::ProcessControl(_)
                 | Self::Replayed(_)
@@ -3023,6 +3034,7 @@ impl VaultState {
             | Self::NotAddressed(_)
             | Self::Replayed(_)
             | Self::Unreadable(_)
+            | Self::OldFormat { .. }
             | Self::Conflicted(_)
             | Self::NoRoster => false,
         }
@@ -3084,6 +3096,9 @@ impl VaultState {
             Self::Unauthentic(why) => (Level::Fail, why.clone()),
             Self::WrongAudience(why) => (Level::Fail, why.clone()),
             Self::NotAddressed(why) => (Level::Fail, why.clone()),
+            Self::OldFormat { why, .. } => {
+                (Level::Fail, format!("{why} - refused by every read path"))
+            }
             Self::Replayed(replay) => (
                 Level::Fail,
                 format!(
@@ -3138,6 +3153,15 @@ impl VaultState {
             ),
             Self::Unreadable(_) => Some(
                 "the vault is missing or damaged - restore it from git history; `bitfort verify` fails on this state too",
+            ),
+            Self::OldFormat {
+                former_member: true,
+                ..
+            } => Some(
+                "the vault has an older format than one in the history - check with `git log` that your team made the last change to it, then sign it in the newer format with `bitfort rotate`; every member must use bitfort 0.4 or later",
+            ),
+            Self::OldFormat { .. } => Some(
+                "the vault has an older format than one in the history - restore the newer one from git history, then re-sign it with `bitfort rotate`; every member must use bitfort 0.4 or later",
             ),
             Self::Conflicted(_) => Some(
                 "a merge or rebase stopped on the vault - run `bitfort resolve` to merge its two sides",
@@ -3234,6 +3258,9 @@ impl VaultState {
             }
             Self::Unreadable(why) => {
                 json!({ "unlocked": false, "reason": "unreadable", "error": why })
+            }
+            Self::OldFormat { why, .. } => {
+                json!({ "unlocked": false, "reason": "old-format", "error": why })
             }
             Self::Conflicted(why) => {
                 json!({ "unlocked": false, "reason": "conflicted", "error": why })
@@ -3751,13 +3778,83 @@ fn open_vault(
             e => e.into(),
         })?;
     check_drift(&vault, &verified.roster, env, intent)?;
-    check_replay(
-        project,
-        env,
-        project.vault_replaced_by(verified, &vault, key)?,
-        intent,
-    )?;
+    match project.vault_replaced_by(verified, &vault, key) {
+        Ok(replaced) => check_replay(project, env, replaced, intent)?,
+        Err(
+            e @ bitfort_core::Error::OldVaultFormat {
+                former_member: true,
+                ..
+            },
+        ) if intent == Use::Resign => eprintln!(
+            "warning: {e}. Before you commit, check with `git log` that your team made the last \
+             change to the vault: a copy from another branch can hold values that a member here \
+             must not read"
+        ),
+        Err(e @ bitfort_core::Error::OldVaultFormat { .. }) => {
+            return Err(old_format(project, env, &e))
+        }
+        Err(e) => return Err(e.into()),
+    }
     Ok(vault)
+}
+
+/// The refusal for `err`, a conflict with a 0.3 vault on one side. A rebase done again would replay
+/// the commit that holds it again, so only a merge brings in the vault that `rotate` wrote.
+fn old_format_side(
+    project: &bitfort_core::Project,
+    env: &str,
+    err: &bitfort_core::Error,
+) -> anyhow::Error {
+    let again = |abort| {
+        format!(
+            "Stop with `git {abort} --abort`. On the branch that holds the 0.3 vault, run `bitfort \
+             rotate` and commit, then join the branches with `git merge`."
+        )
+    };
+    let way_out = match project.operation_in_progress() {
+        Some(Operation::Merge) => again("merge"),
+        Some(Operation::Rebase) => again("rebase"),
+        None => {
+            "Undo it with `git reset --merge`, and repeat the change with `bitfort` commands on \
+                 this branch."
+                .to_string()
+        }
+    };
+    anyhow!("one side of the '{env}' conflict cannot be merged: {err}.\n{way_out}")
+}
+
+/// The refusal for `err`, a 0.3 vault where the history holds a 0.4 one. For `rotate` too: it
+/// would encrypt the vault again to this roster, which need not be the one it was written for.
+/// Where there is no 0.4 one to restore, `rotate` warns instead, and is the way out.
+fn old_format(
+    project: &bitfort_core::Project,
+    env: &str,
+    err: &bitfort_core::Error,
+) -> anyhow::Error {
+    let path = dotenv::shell_word(project.vault_path(env).as_os_str());
+    let way_out = match (err, path) {
+        (
+            bitfort_core::Error::OldVaultFormat {
+                former_member: true,
+                ..
+            },
+            path,
+        ) => format!(
+            "Check with `git log{}` that your team made the last change to it. Then run `bitfort \
+             rotate` and commit.",
+            path.map(|path| format!(" -- {path}")).unwrap_or_default()
+        ),
+        (bitfort_core::Error::OldVaultFormat { commit, .. }, Some(path)) => format!(
+            "Restore the 0.4 one with `git checkout {} -- {path}`, then run `bitfort rotate`. It \
+             does not hold a value that was set with 0.3 after that commit: set such a value again.",
+            bitfort_core::git::short(commit)
+        ),
+        _ => "Restore the 0.4 one from git history, then run `bitfort rotate`.".to_string(),
+    };
+    anyhow!(
+        "{err}.\nA 0.3 vault does not say which roster it was written for, so it can be a copy from \
+         another branch, and it is refused. {way_out} Every member must use bitfort 0.4 or later."
+    )
 }
 
 /// Apply the replay policy for `intent` to a vault, given what replaced the version it repeats

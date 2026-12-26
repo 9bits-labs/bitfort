@@ -397,10 +397,11 @@ conflicts as text; see §4.5) encrypted to every `enc_pubkey` in the roster of t
 environment. Plaintext payload before encryption is JCS-canonical JSON:
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "project_id": "b3f1c2...",
   "env": "development",
   "roster_version": 7,
+  "roster_digest": "hex(SHA-256(signing bytes of roster v7))",
   "vars": { "DATABASE_URL": "postgres://...", "API_KEY": "..." },
   "written_at": "2026-09-05T00:00:00Z",
   "signature": { "signer": "alice", "sign_pubkey": "ed25519:MCowBQ...", "signature": "base64(...)" }
@@ -416,8 +417,10 @@ cleanly, and `run` would inject its values - `LD_PRELOAD`, `NODE_OPTIONS` - into
 build starts. Sign-then-encrypt closes it, and putting the signature in the payload rather than a
 sibling file means a vault without one is not representable.
 
-- **Signing bytes**: JCS of `{schema_version, project_id, env, roster_version, vars, written_at}`
-  (the object without `signature`), prefixed with the domain tag `"bitfort-vault-v1\n"`.
+- **Signing bytes**: JCS of `{schema_version, project_id, env, roster_version, roster_digest, vars,
+  written_at}` (the object without `signature`), prefixed with the domain tag
+  `"bitfort-vault-v1\n"`. A payload of schema 1 has no `roster_digest`, in the object or in the
+  signing bytes; §4.6 says where one is still read.
 - **Every read verifies**, and refuses: the signature must verify, its `sign_pubkey` must belong
   to a member of the roster the payload was **written for**, and `env` and `project_id` must
   match the environment the file was loaded from. `signature.signer` is a display name outside
@@ -431,6 +434,13 @@ sibling file means a vault without one is not representable.
   `rotate` has to read the file to re-sign it. Staleness is a separate question, answered by the
   drift rules below. A payload naming a version neither file holds is checked against `keys.json`
   and refused on drift.
+- **`roster_digest` must be the digest of that roster.** A version does not name one roster: two
+  branches can each hold a roster v5, one that removed a member and one that did not. With the
+  version alone, anyone who could push could copy the vault of the first branch beside the roster of
+  the second. The signer was in both, and with one number of members in both the audience matched,
+  so the vault opened there, and the next `set` or `rotate` encrypted it to the removed member. A
+  payload naming a version neither file holds has no roster to compare with, and is refused on
+  drift.
 - **Only a member may write one**: encryption requires an identity listed in the roster.
 - **The audience must be the roster.** A vault must carry exactly as many recipient stanzas as
   the roster it was written for has members, or it is refused. A member is authorized to write
@@ -497,7 +507,9 @@ sibling file means a vault without one is not representable.
   first, so that its path holds nothing when the merge leaves the line's copy out, makes the older
   vault written back at the path after the merge one that the rotated vault came before. A version
   is never named as the one to restore when every commit that holds the refused one descends from
-  a commit that holds it: it is older, though it can pass. A `set` never writes the same version
+  a commit that holds it: it is older, though it can pass. Nor is a vault of schema 2 (§4.6) named
+  when it is not one of this environment, or its author is no longer a member; seeing that takes an
+  identity that can open it. A `set` never writes the same version
   twice (each encryption is fresh), so ordinary use never repeats a version; a `git revert` of a
   secret change does, and is refused too, since the commit that put the file back says nothing
   about who chose it. The commit graph decides, not commit dates or first parents, which the
@@ -716,9 +728,10 @@ the usual sense. The v1 stance:
   never become part of the history, so only `resolve` compares their rosters: it would encrypt the
   secrets of that commit to the members of the roster in `keys.json`, one whom that commit removed
   included, and no later check could see it. The other commands do not, or they would refuse the
-  rebase that is the way out. `resolve` merges only when the other side of the vault is in the tree of a commit
-  that git names. `git stash pop`, `git am`, `git cherry-pick --no-commit` and `git checkout --merge`
-  leave a conflict and name none, so nothing shows the roster that side was written for.
+  rebase that is the way out. `resolve` merges only when the other side of the vault is in the tree
+  of a commit that git names. `git stash pop`, `git am`, `git cherry-pick --no-commit` and
+  `git checkout --merge` leave a conflict and name none, so nothing shows the roster that side was
+  written for.
 
   The order is that of the commit graph, never of dates. It is read in each repository whose history
   is full; a shallow one can have cut the first of the two, so it is not judged there, the
@@ -740,6 +753,49 @@ the usual sense. The v1 stance:
 - A future `.gitattributes` entry will mark the vault/roster paths so a custom merge driver can be
   slotted in without changing the format. Not written yet - `init` writes only `.gitignore` - and
   the refusal of `merge` attributes has to admit that driver first.
+
+### 4.6 Format compatibility
+
+Each file carries a `schema_version`. A build refuses a file with a higher one than it knows. A
+change to an on-disk format follows these rules:
+
+1. **A new build reads the previous format**, so a project keeps working after the upgrade.
+2. **The next write saves the new format.** Nothing converts a file without a write.
+3. **Where the previous format is weaker, the new build refuses it once the history holds the new
+   one.** Without this rule, whoever can push could put the previous format back, and the new one
+   would protect nothing.
+4. **The previous build need not read the new format.** It refuses the file by its
+   `schema_version`, or as one with an unknown field (0.3.1 and older). So every member of a team,
+   and every CI job, upgrades together.
+
+**The vault, schema 2 (0.4.0).** Schema 1 has no `roster_digest` (§4.4), so it is weaker, and rule 3
+applies. The history is that of HEAD, as for an older vault put back (§4.4), and in `resolve` that
+of the other side too. A command that opens the vault finds the versions of schema 2 among those its
+identity can open. Only one written for a roster of the verified line, by a member of it, counts:
+anyone who can push can commit another file here, such as the vault of another environment, and it
+would refuse the vault of a team that has not written schema 2 yet. Every command refuses, `rotate`
+too: it would encrypt the vault to a roster that need not be the one the vault was written for. The
+way out is to restore the newer vault from the commit that the message names. A value set with 0.3
+after that commit is not in it.
+
+When every member who wrote a schema 2 vault that the identity can open has left, there is no newer
+vault to restore: a removed member can write one for the roster they were in. Every command refuses
+there too, except `rotate`, which warns and signs the vault. Else that member could refuse the vault
+of the team for good.
+
+`resolve` refuses a side of schema 1 where the history of either side holds schema 2. The member
+aborts the merge, runs `bitfort rotate` on the branch that holds that side, commits, and merges
+again. A rebase replays the commit with schema 1 again, so there too the way out is a merge.
+
+Where this does not protect:
+
+- Before the first write of schema 2 in an environment, a copied vault of schema 1 is accepted, as
+  before. After the upgrade, run `bitfort rotate` in each environment and commit.
+- When every member who wrote a schema 2 vault that the identity can open has left, `rotate` accepts
+  a copied vault of schema 1, with the warning. Check who made the last change to the vault before
+  you commit the result.
+- Outside a repository and in a shallow clone, there is no history to read, and with no identity no
+  version can be opened. A vault of schema 1 is then not refused.
 
 ---
 

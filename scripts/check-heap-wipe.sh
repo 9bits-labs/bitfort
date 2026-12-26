@@ -116,7 +116,7 @@ g add -A
 g commit -qm "an older vault"
 bf set --yes "B=$ours"
 watch "get (older vault)" 0 "" get A
-grep -q '"compared":{' .git/bitfort/history
+grep -q '"opened":{' .git/bitfort/history
 # A staged file that holds a value, so `scan` decrypts, matches, and exits 1.
 printf 'key=%s\n' "$ours" >leak.txt
 g add leak.txt

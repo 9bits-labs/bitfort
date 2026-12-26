@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "project_id": "3e56652ecce0ae4978fdc6881a4df072",
+  "env": "development",
+  "roster_version": 3,
+  "prev_digest": "a3a369a4e359ef3ae646466204e610a4750fd4f013978f203a536752ea233a07",
+  "members": [
+    {
+      "name": "ada",
+      "enc_pubkey": "age1pq1suk9azughg2lyzp3jkhdnmp4h23stlfv57c7f9j0sv4wwzpkyhuylznvfe8rt8mrdtytx27p57dfp6uz5xeu5ce65ghsfgw0cf39umv953xvjwsqckw2v49y0gyvgjgz0jtzvjcaqyr2kcp42j9t2quvp340z89kxnp3wsa0w9a8wvp6zaxz8jrnggp7xa40v0rv6tvuf6tjezdskarx3c2xz7era6fecsljep3m3f4zzuawvxc3u8rh4rfsyjaty0za72u2uz3vuj59fd6jdtv9ufdu5q4ezd3jk9h6d7tuk530pd8atye5s52r78j94dzkdvxhp0xvwu5th2fyx46kc40j9je20xxkz6uk7dam8ngfqdwjs8l5zpp0pwrtjqmkefjj82c0zcuegag3kkdlkkvpphqmx4cj4d89sw0gegup9t5yacu2rs7ugket9zhjngg7etuzmt9fdlcrevyqmq9d45za2tkt6rkmf84y32rsgvzgf5cszurs4ecc2quyknsayjzt3w7tr55yvehxp6lkjuvxvce3xwumw6t9emekjfv5npk0vy85sz5ryjnghwhuwm6n8ymv5xt924p0xfrxylryczqr3jukm9y6fu2g6gvf43p9wdy2vu39ryyljj7fs2prdfkj0tu2f34cfqdl3sflmka59fu69f7cvyt0z2uhuy9fwjn6nxefwmkqr0sgnjzwm9nx4g9rpsys04xekgarn30aulzm22xxax9vy04mszdlu2xv6dfw96rrf6nnfu0sf9aazw8s57y78gkv0vx88773xwh94f2xk3tnvwjmg0xer6hfhrqkj44yqu2vg9gz53xyke9wzutuqyd6caq0qc4nd26xcqj9chv87cfxrc4c8vt80z25863wk8hnppy6djfwsuaqg9wmfyxvez9y43ew23kqjdmusazjej7mnflecfske2fghemyc764xh5u9pkl2fyx74jkjd2cn6zyd2m0qpcv8n8w3q7x6k5q7vc6pqgevadgdza5qgquhdm6hfyf42r5w7gvffxqf3a7hcy3yt9qxn7mrymtpy07t0zxlem426wfsqr7ejeu03hl4w5wuhd365r850f7wv9rd9yxvaj359xv0ctfx42x8xxt5dvksvgn5hc5y7455qe0erpwpd3yhkn6fz56h4umxn0vzzrx9fphtdnmv9vkwpr8vkrjx3wgsk5tf9t54cthkzdutrug8p52xlqewrq87fdkgmlq2nxf2u0q2cfw9eqxql327affelkjgy2rxglr864zpecuh40hjqxuzqdgawp0ds37x93y6jp5kxwcsvfc74z9ca78eh92m0vx3yydhw8t4qrmcxmydad54g7spcnkc9asw43dkfyqmhprmh85p56swujjvqvcxny7h944g20mkvm9w8zvjv98lqrxnk26cw294n9sznshmsmynk57g039a7lz96ulchysusq66efkt5f9ml685yqzsfvqppgavwr9dmtjjq03z2jkqh4nkupq4v6franva8qekrhn0sgf9jl5vcr8463fjyfe4f3hvn348fp3fnr0hj4jlqlmncljhvztjgrmj5jrqa3kp2scrkfwymw5usczk76ur7y9pte5g39lrwqs2vrm2zgva7tkxzcv4xkygvpy3y0cwlxdejms9qst27hfyzxu5wwyvvg83kdtny2hg3h6jc9p73fm9pvgzgmucgj6shxeq54xcstq265msl6yjl9trmxdy3krss3xh5gt0f7fzttrg6224n3a6lrget9l9k3gywnngmhq2zd6wfsqlx4lacfm9x9fjhzfz30xhpl0gvl6rav0fyte33phuuku2mxu3tzfyvz3dah23wspz2pxlvg5ptyjn4yfhc6e4wraspkqrt59a0h9sdu4kvuvyuevcmmjxd56k7m8dgwnnvx0",
+      "sign_pubkey": "ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI=",
+      "role": "maintainer",
+      "added_by": "ada",
+      "added_at": "2026-12-18T04:09:12Z"
+    }
+  ],
+  "signatures": [
+    {
+      "signer": "ada",
+      "sign_pubkey": "ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI=",
+      "signature": "upg7lspfzV+JrtTbzSuvCGYW7IRvKcviAz0xyQFT+r2f6qsG74LxFwJcIhU5RzQGO8gx+R2Jdlk/uqP6TU5MDQ=="
+    }
+  ]
+}

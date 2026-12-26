@@ -457,6 +457,11 @@ re-signs it and prints a warning that names the commit that holds a newer one, s
 to keep that older version on purpose. Check that the vault holds the values you want before you
 run it.
 
+After an upgrade from bitfort 0.3, run `rotate` in each environment and commit. It saves the vault
+in the format of 0.4, which 0.3 cannot open, so upgrade every member and every CI job together. Once
+the history holds the new format, every command refuses a vault in the old one, `rotate` too. When
+only members who have left wrote the new format, `rotate` signs the vault and prints a warning.
+
 ## Environments
 
 ### `bitfort env add <NAME>`

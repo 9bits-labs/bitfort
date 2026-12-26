@@ -140,6 +140,25 @@ checksum comes from the same release as the archive.
 > from `chain.json`, but BitFort cannot see the full history, so it cannot rule out an older
 > roster or an older vault. BitFort reports that, and `verify --strict` fails.
 
+## Upgrade from 0.3 to 0.4
+
+Every member of the team and every CI job must move to 0.4.0 together. The format of `vault.enc`
+changed:
+
+- 0.4.0 reads a vault that 0.3 wrote, so the project keeps working after the upgrade.
+- The next command that writes the vault, such as `bitfort set`, saves the new format.
+- 0.3.1 and older cannot open a vault that 0.4.0 wrote. A job that still installs 0.3 then fails with
+  ``unknown field `roster_digest` ``.
+
+Do the upgrade in this order:
+
+1. Install 0.4.0 on every machine, and set `TAG` to `v0.4.0` in every workflow.
+2. Run `bitfort rotate` in each environment and commit. This saves each vault in the new format. From
+   then on BitFort refuses a vault in the old format there, which can be a copy from another branch.
+
+If BitFort refuses a vault after the upgrade, see
+[The vault has the format of bitfort 0.3](/docs/troubleshooting#the-vault-has-the-format-of-bitfort-03).
+
 ## A job that runs as another user
 
 Git refuses to read a repository that another user owns. If a step runs `bitfort` as another

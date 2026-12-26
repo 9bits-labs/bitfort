@@ -159,6 +159,52 @@ bitfort rotate
 
 `rotate` warns that the vault repeats an older version. Check the values before you commit.
 
+## The vault has the format of bitfort 0.3
+
+Version 0.4.0 changed the format of the vault. It reads a vault that 0.3 wrote, and the next command
+that writes the vault saves the new format. After that is committed, a vault in the 0.3 format is
+refused: it does not say which roster it was written for, so it can be a copy from another branch.
+Version 0.3 cannot read the new format, so upgrade every member and every CI job together. It says
+that the vault has an ``unknown field `roster_digest` ``.
+
+Restore the newer vault with the command that the message gives, sign it again, and commit:
+
+```bash
+git checkout <commit> -- .bitfort/environments/<env>/vault.enc
+bitfort rotate
+```
+
+The restored vault does not hold a value that someone set with 0.3 after that commit. They upgrade
+and run their `bitfort set` command again.
+
+If the message says that a member who has left signed the newer vault, there is none to restore. Run
+`git log -- .bitfort/environments/<env>` and check that your team made the last change to the vault.
+Then run `bitfort rotate` and commit. Do not restore a vault that a member who has left wrote: it
+holds the values of that member. With no identity, as in CI, `bitfort verify` cannot see who wrote
+a vault, and can name the commit of such a one as the newer one.
+
+If `bitfort resolve` gives this message, one of the two branches still has a 0.3 vault. Stop with
+`git merge --abort` or `git rebase --abort`. On the branch with the 0.3 vault, run `bitfort rotate`
+and commit. Then join the branches with `git merge`. If you ran `rotate` on both branches, git also
+reports a conflict in `.bitfort/config.toml`, where only the date of the rotation differs: keep one
+side of it, then run `bitfort resolve`. A rebase does not help: it replays the commit
+with the 0.3 vault again. In a `git cherry-pick` or a `git merge --squash`, undo it with
+`git reset --merge`, then repeat the change with `bitfort` commands on your branch.
+
+## The vault was written for another roster
+
+Two branches can each change the members, and then each has a roster of the same version. The message
+says that `vault.enc` belongs to the roster of the other branch. Someone copied the file from there,
+or replaced `keys.json`.
+
+Find the commit with `git log -- .bitfort/environments/<env>`, and take it out with `git revert`.
+The vault then repeats an older version, so the commands refuse it. Check the values, sign the vault
+again, and commit. Do not restore the vault of the commit you took out:
+
+```bash
+bitfort rotate
+```
+
 ## Rollback protection is not enforced in a shallow clone
 
 In a shallow clone BitFort can verify the roster chain, and it refuses an older roster that the

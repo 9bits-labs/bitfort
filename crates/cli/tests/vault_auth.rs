@@ -1262,55 +1262,6 @@ fn a_vault_of_an_older_roster_does_not_hide_an_older_vault_encrypted_again() {
 }
 
 #[test]
-fn a_vault_of_another_roster_with_the_same_version_is_seen_when_encrypted_again() {
-    // Two branches each sign a roster of the next version, with different numbers of members. The
-    // one of `feature` is committed over the one of `main` and taken out again, and its vault stays
-    // in the history. Its payload names only the version, so encrypted to the members of the kept
-    // roster it reads as current.
-    let f = init_git_project();
-    let dir = f.dir.path();
-    git(dir, &["branch", "-M", "main"]);
-    project_with_bob(&f);
-    git_commit_all(dir, "add bob");
-    git(dir, &["checkout", "-q", "-b", "feature"]);
-    let carol = invite_for(&Identity::generate().unwrap(), "carol");
-    bf(dir, &f.id)
-        .args(["member", "add", &carol])
-        .assert()
-        .success();
-    let feature = project(dir).load_roster(ENV).unwrap();
-    git_commit_all(dir, "add carol");
-    git(dir, &["checkout", "-q", "main"]);
-    bf(dir, &f.id)
-        .args(["member", "rm", "bob", "--yes"])
-        .assert()
-        .success();
-    let main = project(dir).load_roster(ENV).unwrap();
-    assert_eq!(feature.roster_version, main.roster_version);
-    assert_ne!(feature.members.len(), main.members.len());
-    // Other values than on `feature`: the same ones signed in one second are one payload.
-    set_and_commit(dir, &f.id, "API_KEY=main");
-
-    let vars = [("DB_PASSWORD", "leaked")];
-    let (leaked, again) = encrypted_twice([&feature, &main], &f.id, &vars);
-    git(dir, &["checkout", "feature", "--", ".bitfort"]);
-    fs::write(vault_path(dir, ENV), leaked).unwrap();
-    git_commit_all(dir, "the leaked password");
-    git(dir, &["revert", "--no-edit", "HEAD"]);
-    bf(dir, &f.id).arg("rotate").assert().success();
-    set_and_commit(dir, &f.id, "DB_PASSWORD=changed");
-    fs::write(vault_path(dir, ENV), again).unwrap();
-    git_commit_all(dir, "the leaked vault, encrypted again");
-
-    bf(dir, &f.id)
-        .args(["get", "DB_PASSWORD"])
-        .assert()
-        .failure()
-        .stdout(predicate::str::contains("leaked").not())
-        .stderr(predicate::str::contains("encrypted again: commit"));
-}
-
-#[test]
 fn rotate_keeps_an_older_vault_encrypted_again_with_a_warning() {
     let f = init_git_project();
     let dir = f.dir.path();

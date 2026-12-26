@@ -100,6 +100,24 @@ pub enum Error {
     #[error("vault authentication failed: {0}")]
     VaultOrigin(String),
 
+    /// A vault of schema 1, which does not say which roster of its version it was written for, in
+    /// a history that already holds one that does. No build that reads the newer one writes the
+    /// older schema, so this one was written by an older build or copied from another branch.
+    ///
+    /// `former_member` when only members who have left signed such a newer one, so that there is
+    /// none to restore: `commit` names one of those, and `rotate` is the way out.
+    #[error(
+        "the '{env}' vault has the format of bitfort 0.3, but commit {} in this history holds one \
+         in the format of 0.4{}",
+        crate::git::short(commit),
+        if *former_member { ", signed by a member who has left" } else { "" }
+    )]
+    OldVaultFormat {
+        env: String,
+        commit: String,
+        former_member: bool,
+    },
+
     /// A vault decrypted and was signed by a member of the roster it names, but its
     /// ciphertext is addressed to a different number of keys than that roster has members.
     /// Distinct from [`Error::VaultOrigin`] because the author is authentic and the fix is
@@ -158,6 +176,25 @@ pub(crate) fn check_schema(kind: &'static str, found: u32, supported: u32) -> Re
         return Err(Error::UnsupportedSchema(kind, found, supported));
     }
     Ok(())
+}
+
+/// Parse the JSON payload `bytes`, and refuse one whose `schema_version` is newer than
+/// `supported` ([`check_schema`]), also when a field of the newer format does not parse here: up to
+/// 0.3.1 such a file was reported as one with an unknown field, which does not say to upgrade.
+pub(crate) fn from_json<'a, T: serde::Deserialize<'a>>(
+    kind: &'static str,
+    bytes: &'a [u8],
+    supported: u32,
+) -> Result<T> {
+    #[derive(serde::Deserialize)]
+    struct Versioned {
+        schema_version: u32,
+    }
+    let parsed = serde_json::from_slice(bytes);
+    // The version alone parses from every format.
+    let found = serde_json::from_slice::<Versioned>(bytes).map_or(0, |v| v.schema_version);
+    check_schema(kind, found, supported)?;
+    parsed.map_err(Error::serde)
 }
 
 impl Error {

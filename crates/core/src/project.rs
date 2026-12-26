@@ -19,7 +19,7 @@ use crate::history::VaultListing;
 use crate::identity::{DecryptionKey, Identity};
 use crate::lineage::{follows_one_of, Line, Link};
 use crate::roster::Roster;
-use crate::vault::{Vault, VaultFile};
+use crate::vault::{NamedRoster, Vault, VaultFile};
 
 /// Whether Git could serve as the anti-rollback witness for a verification, and with what
 /// ceiling. Verification itself never degrades - the chain is read from the working tree -
@@ -413,6 +413,81 @@ fn vault_bytes(vault: &Vault, roster: &Roster, identity: &Identity) -> Result<St
     vault.encrypt(roster, identity)
 }
 
+/// Who signed a committed vault that names its roster by digest.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Author {
+    /// A member of the roster it names, which is in the verified line, and still a member.
+    Member,
+    /// A member of that roster who has left. One can write a vault for it after the removal too.
+    Former,
+    /// It is not a vault of this environment: that of another one, or of a competing roster,
+    /// committed here, or a forged one.
+    Foreign,
+}
+
+/// The author of each version in `named` ([`crate::history::Payloads::named`]).
+fn authors(
+    verified: &Verified,
+    named: Vec<([u8; 32], NamedRoster)>,
+) -> Result<HashMap<[u8; 32], Author>> {
+    let line = verified
+        .chain
+        .rosters
+        .iter()
+        .chain([&verified.roster])
+        .map(|roster| Ok((roster.digest()?, roster)))
+        .collect::<Result<HashMap<_, _>>>()?;
+    let signed = |roster: &Roster, named: &NamedRoster| {
+        roster.member_by_sign_pubkey(&named.signer).is_some()
+    };
+    Ok(named
+        .into_iter()
+        .map(|(version, named)| {
+            let author = match line.get(&named.digest) {
+                Some(roster) if signed(roster, &named) => {
+                    if signed(&verified.roster, &named) {
+                        Author::Member
+                    } else {
+                        Author::Former
+                    }
+                }
+                _ => Author::Foreign,
+            };
+            (version, author)
+        })
+        .collect())
+}
+
+/// Refuse a vault that does not name its roster by digest when `listing`, the history it is in,
+/// holds one of this environment that does, as `authors` says. A foreign one does not count: it
+/// would refuse the vault of a team that has not written the newer format yet.
+///
+/// When every member who signed such a vault has left, this gives the commit of the newest one
+/// instead. It is not one to restore, and the caller refuses with `rotate` as the way out: else a
+/// removed member could refuse the team's vault for good.
+fn refuse_old_format(
+    env: &str,
+    listing: &VaultListing,
+    authors: &HashMap<[u8; 32], Author>,
+) -> Result<Option<String>> {
+    let newest = |author: Author| {
+        let holds = |held: &git::Held<[u8; 32]>| match held {
+            git::Held::Version(version) => authors.get(version) == Some(&author),
+            _ => false,
+        };
+        let revision = listing.revisions.iter().find(|r| r.held.iter().any(holds));
+        revision.map(|r| r.commit.clone())
+    };
+    match newest(Author::Member) {
+        Some(commit) => Err(Error::OldVaultFormat {
+            env: env.to_string(),
+            commit,
+            former_member: false,
+        }),
+        None => Ok(newest(Author::Former)),
+    }
+}
+
 /// Decrypt and authenticate one index stage. `what` names it in an error ("our side of").
 fn decrypt_stage(
     blob: Vec<u8>,
@@ -510,27 +585,28 @@ fn relativize_under_root(root: &Path, target: &Path) -> Result<String> {
 /// What replaced `version` in the first of `listings` that shows a replacement, each the history
 /// of one of `histories`, in their order. Only the repository that holds the project, the first,
 /// names a version to restore: a commit of another repository cannot be read here, so it is
-/// named as the one that replaced this version.
+/// named as the one that replaced this version. `restorable` is that of [`git::replaced_by`].
 fn first_replacement(
     histories: &[VaultHistory],
     listings: &[&[git::Revision<[u8; 32]>]],
     version: &[u8; 32],
+    restorable: impl Fn(&[u8; 32]) -> bool,
 ) -> Option<git::Replacement> {
     histories
         .iter()
         .zip(listings)
         .enumerate()
         .find_map(|(at, (history, listing))| {
-            git::replaced_by(listing, &history.paths, version).map(
-                |replacement| match replacement {
+            git::replaced_by(listing, &history.paths, version, &restorable).map(|replacement| {
+                match replacement {
                     git::Replacement::Newer(commit) | git::Replacement::Moved { commit, .. }
                         if at > 0 =>
                     {
                         git::Replacement::Replaced(commit)
                     }
                     replacement => replacement,
-                },
-            )
+                }
+            })
         })
 }
 
@@ -1353,8 +1429,12 @@ impl Project {
     /// Versions that hold the same signed payload are one version here. Every holder of a
     /// decryption key can decrypt an older vault and encrypt it again, which makes a file no
     /// commit holds, so the committed files are opened with `key` and compared by what a member
-    /// signed ([`Histories::same_payloads`]). A member who signs older values again wrote a new
-    /// version.
+    /// signed ([`Histories::compare`]). A member who signs older values again wrote a new version.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OldVaultFormat`] when `vault` does not name its roster by digest and one in that
+    /// history does (docs/SPEC.md §4.6).
     pub fn vault_replaced_by(
         &self,
         verified: &Verified,
@@ -1387,38 +1467,52 @@ impl Project {
             .iter()
             .map(|l| &l.revisions[..])
             .collect::<Vec<_>>();
-        let file_replaced = first_replacement(histories, &as_committed, &current.version);
-        let same = histories
-            .iter()
-            .zip(listings)
-            .map(|(history, listing)| {
-                self.histories.same_payloads(
-                    &history.repo,
-                    &history.paths[0],
-                    listing,
-                    current,
-                    key,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if same.iter().all(Vec::is_empty) {
-            return Ok(file_replaced.map(|by| Replay {
+        let mut signed_by = HashMap::new();
+        let mut same = Vec::new();
+        let mut by_former_member = None;
+        for (history, listing) in histories.iter().zip(listings) {
+            let found =
+                self.histories
+                    .compare(&history.repo, &history.paths[0], listing, current, key)?;
+            let authors = authors(verified, found.named)?;
+            if current.named_roster.is_none() {
+                let commit = refuse_old_format(&verified.roster.env, listing, &authors)?;
+                by_former_member = by_former_member.or(commit);
+            }
+            signed_by.extend(authors);
+            same.push(found.same);
+        }
+        // Never name a vault of someone who is no member here as the one to restore.
+        let restorable =
+            |version: &[u8; 32]| matches!(signed_by.get(version), None | Some(Author::Member));
+        let file_replaced =
+            first_replacement(histories, &as_committed, &current.version, restorable);
+        let replay = if same.iter().all(Vec::is_empty) {
+            file_replaced.map(|by| Replay {
                 by,
                 encrypted_again: false,
-            }));
-        }
-        let united: Vec<_> = listings
-            .iter()
-            .zip(&same)
-            .map(|(listing, same)| listing.united(same, &current.version))
-            .collect();
-        let united = united.iter().map(|l| &l[..]).collect::<Vec<_>>();
-        Ok(
-            first_replacement(histories, &united, &current.version).map(|by| Replay {
+            })
+        } else {
+            let united: Vec<_> = listings
+                .iter()
+                .zip(&same)
+                .map(|(listing, same)| listing.united(same, &current.version))
+                .collect();
+            let united = united.iter().map(|l| &l[..]).collect::<Vec<_>>();
+            first_replacement(histories, &united, &current.version, restorable).map(|by| Replay {
                 by,
                 encrypted_again: file_replaced.is_none(),
+            })
+        };
+        // A replay is reported first: both have `rotate` as a way out, and it says more.
+        match (replay, by_former_member) {
+            (None, Some(commit)) => Err(Error::OldVaultFormat {
+                env: verified.roster.env.clone(),
+                commit,
+                former_member: true,
             }),
-        )
+            (replay, _) => Ok(replay),
+        }
     }
 
     /// [`Self::vault_replaced_by`] for the environment's `vault.enc` as it is on disk, with no
@@ -1437,8 +1531,10 @@ impl Project {
         let Some(armored) = self.vault_on_disk(env)? else {
             return Ok(None);
         };
-        let replaced = crate::vault::version(&armored)
-            .and_then(|version| first_replacement(&verified.vault_histories, &listings, &version));
+        let replaced = crate::vault::version(&armored).and_then(|version| {
+            // Who signed a version takes a key to read.
+            first_replacement(&verified.vault_histories, &listings, &version, |_| true)
+        });
         Ok(replaced.map(|by| Replay {
             by,
             encrypted_again: false,
@@ -5109,14 +5205,15 @@ mod tests {
             paths: vec![VAULT_FILE.as_bytes().to_vec()],
         };
         assert_eq!(
-            first_replacement(&[history("own")], &[&listing()], &older),
+            first_replacement(&[history("own")], &[&listing()], &older, |_| true),
             Some(git::Replacement::Newer("b".into()))
         );
         assert_eq!(
             first_replacement(
                 &[history("own"), history("outer")],
                 &[&unchanged, &listing()],
-                &older
+                &older,
+                |_| true
             ),
             Some(git::Replacement::Replaced("b".into()))
         );
@@ -6329,6 +6426,56 @@ mod tests {
         if !writable {
             let err = result.unwrap_err().to_string();
             assert!(err.contains("cannot create"), "{err}");
+        }
+    }
+
+    /// The digest of a real roster is public, so anyone can sign a payload that names one. Only a
+    /// member of the roster it names is its author: not a stranger, nor someone who joined later.
+    #[test]
+    fn the_author_of_a_vault_is_a_member_of_the_roster_it_names() {
+        let [alice, bob, carol, mallory] = std::array::from_fn(|_| Identity::generate().unwrap());
+        let signed = |mut roster: Roster| {
+            roster.sign(&alice, "alice").unwrap();
+            roster
+        };
+        let founder = member(&alice, "alice", Role::Maintainer);
+        let with_bob = vec![founder.clone(), member(&bob, "bob", Role::Member)];
+        let before = signed(Roster::new_v1("proj-1", "development", with_bob));
+        let now = signed(Roster {
+            roster_version: 2,
+            prev_digest: Some(before.digest().unwrap()),
+            members: vec![founder, member(&carol, "carol", Role::Member)],
+            signatures: Vec::new(),
+            ..before.clone()
+        });
+        let (v1, v2) = (before.digest().unwrap(), now.digest().unwrap());
+        let mut chain = Chain::new();
+        chain.append(before).unwrap();
+        let verified = Verified {
+            roster: now,
+            chain,
+            guard: RollbackGuard::NoRepository,
+            anchor_pinned: false,
+            own_vault: None,
+            vault_sides: None,
+            vault_histories: Vec::new(),
+        };
+        let other = "0".repeat(64);
+        for (digest, signer, author) in [
+            (&v1, &alice, Author::Member),
+            (&v2, &carol, Author::Member),
+            (&v1, &bob, Author::Former),
+            (&v2, &bob, Author::Foreign),
+            (&v1, &carol, Author::Foreign),
+            (&v1, &mallory, Author::Foreign),
+            (&other, &alice, Author::Foreign),
+        ] {
+            let named = NamedRoster {
+                digest: digest.clone(),
+                signer: signer.sign_pubkey(),
+            };
+            let found = authors(&verified, vec![([1; 32], named)]).unwrap();
+            assert_eq!(found[&[1; 32]], author);
         }
     }
 

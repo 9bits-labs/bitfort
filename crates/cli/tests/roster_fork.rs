@@ -483,6 +483,62 @@ fn resolve_refuses_the_secrets_of_a_replayed_commit_with_another_roster() {
     }
 }
 
+/// Whoever can push can copy the vault of the removal beside another roster of the same version. No
+/// key is necessary, and git marks no conflict in the roster. The vault opened there, and the next
+/// `set` encrypted it to mallory.
+#[test]
+fn a_vault_copied_beside_another_roster_of_its_version_is_refused() {
+    const VAULT: &str = ".bitfort/environments/development/vault.enc";
+    const COPIED: &str = "written for another roster";
+    let t = team();
+    let dir = t.dir();
+    git(dir, &["branch", "lifted"]);
+    git(dir, &["checkout", "-q", "-b", "removal"]);
+    t.remove_mallory();
+    git(dir, &["checkout", "-q", "main"]);
+    run(dir, &t.dave, &["member", "rm", "bob"]);
+    git_commit_all(dir, "remove bob");
+    let own = head(dir);
+
+    git(dir, &["checkout", "removal", "--", VAULT]);
+    refuses(dir, &t.dave, COPIED);
+    git_commit_all(dir, "copied vault");
+    refuses(dir, &t.dave, COPIED);
+    refuse(dir, &t.dave, COPIED, &[&["set", "X=y"], &["rotate"]]);
+    mallory_reads_no_team_value(dir, &t);
+    // The way out in docs/troubleshooting.mdx.
+    git(dir, &["revert", "--no-edit", "HEAD"]);
+    bf(dir, &t.dave)
+        .args(["get", "API_KEY"])
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("repeats an older version")
+                .and(predicate::str::contains("git checkout").not()),
+        );
+    run(dir, &t.dave, &["rotate"]);
+    git_commit_all(dir, "rotate");
+    reads(dir, &t.dave, "first");
+
+    // On a commit that does not hold the roster of the removal, for a merge to bring in.
+    git(dir, &["checkout", "-q", "lifted"]);
+    git(dir, &["checkout", "removal", "--", VAULT]);
+    git_commit_all(dir, "copied vault");
+    git(dir, &["checkout", "-q", "main"]);
+    git(dir, &["reset", "-q", "--hard", &own]);
+    for command in [
+        &["merge", "lifted"][..],
+        &["merge", "--squash", "lifted"],
+        &["cherry-pick", "lifted"],
+    ] {
+        assert!(!git_try(dir, command), "{command:?}");
+        refuse(dir, &t.dave, COPIED, &[&["resolve"]]);
+        mallory_reads_no_team_value(dir, &t);
+        git(dir, &["reset", "-q", "--merge"]);
+    }
+    reads(dir, &t.dave, "first");
+}
+
 /// A change that is committed and not pushed, when the remote holds another one: refused before
 /// any merge, since the default branch is read too.
 #[test]
@@ -495,6 +551,12 @@ fn a_local_member_change_beside_one_on_the_remote_is_refused() {
     reads(mate.path(), &t.bob, "first");
     git(mate.path(), &["fetch", "-q"]);
     refuses(mate.path(), &t.bob, NO_ORDER);
+    // No merge is open, so no way out of one is given.
+    bf(mate.path(), &t.bob)
+        .args(["get", "API_KEY"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Do not commit").not());
 }
 
 /// A maintainer who expects to be removed could commit the next roster where nobody looks, so that

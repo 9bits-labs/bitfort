@@ -7,7 +7,8 @@ use std::process::Stdio;
 
 use bitfort_core::Identity;
 use common::{
-    bf, git_commit_all, init_git_project, init_project, on_terminal, open_pty, raw_bf, read_until,
+    bf, git_commit_all, init_git_project, init_project, invite_for, json_ok, on_terminal, open_pty,
+    raw_bf, read_until,
 };
 use predicates::prelude::*;
 
@@ -67,6 +68,72 @@ fn a_missing_name_gives_the_nearest_one_and_no_command() {
         .stderr(predicate::str::contains("did you mean").not());
 }
 
+#[test]
+fn an_invite_goes_through_a_pipe() {
+    let f = init_project();
+    let bob = Identity::generate().unwrap();
+    let out = raw_bf(f.dir.path(), &bob)
+        .args(["keygen", "--invite", "--name", "bob"])
+        .output()
+        .unwrap();
+    let invite = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(invite, format!("{}\n", invite_for(&bob, "bob")));
+
+    let (start, end) = invite.split_at(1000);
+    bf(f.dir.path(), &f.id)
+        .args(["member", "add", "-"])
+        .write_stdin(format!("{start}\r\n{end}"))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Added bob as member"));
+    bf(f.dir.path(), &f.id)
+        .args(["member", "add", "-"])
+        .write_stdin(start)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("the invite is not complete"));
+}
+
+#[test]
+fn list_all_shows_a_locked_environment_as_locked() {
+    let f = init_project();
+    let bob = Identity::generate().unwrap();
+    for args in [
+        &["set", "API_KEY=k"][..],
+        &["member", "add", &invite_for(&bob, "bob")],
+        &["env", "add", "production"],
+        &["--env", "production", "set", "API_KEY=p"],
+        &["--env", "production", "set", "ONLY_PROD=p"],
+    ] {
+        bf(f.dir.path(), &f.id).args(args).assert().success();
+    }
+    bf(f.dir.path(), &f.id)
+        .args(["list", "--all"])
+        .assert()
+        .success()
+        .stdout("API_KEY  development,production\nONLY_PROD  production\n");
+    bf(f.dir.path(), &bob)
+        .args(["list", "--all"])
+        .assert()
+        .success()
+        .stdout("API_KEY  development\n")
+        .stderr(predicate::str::contains(
+            "not listed, you are not a member: production",
+        ));
+    let report = json_ok(
+        bf(f.dir.path(), &bob)
+            .args(["--json", "list", "--all"])
+            .assert(),
+    );
+    assert_eq!(report["locked"][0], "production");
+    assert_eq!(report["keys"][0]["key"], "API_KEY");
+    assert_eq!(report["keys"][0]["environments"][0], "development");
+    bf(f.dir.path(), &f.id)
+        .args(["--env", "development", "list", "--all"])
+        .assert()
+        .code(1);
+}
+
 /// Regression: the look of an error followed stdout, so `bitfort get X | cat` gave a plain one on
 /// a terminal.
 #[test]
@@ -123,6 +190,22 @@ fn the_dead_ends_give_a_next_step() {
     cmd.args(["env", "list"]);
     let (_, seen) = on_terminal(cmd);
     assert!(seen.contains("unverified: "), "{seen}");
+}
+
+/// `scan` names such an environment and goes on, and so does the list.
+#[test]
+fn list_all_names_an_environment_with_no_files() {
+    let f = init_project();
+    let config = f.dir.path().join(".bitfort/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let text = text.replace("[\"development\"]", "[\"development\", \"ghost\"]");
+    assert!(text.contains("ghost"), "{text}");
+    std::fs::write(&config, text).unwrap();
+    bf(f.dir.path(), &f.id)
+        .args(["list", "--all"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("it has no files: ghost"));
 }
 
 /// Regression: `keys.json` gives its environment name before any signature is checked, and an

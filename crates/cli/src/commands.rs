@@ -16,14 +16,15 @@ use bitfort_core::project::{
     read_capped, read_capped_text, AgentFile, DotenvFile, HookInstall, MergeBase, Replay,
     VaultConflict, Verified, FILE_LIMIT,
 };
-use bitfort_core::vault::{Drift, VALUE_SIZE_WARN};
+use bitfort_core::resolve::Conflict;
+use bitfort_core::vault::{Drift, Provenance, VALUE_SIZE_WARN};
 use bitfort_core::{
     clock, config, dotenv, keystore, scan, search_path, wordlist, Config, DecryptionKey, Identity,
     Invite, Member, Role, Roster, Vault,
 };
 
 use crate::secret_prompt;
-use crate::ui::{outln, Failure, Level, Ui, WRITE_FAILED};
+use crate::ui::{count, outln, Failure, Level, Ui, WRITE_FAILED};
 
 /// `bitfort init`: a guided setup that creates `.bitfort/`, generates/adopts the
 /// initializer identity, pins the trust anchor, and writes a signed v1 roster + empty
@@ -262,11 +263,20 @@ fn offer_initial_commit(
 
 /// `bitfort keygen`: idempotently ensure a local identity exists and print its public
 /// keys plus a copy/paste invite blob for a maintainer to add (docs/SPEC.md §5.2).
-pub fn keygen(ui: &Ui, name: Option<String>) -> Result<()> {
+pub fn keygen(ui: &Ui, name: Option<String>, invite_only: bool) -> Result<()> {
     let name = resolve_name(name);
     // Refuse here so a rejected name never reaches an invite blob.
     bitfort_core::roster::validate_member_name(&name)?;
     let (identity, created) = acquire_identity()?;
+
+    if invite_only {
+        let invite = Invite::from_identity(&identity, name).encode()?;
+        outln!("{invite}")?;
+        // To stderr, so a pipe gets the invite and nothing else.
+        let sent = format!("{} characters - send them to a maintainer", invite.len());
+        ui.notice(Level::Ok, "invite", &sent);
+        return Ok(());
+    }
 
     let status = if created {
         "generated a new identity (stored in the OS keyring)"
@@ -1244,6 +1254,29 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
     Ok(code)
 }
 
+/// Who signed a vault and when, for a terminal.
+fn signed_by(p: &Provenance) -> String {
+    let signer = bitfort_core::roster::display_name(&p.signer);
+    format!("signed by {signer} · {}", to_the_minute(&p.written_at))
+}
+
+/// An RFC 3339 time in UTC without its seconds, for a terminal: `2026-12-26 19:44 UTC`. The
+/// signer of a vault writes the time and nothing checks it, so any other text is shown as a name
+/// is, with no control character.
+fn to_the_minute(time: &str) -> String {
+    let shape = "0000-00-00T00:00:00Z";
+    let is_time = time.len() == shape.len()
+        && time.bytes().zip(shape.bytes()).all(|(c, s)| match s {
+            b'0' => c.is_ascii_digit(),
+            _ => c == s,
+        });
+    if is_time {
+        format!("{} {} UTC", &time[..10], &time[11..16])
+    } else {
+        bitfort_core::roster::display_name(time)
+    }
+}
+
 /// Whether `BITFORT_ANCHOR` was there to compare the anchor with, for `verify`. A pin that does not
 /// match is a failed verification.
 fn anchor_pin_line(verified: &Verified) -> &'static str {
@@ -1347,6 +1380,94 @@ pub fn list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
             Some(right) => ui.line(&format!("  {}{}{right}", keys[i], pad(keys[i], colw)))?,
             None => ui.line(&format!("  {}", keys[i]))?,
         }
+    }
+    Ok(())
+}
+
+/// `bitfort list --all`: which environment holds which name, never a value (read path). An
+/// environment that this identity is no member of shows as locked, not as empty. Any other
+/// failure stops the command, as it stops `list`. Piped: `NAME  env,env` for each name.
+pub fn list_all(ui: &Ui, start: Option<&Path>) -> Result<()> {
+    let project = discover(start)?;
+    let config = project.load_config()?;
+    let key = load_key()?;
+    let mut holders: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    let mut locked = Vec::new();
+    // Listed in `config.toml` with no file on disk, as `scan` finds one.
+    let mut no_files = Vec::new();
+    for env in config.environments.iter().map(String::as_str) {
+        if !project.environment_exists(env) {
+            no_files.push(env);
+            continue;
+        }
+        let verified = verify_or_refuse(&project, env, "list secrets")?;
+        match open_vault(&project, env, &key, &verified, Use::Read) {
+            Ok(vault) => {
+                for name in vault.vars().keys() {
+                    holders.entry(name.clone()).or_default().push(env);
+                }
+            }
+            Err(e) if matches!(e.downcast_ref(), Some(bitfort_core::Error::NotARecipient)) => {
+                locked.push(env);
+            }
+            Err(e) => return Err(e.context(format!("cannot list '{env}'"))),
+        }
+    }
+
+    if ui.json() {
+        let keys: Vec<_> = holders
+            .iter()
+            .map(|(name, envs)| json!({ "key": name, "environments": envs }))
+            .collect();
+        return ui.emit_json(&json!({
+            "environments": config.environments,
+            "locked": locked,
+            "no_files": no_files,
+            "keys": keys,
+        }));
+    }
+    let not_listed = [
+        ("you are not a member", &locked),
+        ("it has no files", &no_files),
+    ];
+    let not_listed = not_listed.iter().filter(|(_, envs)| !envs.is_empty());
+    if !ui.interactive() {
+        for (name, envs) in &holders {
+            outln!("{name}  {}", envs.join(","))?;
+        }
+        for (why, envs) in not_listed {
+            eprintln!("warning: not listed, {why}: {}", envs.join(", "));
+        }
+        return Ok(());
+    }
+
+    let width = holders.keys().map(String::len).max().unwrap_or(0).max(7) + 3;
+    let title = format!("{}{}", ui.bold("SECRETS"), pad("SECRETS", width));
+    let envs = config.environments.join("   ");
+    ui.line(&format!("  {title}{}", ui.dim(&envs)))?;
+    for (name, envs) in &holders {
+        let mut row = format!("  {name}{}", pad(name, width));
+        for env in &config.environments {
+            let (level, word) = if envs.contains(&env.as_str()) {
+                (Level::Ok, "yes")
+            } else if locked.contains(&env.as_str()) || no_files.contains(&env.as_str()) {
+                (Level::Info, "?")
+            } else {
+                (Level::Info, "-")
+            };
+            row.push_str(&format!(
+                "{}{}",
+                ui.styled(level, word),
+                pad(word, env.len() + 3)
+            ));
+        }
+        ui.line(row.trim_end())?;
+    }
+    if holders.is_empty() {
+        ui.line(&ui.dim("  no secrets"))?;
+    }
+    for (why, envs) in not_listed {
+        ui.hint(&format!("not listed, {why}: {}", envs.join(", ")))?;
     }
     Ok(())
 }
@@ -1853,6 +1974,7 @@ pub fn env_list(ui: &Ui, start: Option<&Path>) -> Result<()> {
 /// the target env, bumps + re-signs the roster, and re-encrypts the vault so the new
 /// member becomes a recipient (docs/SPEC.md §5.2). Write path.
 pub fn member_add(
+    ui: &Ui,
     start: Option<&Path>,
     env: Option<&str>,
     invite_blob: &str,
@@ -1862,7 +1984,26 @@ pub fn member_add(
     let opened = open(start, env)?;
     let (identity, verified) = authorize_maintainer(&opened, "change membership")?;
 
-    let mut invite = Invite::decode(invite_blob)?;
+    // `-` reads it from a pipe. A command line of 2,754 characters is hard to copy whole.
+    let invite_blob = match invite_blob {
+        "-" if ui.stdin_is_terminal() => {
+            return Err(Failure::hinted(
+                "`-` reads the invite from a pipe, and standard input is a terminal",
+                suggested(start, env, "member add - < <FILE>"),
+            ))
+        }
+        "-" => {
+            use std::io::Read as _;
+            let mut blob = String::new();
+            std::io::stdin()
+                .take(FILE_LIMIT)
+                .read_to_string(&mut blob)
+                .context("cannot read the invite from standard input")?;
+            blob
+        }
+        blob => blob.to_string(),
+    };
+    let mut invite = Invite::decode(&invite_blob)?;
     // Untrusted input, pasted from a chat message. Reject malformed key material now, before
     // any file is written, so a bad key cannot leave the roster one version ahead of the vault.
     invite.validate_keys()?;
@@ -2313,12 +2454,12 @@ pub enum Side {
 /// `bitfort resolve`: after a git merge/rebase leaves `vault.enc` conflicted, merge the two
 /// sides against their common ancestor and re-encrypt one clean vault (docs/SPEC.md §4.5).
 /// Disjoint edits merge automatically; a key changed on both sides needs `--ours` or
-/// `--theirs`. Write path.
+/// `--theirs`, or an answer for each such key on a terminal. Write path.
 ///
 /// All three inputs come from git's index, never from the markers in the file - see
 /// [`bitfort_core::Project::load_vault_conflict`] for why. So this command resolves the
 /// conflict *git* has, and refuses when git has none, however the working file looks.
-pub fn resolve(start: Option<&Path>, env: Option<&str>, side: Option<Side>) -> Result<()> {
+pub fn resolve(ui: &Ui, start: Option<&Path>, env: Option<&str>, side: Option<Side>) -> Result<()> {
     let opened = open(start, env)?;
     let (project, env) = (&opened.project, opened.env.as_str());
 
@@ -2392,25 +2533,28 @@ pub fn resolve(start: Option<&Path>, env: Option<&str>, side: Option<Side>) -> R
         ours.vars(),
         theirs.vars(),
     );
-    if !outcome.conflicts.is_empty() {
-        match side {
-            Some(Side::Ours) => {} // `merged` already holds our side for conflicts
-            Some(Side::Theirs) => {
-                for c in &outcome.conflicts {
-                    if let Some(value) = &c.theirs {
-                        outcome.merged.insert(c.key.clone(), value.clone());
-                    } else {
-                        // Their side deleted it, so taking their side removes it.
-                        outcome.merged.remove(&c.key);
-                    }
-                }
+    let settled = match side {
+        Some(side) => vec![side; outcome.conflicts.len()],
+        None if outcome.conflicts.is_empty() => Vec::new(),
+        None if ui.can_prompt() => ask_sides(ui, env, ours, theirs, &outcome.conflicts)?,
+        None => {
+            eprintln!("Both sides changed these keys - re-run with --ours or --theirs:");
+            for c in &outcome.conflicts {
+                eprintln!("  {} ({})", c.key, conflict_shape(c));
             }
-            None => {
-                eprintln!("Both sides changed these keys - re-run with --ours or --theirs:");
-                for c in &outcome.conflicts {
-                    eprintln!("  {} ({})", c.key, conflict_shape(c));
-                }
-                bail!("unresolved conflicting keys in '{env}'");
+            bail!("unresolved conflicting keys in '{env}'");
+        }
+    };
+    // `merged` already holds our side for conflicts.
+    for (c, side) in outcome.conflicts.iter().zip(settled) {
+        match (side, &c.theirs) {
+            (Side::Ours, _) => {}
+            (Side::Theirs, Some(value)) => {
+                outcome.merged.insert(c.key.clone(), value.clone());
+            }
+            // Their side deleted it, so taking their side removes it.
+            (Side::Theirs, None) => {
+                outcome.merged.remove(&c.key);
             }
         }
     }
@@ -2421,12 +2565,50 @@ pub fn resolve(start: Option<&Path>, env: Option<&str>, side: Option<Side>) -> R
     warn_oversized(&vault);
     project.save_vault(env, &vault, &verified.roster, &identity)?;
 
-    outln!(
-        "Resolved '{env}' vault: {} secret(s), {} conflict(s) settled.",
-        vault.vars().len(),
-        outcome.conflicts.len()
+    let (secrets, conflicts) = (vault.vars().len(), outcome.conflicts.len());
+    ui.done(
+        "resolved",
+        &format!(
+            "'{env}' · {} · {} settled",
+            count(secrets, "secret"),
+            count(conflicts, "conflict")
+        ),
+        &format!("Resolved '{env}' vault: {secrets} secret(s), {conflicts} conflict(s) settled."),
     )?;
-    report_merge_effect(ours, &vault)
+    report_merge_effect(ours, &vault)?;
+    if ui.interactive() {
+        if let Some(path) = dotenv::shell_word(typed(project, &project.vault_path(env)).as_os_str())
+        {
+            ui.hint(&format!("to finish the merge, stage it:  git add {path}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Ask which side to keep for each key that both sides changed. The sides were checked before, and
+/// nothing is written until every key has an answer. Names, signers and times only, never a value.
+fn ask_sides(
+    ui: &Ui,
+    env: &str,
+    ours: &Vault,
+    theirs: &Vault,
+    conflicts: &[Conflict],
+) -> Result<Vec<Side>> {
+    let keys = count(conflicts.len(), "key");
+    ui.header(&format!("Both sides changed {keys} in '{env}'"))?;
+    for (label, vault) in [("ours", ours), ("theirs", theirs)] {
+        if let Some(p) = vault.provenance() {
+            ui.field(label, &signed_by(p))?;
+        }
+    }
+    ui.blank()?;
+    conflicts
+        .iter()
+        .map(|c| {
+            let question = format!("{} ({})?", c.key, conflict_shape(c));
+            ui.choose(&question, [("ours", Side::Ours), ("theirs", Side::Theirs)])
+        })
+        .collect()
 }
 
 /// Name every secret the merge added to our side, every one whose value it changed, and every
@@ -3818,7 +4000,7 @@ fn merge_base(base: MergeBase, verified: &Verified, env: &str) -> Result<Option<
 
 /// How a conflicting key differs, for the list a user must choose a side from. Says which
 /// side deleted it, and quotes no value.
-fn conflict_shape(conflict: &bitfort_core::resolve::Conflict) -> &'static str {
+fn conflict_shape(conflict: &Conflict) -> &'static str {
     match (conflict.ours.is_some(), conflict.theirs.is_some()) {
         (false, true) => "deleted here, changed on theirs",
         (true, false) => "changed here, deleted on theirs",
@@ -4460,6 +4642,23 @@ mod tests {
         }
         assert_eq!(nearest("API_KEY", std::iter::empty()), None);
         assert_eq!(nearest(&"A".repeat(5000), keys.into_iter()), None);
+    }
+
+    #[test]
+    fn the_time_on_a_terminal_has_no_seconds() {
+        assert_eq!(
+            to_the_minute("2026-12-26T19:44:07Z"),
+            "2026-12-26 19:44 UTC"
+        );
+        for other in ["2026-12-26T19:44:07+01:00", "soon", ""] {
+            assert_eq!(to_the_minute(other), other);
+        }
+        let hostile = "2026-12-26T\u{1b}[2K\r7Z";
+        assert_eq!(hostile.len(), "2026-12-26T19:44:07Z".len() - 2);
+        for hostile in [hostile, "\u{1b}[2K-12-26T19:44:07Z", "é026-12-26T19:44:07Z"] {
+            let shown = to_the_minute(hostile);
+            assert!(shown.chars().all(|c| !c.is_control()), "{shown:?}");
+        }
     }
 
     /// dotenvx 1.56.0 is the first that runs no command the repository chose: before it, a folder

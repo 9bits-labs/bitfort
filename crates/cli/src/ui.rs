@@ -294,6 +294,22 @@ impl Ui {
         self.emit("")
     }
 
+    /// Report what a write command did: a status line on a terminal, and `piped`, the stable
+    /// sentence a script matches, anywhere else.
+    pub fn done(&self, label: &str, value: &str, piped: &str) -> anyhow::Result<()> {
+        if self.interactive() {
+            self.status(Level::Ok, label, value)
+        } else {
+            outln!("{piped}")
+        }
+    }
+
+    /// A status line on stderr, for a command whose stdout holds only a payload.
+    pub fn notice(&self, level: Level, label: &str, value: &str) {
+        let line = self.for_stderr().render_status(level, label, value);
+        let _ = writeln!(anstream::stderr(), "{line}");
+    }
+
     /// Emit a pre-composed line verbatim, for command-built tables.
     pub fn line(&self, text: &str) -> anyhow::Result<()> {
         self.emit(text)
@@ -403,6 +419,22 @@ impl Ui {
         resolve_prompt(read, &answer, default)
     }
 
+    /// Ask for one of two `options`, until the answer is the word of one or its first letter.
+    /// There is no default. The end of the input is an error, so no choice is made that nobody
+    /// gave. The caller checks [`Ui::can_prompt`].
+    pub fn choose<T: Copy>(&self, question: &str, options: [(&str, T); 2]) -> anyhow::Result<T> {
+        let words = format!("[{}/{}]", options[0].0, options[1].0);
+        loop {
+            let (read, answer) = self.ask(Level::Info, question, &words)?;
+            if read == 0 {
+                anyhow::bail!("no answer, so nothing changed");
+            }
+            if let Some(choice) = chosen(&answer, options) {
+                return Ok(choice);
+            }
+        }
+    }
+
     /// Write `question` and the `answers` it takes to stderr, and read one line. Gives the bytes
     /// read, 0 at the end of the input, and the line.
     fn ask(&self, level: Level, question: &str, answers: &str) -> std::io::Result<(usize, String)> {
@@ -414,6 +446,20 @@ impl Ui {
         let read = std::io::stdin().read_line(&mut answer)?;
         Ok((read, answer))
     }
+}
+
+/// The option that an answer to [`Ui::choose`] picks: its word or the first letter, in any case.
+fn chosen<T: Copy>(answer: &str, options: [(&str, T); 2]) -> Option<T> {
+    let answer = answer.trim().to_ascii_lowercase();
+    options
+        .into_iter()
+        .find(|(word, _)| answer == *word || answer == word[..1])
+        .map(|(_, option)| option)
+}
+
+/// `n` of `noun` in words: `1 secret`, `2 secrets`.
+pub fn count(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
 /// Resolve a text prompt from the bytes read, the raw answer, and the default. Zero bytes
@@ -472,6 +518,19 @@ mod tests {
         json: false,
         quiet: false,
     };
+
+    #[test]
+    fn a_choice_takes_a_word_or_its_first_letter_and_nothing_else() {
+        let pick = |answer| chosen(answer, [("ours", 1), ("theirs", 2)]);
+        for answer in ["o", "O\n", " ours \r\n"] {
+            assert_eq!(pick(answer), Some(1), "{answer:?}");
+        }
+        assert_eq!(pick("t\n"), Some(2));
+        assert_eq!(pick("Theirs"), Some(2));
+        for answer in ["", "\n", "y", "our", "ot"] {
+            assert_eq!(pick(answer), None, "{answer:?}");
+        }
+    }
 
     #[test]
     fn json_mode_disables_every_chrome_layer() {

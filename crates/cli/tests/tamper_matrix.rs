@@ -117,6 +117,7 @@ fn cases(invite: &str) -> Vec<Case> {
         ),
         case("get", RosterAndVault, Refuse, &["get", "API_KEY"]),
         case("list", RosterAndVault, Refuse, &["list"]),
+        case("list", RosterAndVault, Refuse, &["list", "--all"]),
         case("export", RosterAndVault, Refuse, &["export"]),
         // Reads every environment; `base` stages a file so it has something to scan.
         case("scan", RosterAndVault, Refuse, &["scan", "--staged"]),

@@ -127,6 +127,70 @@ fn ctrl_c_puts_the_echo_back() {
     assert!(seen.lines().any(|l| l.trim() == "echo"), "{seen}");
 }
 
+/// One key from each side, which neither flag can give. An answer that is no side is asked again,
+/// and Ctrl-C after the first answer writes nothing.
+#[test]
+fn resolve_asks_for_each_key_that_both_sides_changed() {
+    let conflicted = || {
+        let f = common::init_git_project();
+        let set = |f: &common::Fixture, secret: &str| {
+            bf(f.dir.path(), &f.id)
+                .args(["set", secret])
+                .assert()
+                .success();
+        };
+        common::make_vault_conflict(&f, "BOTH_A=main-value-a", |f| {
+            set(f, "BOTH_A=feature-value-a");
+            set(f, "BOTH_B=feature-value-b");
+        });
+        // The helper edits one key on `main`; the second one goes in before the merge.
+        common::git(f.dir.path(), &["merge", "--abort"]);
+        set(&f, "BOTH_B=main-value-b");
+        common::git_commit_all(f.dir.path(), "second edit");
+        assert!(!common::git_try(f.dir.path(), &["merge", "feature"]));
+        f
+    };
+    let resolve = |f: &common::Fixture, turns: &[(&str, &[u8])]| {
+        let mut cmd = raw_bf(f.dir.path(), &f.id);
+        cmd.arg("resolve");
+        session(cmd, turns)
+    };
+
+    let f = conflicted();
+    let seen = resolve(
+        &f,
+        &[
+            ("BOTH_A (changed on both sides)?", b"x\r"),
+            ("BOTH_A (changed on both sides)?", b"t\r"),
+            ("BOTH_B (changed on both sides)?", b"ours\r"),
+        ],
+    );
+    assert!(seen.contains("signed by "), "{seen}");
+    assert!(seen.contains("2 conflicts settled"), "{seen}");
+    assert!(seen.contains("git add "), "{seen}");
+    assert!(!seen.contains("-value-"), "a value was shown: {seen}");
+    for (key, want) in [
+        ("BOTH_A", "feature-value-a\n"),
+        ("BOTH_B", "main-value-b\n"),
+    ] {
+        assert_eq!(value(f.dir.path(), &f.id, key).as_deref(), Some(want));
+    }
+
+    let f = conflicted();
+    let vault = bitfort_core::Project::discover(f.dir.path())
+        .unwrap()
+        .vault_path("development");
+    let before = std::fs::read(&vault).unwrap();
+    resolve(
+        &f,
+        &[
+            ("BOTH_A (changed on both sides)?", b"t\r"),
+            ("BOTH_B (changed on both sides)?", b"\x03"),
+        ],
+    );
+    assert_eq!(std::fs::read(&vault).unwrap(), before);
+}
+
 /// Regression: the hint left out `--env`, so the command it gave stored a production value in the
 /// default environment, for the members of that one to read.
 #[test]

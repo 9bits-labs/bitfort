@@ -58,6 +58,11 @@ into that version's GitHub release notes.
 - `status` tells you how to get access when you cannot open the vault. It said "all set". `run`,
   `get` and `list` say `you are not a member of 'development', so its vault does not open`, before
   the message that they had.
+- `list --all` shows which environment holds which key.
+- On a terminal, `resolve` asks which side to keep for each key that both sides changed, and shows who
+  signed each side. `--ours` and `--theirs` still take one side for all of them.
+- `keygen --invite` prints only the invite, and `member add -` reads one from a pipe. An invite with
+  line breaks in it is accepted, and one that was cut says that it is not complete.
 - Text that a repository file chooses is printed with no control characters: the names in a
   `keys.json` or a vault that does not verify, and the time in a vault. A control character in the
   project id or the anchor of `config.toml` is an error. Someone who can push could change what the

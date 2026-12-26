@@ -83,6 +83,7 @@ g commit -qm init
 watch "set (stdin)" 0 "$ours" set A
 watch "get" 0 "" get A
 watch "list" 0 "" list
+watch "list --all" 0 "" list --all
 watch "export dotenv" 0 "" export --format dotenv
 watch "export shell" 0 "" export --format shell
 watch "export json" 0 "" export --format json

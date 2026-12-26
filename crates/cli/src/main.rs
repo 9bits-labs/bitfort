@@ -222,6 +222,9 @@ enum Command {
         /// Suggested display name embedded in the invite.
         #[arg(long)]
         name: Option<String>,
+        /// Print only the invite, for a pipe (`bitfort keygen --invite | pbcopy`).
+        #[arg(long)]
+        invite: bool,
     },
     /// Provision an identity for a machine that has no keyring (CI, containers).
     Identity {
@@ -280,8 +283,12 @@ enum Command {
         /// Secret name to remove.
         key: String,
     },
-    /// List secret keys (never values).
-    List,
+    /// List secret names (never values).
+    List {
+        /// Show which environment holds which name, for every environment.
+        #[arg(long)]
+        all: bool,
+    },
     /// Manage environments (each has its own roster and vault).
     Env {
         #[command(subcommand)]
@@ -376,7 +383,7 @@ fn main() -> ExitCode {
         Command::Init { name, no_agents_md } => {
             commands::init(&ui, start.as_deref(), name, !no_agents_md).map(|_| 0)
         }
-        Command::Keygen { name } => commands::keygen(&ui, name).map(|_| 0),
+        Command::Keygen { name, invite } => commands::keygen(&ui, name, invite).map(|_| 0),
         Command::Identity { action } => match action {
             IdentityCommand::New { name, force } => {
                 commands::identity_new(&ui, name, force).map(|_| 0)
@@ -410,7 +417,13 @@ fn main() -> ExitCode {
         Command::Unset { key } => {
             commands::unset(&ui, start.as_deref(), env.as_deref(), &key, yes).map(|_| 0)
         }
-        Command::List => commands::list(&ui, start.as_deref(), env.as_deref()).map(|_| 0),
+        Command::List { all: true } if env.is_some() => Err(anyhow::anyhow!(
+            "`--all` lists every environment; leave out `--env`"
+        )),
+        Command::List { all: true } => commands::list_all(&ui, start.as_deref()).map(|_| 0),
+        Command::List { all: false } => {
+            commands::list(&ui, start.as_deref(), env.as_deref()).map(|_| 0)
+        }
         Command::Env { action } => match action {
             EnvCommand::Add { name } => commands::env_add(start.as_deref(), &name).map(|_| 0),
             EnvCommand::List => commands::env_list(&ui, start.as_deref()).map(|_| 0),
@@ -433,6 +446,7 @@ fn main() -> ExitCode {
                     force,
                 ),
                 (None, Some(invite)) => commands::member_add(
+                    &ui,
                     start.as_deref(),
                     env.as_deref(),
                     &invite,
@@ -454,7 +468,7 @@ fn main() -> ExitCode {
             let side = ours
                 .then_some(commands::Side::Ours)
                 .or(theirs.then_some(commands::Side::Theirs));
-            commands::resolve(start.as_deref(), env.as_deref(), side).map(|_| 0)
+            commands::resolve(&ui, start.as_deref(), env.as_deref(), side).map(|_| 0)
         }
         Command::Scan { .. } => commands::scan(&ui, start.as_deref(), env.as_deref()),
         Command::Hook { action } => match action {

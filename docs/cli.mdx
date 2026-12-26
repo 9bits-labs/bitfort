@@ -75,6 +75,13 @@ maintainer. If you already have an identity, `keygen` keeps it and prints its in
 
 `--name <NAME>` puts a display name in the invite, which the maintainer can change.
 
+An invite has about 2,750 characters. `--invite` prints the invite and nothing else on standard
+output, so you can send it through a pipe and copy all of it:
+
+```bash
+bitfort keygen --invite | pbcopy
+```
+
 ### `bitfort identity new`
 
 Create a new identity and print its two private keys. Use it for a machine that has no keyring,
@@ -177,6 +184,17 @@ Remove a secret and re-encrypt the vault. `unset` asks you to confirm first.
 ### `bitfort list`
 
 Print the key of each secret in the vault. `list` never prints a value.
+
+`--all` shows every environment and which keys each one holds, so you can find a key that is
+missing from one of them. An environment that you are not a member of shows as locked. In a pipe,
+each line holds a key and the environments that have it:
+
+```
+API_KEY  development,production
+```
+
+With `--json`, `list --all` prints `environments`, `locked`, `no_files` (listed in `config.toml`
+with no files) and `keys` (each with `key` and `environments`).
 
 ### `bitfort import <PATH>`
 
@@ -407,6 +425,10 @@ Add the identity in an invite to the roster. `member add` raises the roster vers
 the roster, and re-encrypts the vault so the new member can open it. Only a maintainer can run
 it.
 
+Give `-` instead of the invite to read it from standard input, such as
+`pbpaste | bitfort member add -`. Line breaks in an invite do no harm. When a part of the invite is
+missing, `member add` says that it is not complete.
+
 `--maintainer` makes the new member a maintainer. `--name <NAME>` replaces the display name that
 the invite suggests.
 
@@ -505,8 +527,10 @@ in diffs, use `-diff`:
 .bitfort/environments/*/vault.enc -diff
 ```
 
-When both sides changed the same key, choose one value: `--ours` keeps your value, and `--theirs`
-keeps theirs. `resolve` names every secret the merge adds or removes. It warns when there is no
+When both sides changed the same key, choose one value. In a terminal, `resolve` shows who signed
+each side and when, and asks for each such key. It writes nothing before you answer for every key.
+`--ours` keeps your value for all of them, and `--theirs` keeps theirs. With no terminal, `resolve`
+needs one of the two flags. `resolve` names every secret the merge adds or removes. It warns when there is no
 common ancestor to merge against.
 
 A membership change is not merged. A teammate added or removed a member while you changed the

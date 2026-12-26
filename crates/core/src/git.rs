@@ -606,7 +606,8 @@ pub fn distinct_files(written: Vec<Written>) -> Vec<(Vec<u8>, String)> {
 /// from each of its parents, so git lists that commit however the history is cut into parts,
 /// and `diff-tree` lists the file against each parent. Another listing of the same history can
 /// name another commit that holds a file too, so the set of files is the answer, not which
-/// commit names each.
+/// commit names each. For each file, though, every commit that holds it and has no ancestor that
+/// does is named, for the same reason.
 pub fn written_files(
     repo_dir: &Path,
     tips: &[String],
@@ -839,6 +840,24 @@ pub fn history_of(repo_dir: &Path, tips: &[String]) -> Result<std::collections::
     Ok(String::from_utf8_lossy(&out)
         .lines()
         .map(str::to_string)
+        .collect())
+}
+
+/// A commit and its parents.
+pub type Parents = (String, Vec<String>);
+
+/// Every commit in the history of `tips` with its parents, each commit before its parents whatever
+/// their dates say.
+pub fn ancestry(repo_dir: &Path, tips: &[String]) -> Result<Vec<Parents>> {
+    let mut args = vec!["rev-list", "--topo-order", "--parents"];
+    args.extend(tips.iter().map(String::as_str));
+    let out = git_checked(repo_dir, &args, "git rev-list")?;
+    Ok(String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|line| {
+            let mut ids = line.split(' ').map(str::to_string);
+            Some((ids.next()?, ids.collect()))
+        })
         .collect())
 }
 

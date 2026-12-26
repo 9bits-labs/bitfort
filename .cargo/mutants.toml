@@ -14,6 +14,7 @@ examine_globs = [
   "crates/core/src/config.rs",
   "crates/core/src/git.rs",
   "crates/core/src/history.rs",
+  "crates/core/src/lineage.rs",
   "crates/core/src/search_path.rs",
   "crates/core/src/project.rs",
   "crates/core/src/roster.rs",
@@ -91,8 +92,7 @@ exclude_re = [
   'git\.rs:\d+:\d+: replace \+ with - in path_history$',
   # Compiled only where paths are not bytes, so on no platform that the tests run on.
   'git\.rs:\d+:\d+: replace path_from_bytes -> PathBuf with Default::default\(\)$',
-  # Differs only when no maintainer of the current roster signed it. No command writes such a
-  # roster: a member cannot remove themselves, and none changes a role.
+  # A roster at the highest version found so far gives that version again.
   'project\.rs:\d+:\d+: replace > with >= in Project::rollback_guard$',
   # The hint that names the file as the disk lists it, which needs a disk that opens a file by
   # another name. a_vault_tracked_under_another_case_is_refused catches it on macOS.

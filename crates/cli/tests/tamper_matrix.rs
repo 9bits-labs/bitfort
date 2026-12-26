@@ -327,6 +327,26 @@ fn tampers() -> Vec<Tamper> {
             },
         },
         Tamper {
+            // Every signature is good: a maintainer who was removed can still sign a second roster
+            // from the one before the removal. Only the git history shows which came first.
+            name: "keys.json signed a second time at its version",
+            hits: Roster,
+            apply: |dir, maintainer| {
+                let project = project(dir);
+                let chain = project.load_chain(ENV).unwrap();
+                let mut second = chain.rosters.last().unwrap().amend().unwrap();
+                let current = project.load_roster(ENV).unwrap();
+                second.members.extend_from_slice(&current.members[1..]);
+                let mallory = Identity::generate().unwrap();
+                second
+                    .members
+                    .push(member(&mallory, "mallory", Role::Maintainer));
+                second.sign(maintainer, "alice").unwrap();
+                project.save_roster(ENV, &second).unwrap();
+                write_vault(dir, ENV, &second, maintainer, &[("API_KEY", FORGED)]);
+            },
+        },
+        Tamper {
             name: "chain.json removed",
             hits: Roster,
             apply: |dir, _| fs::remove_file(project(dir).chain_path(ENV)).unwrap(),

@@ -3,7 +3,7 @@
 //! "verify the signed roster before re-encrypting" invariant lives, so no front end
 //! can re-derive it differently.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 use crate::git;
 use crate::history::VaultListing;
 use crate::identity::{DecryptionKey, Identity};
+use crate::lineage::{follows_one_of, Line, Link};
 use crate::roster::Roster;
 use crate::vault::{Vault, VaultFile};
 
@@ -571,14 +572,27 @@ fn signed_name(path: &[u8]) -> Option<(String, &'static str)> {
     Some((env, file))
 }
 
-/// A signed file committed in one of the repositories that [`Project::rollback_guard`] reads,
-/// read once by id.
-struct CommittedFile<'a> {
-    /// The repository that holds it, by its place in the list read.
-    repository: usize,
-    bytes: Vec<u8>,
-    /// Every path it was committed at.
-    paths: Vec<&'a [u8]>,
+/// Where one version of a signed file was committed in a repository.
+#[derive(Default)]
+struct Places<'a> {
+    paths: BTreeSet<&'a [u8]>,
+    commits: BTreeSet<&'a str>,
+}
+
+/// The rosters of one project and environment in the history of a repository.
+struct CommittedRosters<'a> {
+    /// Those that a `keys.json` holds.
+    keys: Vec<Link<'a>>,
+    /// Those that a `chain.json` holds.
+    chained: Vec<Link<'a>>,
+    /// The `vault.enc` path of every folder that held one of `keys`.
+    vaults: BTreeSet<Vec<u8>>,
+}
+
+impl<'a> CommittedRosters<'a> {
+    fn all(&self) -> impl Iterator<Item = &Link<'a>> {
+        self.keys.iter().chain(&self.chained)
+    }
 }
 
 /// The most bytes of a `config.toml` or a `scan-ignore` that bitfort reads. `init` writes a
@@ -1871,38 +1885,95 @@ impl Project {
 
     /// Every committed `config.toml`, and `keys.json` and `chain.json` of every environment, in the
     /// repositories of `tips` (each with the commits its history is read from), from one history
-    /// walk in each, kept for later runs ([`crate::history`]). A pattern that can match any path
+    /// walk in each, kept for later runs ([`crate::history`]). One list for each repository. A pattern that can match any path
     /// lets git skip no commit, so each walk reads all of history, and `status` and `env list`
     /// verify every environment: one walk serves them all.
     fn committed_signed_files(
         &self,
         tips: &[(PathBuf, Vec<String>)],
-    ) -> Result<Vec<(PathBuf, Vec<u8>, String)>> {
+    ) -> Result<Vec<Vec<git::Written>>> {
         // Any name below a `.bitfort`: which of them are the project's files is decided by what
         // the disk folds them to (see [`signed_name`], [`config_name`]), not by a pattern.
         let pattern = format!(":(top,glob,icase)**/{DIR_NAME}/**");
-        let mut files = Vec::new();
-        for (repository, from) in tips {
-            let found = self
-                .histories
-                .signed_files(repository, from, &pattern, |path| {
-                    signed_name(path).is_some() || config_name(path)
-                })?;
-            files.extend(
-                found
-                    .into_iter()
-                    .map(|(path, id)| (repository.clone(), path, id)),
-            );
+        tips.iter()
+            .map(|(repository, from)| {
+                self.histories
+                    .signed_files(repository, from, &pattern, |path| {
+                        signed_name(path).is_some() || config_name(path)
+                    })
+            })
+            .collect()
+    }
+
+    /// The rosters of `env`, of the same project as `current`, that `files`, from
+    /// [`Self::committed_signed_files`], hold in `repository`.
+    fn committed_rosters<'a>(
+        &self,
+        repository: &Path,
+        files: &'a [git::Written],
+        env: &str,
+        current: &Roster,
+    ) -> Result<CommittedRosters<'a>> {
+        let folded_env = fold_name(env);
+        // The files named `file`, by blob id, so each is read once.
+        let committed = |file: &str| {
+            let mut found: BTreeMap<&str, Places> = BTreeMap::new();
+            for (commit, path, id) in files {
+                if signed_name(path).is_some_and(|(env, name)| env == folded_env && name == file) {
+                    let places = found.entry(id).or_default();
+                    places.paths.insert(path);
+                    places.commits.insert(commit);
+                }
+            }
+            let ids: Vec<String> = found.keys().map(|id| id.to_string()).collect();
+            (ids, found.into_values())
+        };
+        let of_this_env = |r: &Roster| r.project_id == current.project_id && r.env == current.env;
+
+        let mut keys = Vec::new();
+        let mut vaults = BTreeSet::new();
+        let (ids, places) = committed(ROSTER_FILE);
+        for (places, bytes) in places.zip(self.histories.blobs(repository, &ids)?) {
+            let Some(roster) = Roster::from_json(&bytes).ok().filter(of_this_env) else {
+                continue;
+            };
+            // `signed_name` found the folders above the file, so its path has a `/`.
+            for path in &places.paths {
+                let folder = path.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
+                vaults.insert([&path[..folder], VAULT_FILE.as_bytes()].concat());
+            }
+            keys.push(Link::new(roster, places.commits)?);
         }
-        Ok(files)
+
+        // Every committed chain is read, not only the one beside each roster: a squash commits
+        // only the last of several rosters as `keys.json`, and can commit the two files apart.
+        let (ids, places) = committed(CHAIN_FILE);
+        let read = self.histories.chain_links(repository, &ids)?;
+        let mut commits: BTreeMap<&String, BTreeSet<&str>> = BTreeMap::new();
+        for (places, chain) in places.zip(&read.chains) {
+            for link in chain {
+                commits.entry(link).or_default().extend(&places.commits);
+            }
+        }
+        let chained = read
+            .rosters
+            .into_iter()
+            .filter(|(_, roster)| of_this_env(roster))
+            .map(|(key, roster)| Link::new(roster, commits.remove(&key).unwrap_or_default()))
+            .collect::<Result<_>>()?;
+        Ok(CommittedRosters {
+            keys,
+            chained,
+            vaults,
+        })
     }
 
     /// The anti-rollback ceiling for this environment, and whether Git could supply one.
     ///
     /// A committed revision counts toward the ceiling only if it parses as a roster for this
     /// project and environment *and* a maintainer of `current` (the roster being verified)
-    /// signed it; and `current` counts as superseded when a committed `chain.json` holds a
-    /// successor of it. The filters are load-bearing:
+    /// signed it; and `current` counts as superseded when a committed `keys.json` or `chain.json`
+    /// holds a successor of it. The filters are load-bearing:
     ///
     /// - Parsing leniently (skip, don't fail) means one committed `{}` cannot wedge every
     ///   write path forever. History is append-only, so a garbage revision never hides a real
@@ -1915,10 +1986,15 @@ impl Project {
     /// - The chain is what keeps every rollback caught. Roster N+1 is signed by a maintainer
     ///   of roster N, but N+1 need not be committed as `keys.json`: a squash merge of several
     ///   membership changes commits only the last, whose signer need not be a maintainer of
-    ///   N. Its predecessors are in the committed `chain.json`, so a committed chain that holds
-    ///   `current` and a next link that a maintainer of `current` signed counts as the version
+    ///   N. Its predecessors are in the committed `chain.json`, so a committed roster that
+    ///   follows `current` and that a maintainer of `current` signed counts as the version
     ///   after `current`. A forged one cannot carry that signature, so the denial of service
     ///   above stays closed.
+    ///
+    /// A maintainer removed in roster N+1 can sign another N+1 from N, which no version tells from
+    /// the team's. In each repository whose history is full, the line of `current` is refused
+    /// unless each roster in it came before every competitor ([`Line::refuse_competitors`]), and
+    /// a roster that follows a competitor that came later does not count toward the ceiling.
     ///
     /// `own` is the state of the repository that holds the project ([`Self::repo_state`]), and
     /// `outers` are the repositories that hold `root` as a submodule
@@ -1933,7 +2009,7 @@ impl Project {
     fn rollback_guard(
         &self,
         env: &str,
-        current: &Roster,
+        (current, chain): (&Roster, &Chain),
         (config, pin): (&Config, Option<&AnchorPin>),
         root: Option<(&Path, &str)>,
         own: &git::RepoState,
@@ -1972,103 +2048,56 @@ impl Project {
             }
         }
         let files = self.committed_signed_files(&repositories)?;
-        let folded_env = fold_name(env);
-        // This environment's committed `file`s, each read once by id from the repository that
-        // holds it.
-        let committed =
-            |file: &str| -> Result<Vec<CommittedFile>> {
-                let mut found = Vec::new();
-                for (at, (repository, _)) in repositories.iter().enumerate() {
-                    let mut paths: BTreeMap<&str, Vec<&[u8]>> = BTreeMap::new();
-                    for (held_in, path, id) in &files {
-                        if held_in == repository
-                            && signed_name(path)
-                                .is_some_and(|(env, name)| env == folded_env && name == file)
-                        {
-                            paths.entry(id).or_default().push(path);
-                        }
-                    }
-                    let ids: Vec<String> = paths.keys().map(|id| id.to_string()).collect();
-                    let blobs = self.histories.blobs(repository, &ids)?;
-                    found.extend(paths.into_values().zip(blobs).map(|(paths, bytes)| {
-                        CommittedFile {
-                            repository: at,
-                            bytes,
-                            paths,
-                        }
-                    }));
-                }
-                Ok(found)
-            };
+        let committed = repositories
+            .iter()
+            .zip(&files)
+            .map(|((repository, _), files)| self.committed_rosters(repository, files, env, current))
+            .collect::<Result<Vec<_>>>()?;
+
+        let line = Line::new(current, chain, &config.trust_anchor_fingerprint)?;
+        // Judged only where the history is full: past a cut, either roster can have come first.
+        let mut later = HashSet::new();
+        for (((repository, tips), head), rosters) in repositories.iter().zip(&heads).zip(&committed)
+        {
+            if head.is_some() {
+                let held: Vec<&Link> = rosters.all().collect();
+                later.extend(line.refuse_competitors(&held, || git::ancestry(repository, tips))?);
+            }
+        }
 
         let authorized: HashSet<String> = current
             .maintainers()
             .map(|m| m.sign_pubkey.clone())
             .collect();
+        let all = || committed.iter().flat_map(CommittedRosters::all);
+        let by_digest: HashMap<&str, &Roster> = all()
+            .map(|link| (link.digest.as_str(), &link.roster))
+            .collect();
         let mut highest = 0u64;
-        // A committed roster newer than `current` that no maintainer of `current` signed.
-        let mut newer_unsigned = false;
-        // In each repository, the `vault.enc` path of every folder that held a roster of this
-        // project and environment.
-        let mut vaults = vec![BTreeSet::new(); repositories.len()];
-        for file in committed(ROSTER_FILE)? {
-            let Ok(roster) = Roster::from_json(&file.bytes) else {
-                continue;
-            };
-            if roster.project_id != current.project_id || roster.env != current.env {
-                continue;
-            }
-            // `signed_name` found the folders above the file, so its path has a `/`.
-            for path in &file.paths {
-                let folder = path.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
-                vaults[file.repository].insert([&path[..folder], VAULT_FILE.as_bytes()].concat());
-            }
+        for link in committed.iter().flat_map(|rosters| &rosters.keys) {
             // One at or below `highest` cannot change the result, so its signature is not
             // checked.
-            if roster.roster_version <= highest {
-                continue;
-            }
-            if roster.is_signed_by_any(&authorized)? {
-                highest = highest.max(roster.roster_version);
-            } else if roster.roster_version > current.roster_version {
-                newer_unsigned = true;
+            if link.roster.roster_version > highest
+                && link.roster.is_signed_by_any(&authorized)?
+                && !follows_one_of(&link.digest, &later, &by_digest)
+            {
+                highest = link.roster.roster_version;
             }
         }
-        // Such a roster decides nothing alone (see the doc comment above). Every committed
-        // chain is read, not only the one beside the newer roster, since a squash can commit
-        // the two files apart, and a successor counts as `current` + 1, whatever number a
-        // longer chain carries.
-        if newer_unsigned && highest <= current.roster_version {
-            let digest = current.digest()?;
-            let superseded = committed(CHAIN_FILE)?.iter().any(|file| {
-                let Ok(chain) = Chain::from_json(&file.bytes) else {
-                    return false;
-                };
-                let (Some(at), Some(next)) = (
-                    chain.roster_at(current.roster_version),
-                    chain.roster_at(current.roster_version + 1),
-                ) else {
-                    return false;
-                };
-                at.digest().is_ok_and(|d| d == digest)
-                    && next
-                        .verify(Some(at), &config.trust_anchor_fingerprint, 0, env)
-                        .is_ok()
-            });
-            if superseded {
-                highest = current.roster_version + 1;
-            }
+        // A successor counts as `current` + 1, whatever number a longer chain carries.
+        if highest <= current.roster_version && all().any(|link| line.is_superseded_by(link)) {
+            highest = current.roster_version + 1;
         }
         // Decided before a cut history is reported, as the ceiling is, so a shallow submodule put
         // in place of the project folder cannot hide what the repository around it shows. A pin
         // that names the project says which one is right, so the history is not asked.
         if !pin.is_some_and(AnchorPin::names_the_project) {
             let current_project = ProjectKey::of(config);
-            for ((repository, _), head) in repositories.iter().zip(&heads) {
+            for (((repository, _), head), files) in repositories.iter().zip(&heads).zip(&files) {
                 if let Some(head) = head {
                     let committed: Vec<(&[u8], &String)> = files
                         .iter()
-                        .filter(|(held_in, path, _)| held_in == repository && config_name(path))
+                        .filter(|(_, path, _)| config_name(path))
                         .map(|(_, path, id)| (path.as_slice(), id))
                         .collect();
                     self.refuse_another_project(&current_project, repository, head, &committed)?;
@@ -2087,7 +2116,7 @@ impl Project {
         let vault_histories = repositories
             .into_iter()
             .zip(heads)
-            .zip(vaults)
+            .zip(committed.into_iter().map(|rosters| rosters.vaults))
             .enumerate()
             .filter_map(|(at, (((repo, _), head), mut found))| {
                 // The others in one order whatever order the walk found them in, which names the
@@ -2679,7 +2708,7 @@ impl Project {
             }
             self.rollback_guard(
                 env,
-                &roster,
+                (&roster, &chain),
                 (&config, pin.as_ref()),
                 root.as_deref().zip(own_vault.as_deref()),
                 &own,

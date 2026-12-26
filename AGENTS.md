@@ -150,9 +150,11 @@ Load-bearing. A change that breaks one is a regression even if tests pass. Detai
 3. **Anti-rollback.** `roster_version` is monotonic and must be `>=` the highest version ever
    committed for that environment's `keys.json` at any path (`git rev-list --full-history` and
    `git diff-tree`, counting only revisions signed by a maintainer of the roster being verified,
-   and counting it superseded when a committed `chain.json` holds a successor of it); reject
-   downgrades.
-   Revocation depends on this. The roster **chain** lives in `chain.json` in the tree, not in
+   and counting it superseded when a committed file holds a successor of it); reject downgrades.
+   Revocation depends on this. A version alone does not decide it: a removed maintainer can sign a
+   second roster from the one before the removal, so each roster in the verified line must come
+   before every competitor in the commit graph (`crates/core/src/lineage.rs`; never by date), and
+   with no order both are refused. The roster **chain** lives in `chain.json` in the tree, not in
    git history, so verification works in a shallow clone and outside a repository; git is the
    anti-rollback witness only, and where it cannot serve as one that must be reported, never
    folded into a zero. The witness `git` comes from an absolute `PATH` entry only

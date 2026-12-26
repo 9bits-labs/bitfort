@@ -4,6 +4,22 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## Unreleased
+
+- A second roster signed from the one before a removal is refused. A maintainer who was removed
+  could still sign one with good signatures, add a key of their own, set their own values, and push
+  it over the team's: `run` and `get` gave their values, `verify --strict` passed, also with
+  `BITFORT_ANCHOR` set, and they could read what the team wrote later. Every command that reads the
+  roster now compares it with every other roster in the Git history that follows the same one, and
+  accepts only the one that was committed first, whatever versions the two lines have reached. After
+  you take the later one out with `git revert`, a maintainer checks the values and runs
+  `bitfort rotate`.
+- When a merge joined two rosters of one version, Git shows no order, and every command refuses
+  both. This includes a merge of two member changes that was settled by keeping one side. Reset the
+  branch to the commit before the merge, and make the other change again. An environment that was
+  deleted and created again under the same name is refused too.
+- A next roster that is only in a committed `chain.json` counts as a newer version.
+
 ## 0.3.1 - 2026-12-25
 
 - Commits with old dates can no longer hide a newer `keys.json` or the first `config.toml` from a

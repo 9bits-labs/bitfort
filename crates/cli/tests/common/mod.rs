@@ -223,6 +223,26 @@ pub fn git_try(dir: &Path, args: &[&str]) -> bool {
     git_command(dir).args(args).status().unwrap().success()
 }
 
+/// A clone of `from`, made with the extra arguments `args`.
+pub fn clone(from: &Path, args: &[&str]) -> TempDir {
+    let to = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", from.display());
+    git(
+        to.path(),
+        &[&["clone", "-q"][..], args, &[&url, "."]].concat(),
+    );
+    to
+}
+
+/// The commit id of HEAD.
+pub fn head(dir: &Path) -> String {
+    let out = git_command(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
 /// The project, through the same API the tool uses, so the on-disk layout is not spelled out
 /// again in each test file.
 pub fn project(dir: &Path) -> Project {

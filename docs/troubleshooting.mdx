@@ -17,10 +17,54 @@ Run `bitfort verify` for the specific reason. The usual causes:
   maintainer signature. Undo the edit and use `bitfort member add`.
 - **A merge combined two roster changes.** `keys.json` holds Git conflict markers. See
   [A membership change met another change](#a-membership-change-met-another-change).
+- **The history holds two rosters of one version.** See
+  [Two rosters have the same version](#two-rosters-have-the-same-version).
 - **The anchor does not match.** Roster version 1 must be signed by the identity pinned in
   `config.toml`. Compare `bitfort anchor` against the value your team published.
 - **`config.toml` names another project.** See
   [Another project is in place of yours](#another-project-is-in-place-of-yours).
+
+## Two rosters have the same version
+
+Each change to the members makes the next roster version. Two maintainers can each sign the same
+next version, and so can a maintainer whom you removed, from the roster before the removal. BitFort
+accepts only the one that was committed first.
+
+**`another roster v5 came first in this history`** means that a later commit put another roster in
+place of the first one. The message names the commit that holds the first one. First check who made
+that commit. If your team did not make it, `git revert` does not help: remove that person's push
+access, reset the branch to the commit before it, force-push, and make your later changes again.
+
+If the named commit is your team's, find the later commit, and check who made it:
+
+```bash
+git log --full-history -- .bitfort/environments/<env>/keys.json
+```
+
+Take it out, then make the restored vault the newest one. A maintainer checks the values before the
+commit:
+
+```bash
+git revert <commit>
+bitfort rotate
+```
+
+To revert a merge commit, add `-m 1`. If an honest maintainer made the change, make it again now, on
+top of the first roster.
+
+**`this history holds two rosters v5, and neither came first`** means that the two are on two
+branches, or that a merge joined them. Git shows no order there, so BitFort refuses both, and
+`git revert` does not help.
+
+- If your change is not on the remote yet, note it, take the remote's branch with
+  `git fetch && git reset --hard @{upstream}`, and make the change again. The reset discards your
+  local commits and changes, so save the ones you want to keep first.
+- If the merge is on the remote, first remove the push access of anyone who should not have it. Then
+  reset the branch to the commit before the merge, force-push it, and make again the changes that
+  came after it. Each clone then takes the new branch with the command above.
+
+An environment that you deleted and created again with the same name has two rosters at version 1.
+Give the new one another name.
 
 ## Another project is in place of yours
 

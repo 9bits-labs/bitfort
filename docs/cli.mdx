@@ -312,12 +312,19 @@ published outside the repository. `verify` checks that:
 - the trust anchor and the project id in `config.toml` are the first ones committed in the Git
   history
 - the trust anchor matches `BITFORT_ANCHOR`, when that variable is set
+- each roster version is the first one committed at that version in the Git history
 - the roster version is not lower than the highest version in the Git history
 
 Every command that reads the roster makes these checks too. The check against the first committed
 anchor stops someone who can push from replacing the whole `.bitfort` folder with a project of
 their own. It needs the full Git history, so a shallow clone does not make it. See
 [Pin the trust anchor](#pin-the-trust-anchor) for a check that works there.
+
+The check for the first roster of each version stops a maintainer who was removed. That person can
+still sign a second roster from the one before the removal, with good signatures. When a merge
+joined two rosters of one version, Git shows no order, and every command refuses both. See
+[Two rosters have the same version](/docs/troubleshooting#two-rosters-have-the-same-version). A
+shallow clone does not make this check.
 
 The last check stops an old roster from coming back, because an old roster can still list a
 member that a maintainer removed. `verify` exits non-zero when a check fails.

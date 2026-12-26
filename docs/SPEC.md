@@ -264,9 +264,13 @@ is a folder of whatever repository the command runs in; one that holds the progr
   default branch, counting only revisions signed by a maintainer of the roster being verified, so
   neither unsigned garbage in history nor a roster that a removed maintainer signs with their old
   key can wedge the project; and the verified roster counts as superseded when any committed
-  `chain.json` holds it with a next link that one of its maintainers signed, because a squash merge
-  can commit several membership changes as one, the last signed by a maintainer the verified roster
-  does not list, and can commit `keys.json` and `chain.json` apart). The history read is that of
+  `keys.json` or `chain.json` holds a next roster that one of its maintainers signed, because a
+  squash merge can commit several membership changes as one, the last signed by a maintainer the
+  verified roster does not list, and can commit `keys.json` and `chain.json` apart; and a next
+  roster that only a `chain.json` at another path holds would otherwise lie there unseen until a
+  removal and then count as the first one, §4.5). Two rosters that follow the same one are the case
+  a version cannot decide: §4.5 says which counts, and a roster that follows one that came later
+  does not raise the ceiling. The history read is that of
   every path that ever held this environment's `keys.json` (each name compared as the disk compares
   it: without case, and on macOS with the folds that reach ASCII, `ſ` for `s`, the Kelvin sign for
   `k`, `ß` for `ss` and the ligatures `ﬀ` to `ﬆ`), in the repository and, for a project inside a
@@ -370,8 +374,9 @@ is a folder of whatever repository the command runs in; one that holds the progr
   checkout can move during the walk; it is read again unless HEAD moved on to a commit whose
   history holds the old one and git lists no commit between them as changing the vault. Every
   commit between them then holds the old HEAD's file, so a listing from the new HEAD differs at
-  most by such commits, which change no answer. A record that does not read back with its SHA-256
-  is ignored, one larger than 16 MiB is not written (anyone who can push can commit files at as
+  most by such commits, which change no answer. The rosters of the committed chains
+  are kept once each, since every chain repeats the ones before it. A record that does not read back
+  with its SHA-256 is ignored, one larger than 16 MiB is not written (anyone who can push can commit files at as
   many paths as they like), and where the git directory cannot be written each run walks, as
   before.
   The git directory is the one place a commit or a push cannot write, and whoever can write it can
@@ -660,13 +665,37 @@ the usual sense. The v1 stance:
   such a side is not safe, since a branch taken after the later change can put the older file
   back and look the same. Restoring the newer version as the message says, then staging and
   committing it, completes the merge correctly.
-- **`roster_version` collisions** (two maintainers both bump v7 -> v8 on separate branches) are a
-  **defined error**, not undefined behavior: `verify` detects two distinct v8 rosters in history
-  and refuses until one maintainer rebases and re-signs the loser as v9. Version is authoritative
-  and must stay unique per environment.
+- **Two rosters that follow the same one: the first one committed counts.** Every maintainer of v7
+  can sign a v8, so two can exist: two maintainers changed the members at the same time, or a
+  maintainer removed in v8 signed another v8 from v7 and committed it over the team's. Every
+  signature in both is good, and neither the keys nor the version say which is the team's: a roster
+  signed for a pull request that was abandoned is another v8 by an honest maintainer, a removed
+  maintainer can leave the others out of theirs, and the line from it can be longer or shorter than
+  the team's. So every path that verifies a roster compares each roster of its line, from v1 to the
+  one in `keys.json`, with every other one in history that a maintainer of the same predecessor
+  signed (at v1, the trust anchor), in any committed `keys.json` or `chain.json` of the environment:
+  - The one in the line came first when each commit that holds the other has an ancestor that holds
+    it. Then the other changes nothing, and no roster that follows it raises the ceiling (§4.3).
+  - The other came first: the line is refused, and the message names the commit that holds the first
+    one. `git revert` of the later one takes it out. Its vault counts as a newer version in the
+    vault's history (§4.4), so the restored vault is refused until `rotate`.
+  - Neither came first, because a merge joined the two lines, or one commit holds both: both are
+    refused. Git cannot tell which side of a merge is the team's, since whoever pushes chooses the
+    order of the parents and the dates, and a revert leaves both in history. The way out of an
+    unpushed change is to take the remote's branch and make the change again. For a pushed merge it
+    is to reset the branch to the commit before the merge and force-push. A removed maintainer who
+    can still push can cause this state, so remove their push access too.
+
+  The order is that of the commit graph, never of dates. It is read in each repository whose history
+  is full; a shallow one can have cut the first of the two, so it is not judged there, the
+  anti-rollback guard reports it, and `--strict` fails. A copy that no maintainer of the predecessor
+  signed counts for neither side, or anyone who can push could commit one early. An environment
+  whose folder was removed and that `env add` made again starts from another v1, and is refused for
+  the same reason: give it another name. Not seen: a history rewritten to leave out the first
+  roster, in a fresh clone (§5.1).
 - **A membership change that meets another change in a merge is redone on a rebase, never
-  merged.** Two rosters at one version leave git conflict markers in `keys.json`, and a signed
-  roster cannot be merged line by line; every command names the file and the way out instead of
+  merged.** Two rosters at one version usually leave git conflict markers in `keys.json`, and a
+  signed roster cannot be merged line by line; every command names the file and the way out instead of
   a parse error. A vault side written for an older roster is the other case (`resolve` refuses
   it): a merge commit keeps that commit as a parent, so a push publishes its vault to every
   member of the roster it was written for, a removed one included. The way out is the same for

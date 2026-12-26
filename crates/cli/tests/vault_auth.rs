@@ -1263,9 +1263,10 @@ fn a_vault_of_an_older_roster_does_not_hide_an_older_vault_encrypted_again() {
 
 #[test]
 fn a_vault_of_another_roster_with_the_same_version_is_seen_when_encrypted_again() {
-    // Two branches each sign a roster of the next version, with different numbers of members. A
-    // merge keeps one of them, and the vault of the other stays in the history. Its payload
-    // names only the version, so encrypted to the members of the kept roster it reads as current.
+    // Two branches each sign a roster of the next version, with different numbers of members. The
+    // one of `feature` is committed over the one of `main` and taken out again, and its vault stays
+    // in the history. Its payload names only the version, so encrypted to the members of the kept
+    // roster it reads as current.
     let f = init_git_project();
     let dir = f.dir.path();
     git(dir, &["branch", "-M", "main"]);
@@ -1292,22 +1293,11 @@ fn a_vault_of_another_roster_with_the_same_version_is_seen_when_encrypted_again(
 
     let vars = [("DB_PASSWORD", "leaked")];
     let (leaked, again) = encrypted_twice([&feature, &main], &f.id, &vars);
-    git(dir, &["checkout", "-q", "feature"]);
+    git(dir, &["checkout", "feature", "--", ".bitfort"]);
     fs::write(vault_path(dir, ENV), leaked).unwrap();
     git_commit_all(dir, "the leaked password");
-    git(dir, &["checkout", "-q", "main"]);
-    git(
-        dir,
-        &[
-            "merge",
-            "-q",
-            "-s",
-            "ours",
-            "feature",
-            "-m",
-            "keep main's roster",
-        ],
-    );
+    git(dir, &["revert", "--no-edit", "HEAD"]);
+    bf(dir, &f.id).arg("rotate").assert().success();
     set_and_commit(dir, &f.id, "DB_PASSWORD=changed");
     fs::write(vault_path(dir, ENV), again).unwrap();
     git_commit_all(dir, "the leaked vault, encrypted again");

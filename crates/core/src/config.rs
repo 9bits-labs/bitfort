@@ -52,6 +52,18 @@ impl Config {
         let config: Config = toml::from_str(s).map_err(|e| Error::Config(e.to_string()))?;
         crate::error::check_schema("config", config.schema_version, SCHEMA_VERSION)?;
         config.check_env_names()?;
+        // Commands print both, and the file is unsigned: an escape sequence would change what the
+        // terminal shows.
+        for (field, value) in [
+            ("project_id", &config.project_id),
+            ("trust_anchor_fingerprint", &config.trust_anchor_fingerprint),
+        ] {
+            if value.contains(char::is_control) {
+                return Err(Error::Config(format!(
+                    "`{field}` holds a control character"
+                )));
+            }
+        }
         Ok(config)
     }
 
@@ -298,6 +310,19 @@ trust_anchor_fingerprint = "bf1:0"
             Config::from_toml(absolute_default),
             Err(Error::Config(_))
         ));
+    }
+
+    #[test]
+    fn from_toml_rejects_a_control_character_in_a_printed_field() {
+        // Regression: `status` and `verify` printed the anchor as the file gives it.
+        for (id, anchor) in [("x\\u001b[2K", "bf1:0"), ("x", "bf1:0\\r\\u001b[2K")] {
+            let text = format!(
+                "schema_version = 1\nproject_id = \"{id}\"\ndefault_env = \"development\"\n\
+                 environments = [\"development\"]\ntrust_anchor_fingerprint = \"{anchor}\"\n"
+            );
+            let err = Config::from_toml(&text).unwrap_err().to_string();
+            assert!(err.contains("holds a control character"), "{err}");
+        }
     }
 
     #[test]

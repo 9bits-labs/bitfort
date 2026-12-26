@@ -55,6 +55,10 @@ into that version's GitHub release notes.
   lines from the history file, and replace the key. `bitfort set KEY < FILE` stores such a value.
 - An empty answer at that prompt changes nothing. It replaced the secret with an empty value.
   `bitfort set KEY=` still stores one. Ctrl-C at the prompt turns the echo of the terminal back on.
+- Text that a repository file chooses is printed with no control characters: the names in a
+  `keys.json` or a vault that does not verify, and the time in a vault. A control character in the
+  project id or the anchor of `config.toml` is an error. Someone who can push could change what the
+  terminal showed for `status`, `verify` and `env list`.
 
 ## 0.3.1 - 2026-12-25
 

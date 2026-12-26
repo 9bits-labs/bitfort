@@ -1828,7 +1828,7 @@ pub fn env_list(ui: &Ui, start: Option<&Path>) -> Result<()> {
                 format!("v{}", v.roster.roster_version),
                 format!("verified · {} member(s)", v.roster.members.len()),
             ),
-            Err(_) => (Level::Fail, "-".to_string(), "unverified".to_string()),
+            Err(e) => (Level::Fail, "-".to_string(), format!("unverified: {e}")),
         };
         ui.line(&format!(
             "  {name}{} {roster_col}{} {} {status}",
@@ -3078,7 +3078,7 @@ impl VaultState {
                         " · signed by {} for roster v{} on {}",
                         bitfort_core::roster::display_name(&p.signer),
                         p.roster_version,
-                        p.written_at
+                        bitfort_core::roster::display_name(&p.written_at)
                     ));
                 }
                 (Level::Ok, msg)

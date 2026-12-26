@@ -27,7 +27,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::chain::Chain;
 use crate::error::{Error, Result};
 use crate::identity::{DecryptionKey, Identity};
-use crate::roster::{Roster, Signature};
+use crate::roster::{display_name, Roster, Signature};
 
 /// Current on-disk payload schema. A payload of version 1, which bitfort wrote before 0.4.0, holds
 /// no `roster_digest`; it is still read, under the rule of docs/SPEC.md §4.6.
@@ -648,7 +648,7 @@ impl Vault {
                      this member was added: restore it from git history, or have a member who \
                      can open it re-encrypt it.",
                     current.roster_version,
-                    crate::roster::display_name(&member.name)
+                    display_name(&member.name)
                 )),
                 _ => e,
             }
@@ -657,13 +657,15 @@ impl Vault {
         if document.env != expected_env {
             return Err(Error::VaultOrigin(format!(
                 "env mismatch: vault says '{}', loaded from '{}'",
-                document.env, expected_env
+                display_name(&document.env),
+                expected_env
             )));
         }
         if document.project_id != current.project_id {
             return Err(Error::VaultOrigin(format!(
                 "project mismatch: vault says '{}', this project is '{}'",
-                document.project_id, current.project_id
+                display_name(&document.project_id),
+                current.project_id
             )));
         }
 
@@ -699,7 +701,7 @@ impl Vault {
             return Err(Error::VaultOrigin(format!(
                 "the '{expected_env}' vault's signature does not verify; its contents were \
                  modified after '{}' signed it",
-                crate::roster::display_name(&member.name)
+                display_name(&member.name)
             )));
         }
         // The audience: the ciphertext must open for that roster and for nobody else. A member

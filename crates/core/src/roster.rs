@@ -342,7 +342,9 @@ impl Roster {
         if self.env != expected_env {
             return Err(Error::Verification(format!(
                 "env mismatch: roster says '{}', loaded from '{}'",
-                self.env, expected_env
+                // Checked before any signature, so anyone who can write the file chose it.
+                display_name(&self.env),
+                expected_env
             )));
         }
 

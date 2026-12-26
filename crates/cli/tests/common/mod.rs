@@ -234,13 +234,16 @@ pub fn clone(from: &Path, args: &[&str]) -> TempDir {
     to
 }
 
+/// What a git command in `dir` prints, without the white space around it.
+pub fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = git_command(dir).args(args).output().unwrap();
+    assert!(out.status.success(), "git {args:?} failed");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
 /// The commit id of HEAD.
 pub fn head(dir: &Path) -> String {
-    let out = git_command(dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .unwrap();
-    String::from_utf8(out.stdout).unwrap().trim().to_string()
+    git_out(dir, &["rev-parse", "HEAD"])
 }
 
 /// The project, through the same API the tool uses, so the on-disk layout is not spelled out

@@ -260,10 +260,11 @@ is a folder of whatever repository the command runs in; one that holds the progr
 - **Anti-rollback (monotonic version).** A validly-signed *old* roster is still a valid roster, so
   signature-checking alone does not stop a revert that silently re-adds a removed member. `verify`
   and every write path therefore also require `roster_version` to be **>= the highest version ever
-  committed for this environment's `keys.json`** (`git rev-list --full-history` over HEAD and the
-  default branch, counting only revisions signed by a maintainer of the roster being verified, so
-  neither unsigned garbage in history nor a roster that a removed maintainer signs with their old
-  key can wedge the project; and the verified roster counts as superseded when any committed
+  committed for this environment's `keys.json`** (`git rev-list --full-history` over HEAD, the
+  default branch and the other side of an open merge, counting only revisions signed by a maintainer
+  of the roster being verified, so neither unsigned garbage in history nor a roster that a removed
+  maintainer signs with their old key can wedge the project; and the verified roster counts as
+  superseded when any committed
   `keys.json` or `chain.json` holds a next roster that one of its maintainers signed, because a
   squash merge can commit several membership changes as one, the last signed by a maintainer the
   verified roster does not list, and can commit `keys.json` and `chain.json` apart; and a next
@@ -332,7 +333,10 @@ is a folder of whatever repository the command runs in; one that holds the progr
   default branch is `origin/HEAD`, else a local `main`, else a local `master`, each read by its
   exact name: git's own lookup also tries a tag of that name, and a pushed tag named
   `refs/remotes/origin/HEAD` stood in for the default branch of a clone whose remote has another
-  name. It is read beside
+  name. While git rebases that branch, the commit it is rebased onto is read in its place, because
+  the branch still names the commits that the rebase replaces. While a merge is open, `MERGE_HEAD`
+  is read too: its commits are in the history as soon as the merge is committed, and before that it
+  can still be aborted. The default branch is read beside
   HEAD so that a branch forked before a member was removed - a pull request checked out to review -
   does not pass with the older roster; other branches are not read, so a newer roster waiting on an
   unmerged branch does not block the default branch for every clone that fetched it. A checked-out
@@ -469,7 +473,8 @@ sibling file means a vault without one is not representable.
     is re-signed at the current version, so an accepted side becomes a vault every later read
     trusts: it is the laundering path around every other refusal, and it is closed. A side
     that repeats an older version (above) is refused too, read against the history of HEAD and
-    of the other commit being merged, `MERGE_HEAD`, `REBASE_HEAD` or `CHERRY_PICK_HEAD`.
+    of the other commit being merged, `MERGE_HEAD`, `REBASE_HEAD` or `CHERRY_PICK_HEAD`,
+    the parent of `REVERT_HEAD`, or those that `git merge --squash` lists in `SQUASH_MSG`.
 - **An older vault under the same roster version** verifies: it is authentic and written for the
   current roster. Git is the witness for it, as it is for `keys.json` (§4.3): a `vault.enc` that
   repeats a version that a later commit in HEAD's history replaced is refused by every read
@@ -705,6 +710,15 @@ the usual sense. The v1 stance:
     unpushed change is to take the remote's branch and make the change again. For a pushed merge it
     is to reset the branch to the commit before the merge and force-push. A removed maintainer who
     can still push can cause this state, so remove their push access too.
+
+  While a merge that would join two such rosters is open, every command refuses already and names the
+  way out below. The commit that a rebase or a cherry-pick replays, and those that a squash joins,
+  never become part of the history, so only `resolve` compares their rosters: it would encrypt the
+  secrets of that commit to the members of the roster in `keys.json`, one whom that commit removed
+  included, and no later check could see it. The other commands do not, or they would refuse the
+  rebase that is the way out. `resolve` merges only when the other side of the vault is in the tree of a commit
+  that git names. `git stash pop`, `git am`, `git cherry-pick --no-commit` and `git checkout --merge`
+  leave a conflict and name none, so nothing shows the roster that side was written for.
 
   The order is that of the commit graph, never of dates. It is read in each repository whose history
   is full; a shallow one can have cut the first of the two, so it is not judged there, the

@@ -1511,6 +1511,53 @@ impl Project {
         Ok(lexical)
     }
 
+    /// Refuse when a commit in `in_progress` was made on another roster that follows the same one
+    /// as a roster in the verified line, and when none of them holds the other side of the vault:
+    /// then nothing shows which roster that side was written for.
+    ///
+    /// [`Self::rollback_guard`] reads what an open merge brings in, for every command. The commit
+    /// that a rebase or a cherry-pick replays, and those that a squash joins, never become part of
+    /// this history, and in a rebase the roster there is meant to be replaced. So only `resolve`
+    /// asks about them: it would encrypt the secrets of that commit to the members of this roster,
+    /// one whom the other roster removed included, and no later check could see that.
+    fn refuse_a_replayed_competitor(
+        &self,
+        env: &str,
+        root: &Path,
+        verified: &Verified,
+        in_progress: &[String],
+    ) -> Result<()> {
+        let known = match &verified.vault_sides {
+            Some([_, theirs]) => git::a_tree_holds(root, in_progress, theirs)?,
+            None => false,
+        };
+        if !known {
+            return Err(Error::UnknownSide {
+                env: env.to_string(),
+            });
+        }
+        let git::RepoState::Full { tips, .. } = self.repo_state()? else {
+            return Ok(());
+        };
+        let mut from = tips.all();
+        if in_progress.iter().all(|commit| from.contains(commit)) {
+            return Ok(());
+        }
+        from.extend_from_slice(in_progress);
+        let files = self.committed_signed_files(&[(root.to_path_buf(), from.clone())])?;
+        let rosters = self.committed_rosters(root, &files[0], env, &verified.roster)?;
+        let config = self.load_config()?;
+        Line::new(
+            &verified.roster,
+            &verified.chain,
+            &config.trust_anchor_fingerprint,
+        )?
+        .refuse_competitors(&rosters.all().collect::<Vec<_>>(), true, || {
+            git::ancestry(root, &from)
+        })?;
+        Ok(())
+    }
+
     /// The three inputs of an in-progress merge of this environment's vault, read from git's
     /// index and authenticated, for the three-way merge `resolve` performs (docs/SPEC.md
     /// §4.5).
@@ -1560,6 +1607,8 @@ impl Project {
             });
         };
 
+        let in_progress = git::in_progress_heads(&root)?;
+        self.refuse_a_replayed_competitor(env, &root, verified, &in_progress)?;
         let base = merge_base(base, key, verified, env, &rel)?;
         let ours = decrypt_stage(ours, "our side of", key, verified, env, &rel)?;
         let theirs = decrypt_stage(theirs, "their side of", key, verified, env, &rel)?;
@@ -1569,7 +1618,6 @@ impl Project {
         // file on disk gets. History is that of HEAD and of the other commit being merged,
         // which holds the change that replaced a side that came from a branch that never saw it.
         let (ours_replaced_by, theirs_replaced_by) = if verified.guard.can_witness_replays() {
-            let in_progress = git::in_progress_heads(&root)?;
             let listings = verified
                 .vault_histories
                 .iter()
@@ -2091,11 +2139,15 @@ impl Project {
         let line = Line::new(current, chain, &config.trust_anchor_fingerprint)?;
         // Judged only where the history is full: past a cut, either roster can have come first.
         let mut later = HashSet::new();
-        for (((repository, tips), head), rosters) in repositories.iter().zip(&heads).zip(&committed)
+        for (at, (((repository, from), head), rosters)) in
+            repositories.iter().zip(&heads).zip(&committed).enumerate()
         {
             if head.is_some() {
                 let held: Vec<&Link> = rosters.all().collect();
-                later.extend(line.refuse_competitors(&held, || git::ancestry(repository, tips))?);
+                let merging = at == 0 && !tips.merging.is_empty();
+                later.extend(
+                    line.refuse_competitors(&held, merging, || git::ancestry(repository, from))?,
+                );
             }
         }
 

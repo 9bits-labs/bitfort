@@ -521,42 +521,29 @@ fn resolve_warns_when_the_branches_share_no_version_of_the_vault() {
     let f = init_git_project();
     common::git(f.dir.path(), &["branch", "-M", "main"]);
 
-    common::git(f.dir.path(), &["checkout", "-q", "-b", "feature"]);
+    // The base commit holds the roster of staging and not its vault.
     bf(f.dir.path(), &f.id)
         .args(["env", "add", "staging"])
         .assert()
         .success();
-    bf(f.dir.path(), &f.id)
-        .args(["--env", "staging", "set", "FEAT=f"])
-        .assert()
-        .success();
-    common::git_commit_all(f.dir.path(), "staging on the branch");
+    let vault = common::vault_path(f.dir.path(), "staging");
+    let empty = fs::read(&vault).unwrap();
+    fs::remove_file(&vault).unwrap();
+    common::git_commit_all(f.dir.path(), "staging with no vault");
 
-    common::git(f.dir.path(), &["checkout", "-q", "main"]);
-    bf(f.dir.path(), &f.id)
-        .args(["env", "add", "staging"])
-        .assert()
-        .success();
-    bf(f.dir.path(), &f.id)
-        .args(["--env", "staging", "set", "MAIN=m"])
-        .assert()
-        .success();
-    common::git_commit_all(f.dir.path(), "staging on main");
+    common::git(f.dir.path(), &["branch", "feature"]);
+    for (branch, set) in [("feature", "FEAT=f"), ("main", "MAIN=m")] {
+        common::git(f.dir.path(), &["checkout", "-q", branch]);
+        fs::write(&vault, &empty).unwrap();
+        bf(f.dir.path(), &f.id)
+            .args(["--env", "staging", "set", set])
+            .assert()
+            .success();
+        common::git_commit_all(f.dir.path(), "a vault for staging");
+    }
     assert!(
         !common::git_try(f.dir.path(), &["merge", "--no-edit", "feature"]),
         "both branches created the staging vault, so it should conflict"
-    );
-
-    // Only the vault is resolvable here; the roster conflicts too, so take main's. A v1
-    // roster has no predecessors, so there is no `chain.json` to settle.
-    common::git(
-        f.dir.path(),
-        &[
-            "checkout",
-            "--ours",
-            "--",
-            ".bitfort/environments/staging/keys.json",
-        ],
     );
 
     bf(f.dir.path(), &f.id)

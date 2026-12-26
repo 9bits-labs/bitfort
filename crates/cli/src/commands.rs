@@ -1142,7 +1142,7 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
                 )?
             }
             // The way out that every other command gives, under this command's `FAILED:`.
-            Err(e @ bitfort_core::Error::Conflicted { .. }) => {
+            Err(e) if is_roster_conflict(e) => {
                 ui.report_as("FAILED:", &roster_conflict(project, env, e));
                 return Ok(code);
             }
@@ -1191,7 +1191,7 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
                 ),
             )?
         }
-        Err(e @ bitfort_core::Error::Conflicted { .. }) => {
+        Err(e) if is_roster_conflict(e) => {
             ui.report(&roster_conflict(project, env, e));
             return Ok(code);
         }
@@ -2291,7 +2291,13 @@ pub fn resolve(start: Option<&Path>, env: Option<&str>, side: Option<Side>) -> R
     let verified = opened.verified("resolve")?;
     let identity = load_identity()?;
 
-    let (base, sides) = match project.load_vault_conflict(env, &identity, &verified)? {
+    let conflict = project
+        .load_vault_conflict(env, &identity, &verified)
+        .map_err(|e| match e {
+            e @ bitfort_core::Error::UnknownSide { .. } => unknown_side(project, env, &e),
+            e => with_way_out(project, env, e),
+        })?;
+    let (base, sides) = match conflict {
         VaultConflict::Sides {
             base,
             ours,
@@ -2470,7 +2476,7 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     );
     let roster_step;
     let next_step = match &roster {
-        Err(e @ bitfort_core::Error::Conflicted { .. }) => {
+        Err(e) if is_roster_conflict(e) => {
             // One line there, as every other next step.
             roster_step = roster_conflict(project, env, e)
                 .to_string()
@@ -3307,11 +3313,7 @@ fn verify_or_refuse(project: &bitfort_core::Project, env: &str, action: &str) ->
             }
             _ => format!("roster verification failed for '{env}'"),
         };
-        let e = match e {
-            e @ bitfort_core::Error::Conflicted { .. } => roster_conflict(project, env, &e),
-            e => e.into(),
-        };
-        e.context(format!("{what}; refusing to {action}"))
+        with_way_out(project, env, e).context(format!("{what}; refusing to {action}"))
     })?;
     if let Some(why) = verified.guard.warning() {
         eprintln!("warning: {why}");
@@ -3487,15 +3489,68 @@ fn rebase_way_out(
     }
 }
 
-/// The refusal for `err`, a roster or chain holding git conflict markers: two membership
-/// changes met, and a signed roster cannot be merged line by line.
+/// Whether `err` is one that [`roster_conflict`] gives the way out of.
+fn is_roster_conflict(err: &bitfort_core::Error) -> bool {
+    use bitfort_core::Error::{CompetingMerge, Conflicted};
+    matches!(err, Conflicted { .. } | CompetingMerge(_))
+}
+
+/// `err` from a check of the roster, with the way out of a [`roster_conflict`].
+fn with_way_out(
+    project: &bitfort_core::Project,
+    env: &str,
+    err: bitfort_core::Error,
+) -> anyhow::Error {
+    if is_roster_conflict(&err) {
+        roster_conflict(project, env, &err)
+    } else {
+        err.into()
+    }
+}
+
+/// The refusal for `err`, a roster or chain holding git conflict markers, or a roster that an open
+/// merge would join to a competing one: two membership changes met, and a signed roster cannot be
+/// merged line by line.
 fn roster_conflict(
     project: &bitfort_core::Project,
     env: &str,
     err: &bitfort_core::Error,
 ) -> anyhow::Error {
-    let why = format!("{err}: two membership changes met, and bitfort cannot merge rosters.");
-    rebase_way_out(project, env, project.operation_in_progress(), &why)
+    let during = project.operation_in_progress();
+    let why = match (err, during) {
+        (bitfort_core::Error::Conflicted { .. }, _) => {
+            format!("{err}: two membership changes met, and bitfort cannot merge rosters.")
+        }
+        (err, Some(_)) => err.to_string(),
+        (err, None) => {
+            return Failure::hinted(
+                format!(
+                    "{err}\nDo not commit this cherry-pick or squash: undo it, and repeat the \
+                     change with `bitfort` commands on this branch."
+                ),
+                "git reset --merge",
+            )
+        }
+    };
+    rebase_way_out(project, env, during, &why)
+}
+
+/// The refusal for `err`, a conflict whose other side is in no commit that git names, as
+/// `git stash pop`, `git am` and `git cherry-pick --no-commit` leave it.
+fn unknown_side(
+    project: &bitfort_core::Project,
+    env: &str,
+    err: &bitfort_core::Error,
+) -> anyhow::Error {
+    let why = format!(
+        "{err}, so bitfort cannot check that its secrets may go to every member of this roster.\n\
+         Take the environment folder from `HEAD`, and repeat your own `bitfort set` or `bitfort \
+         member` changes."
+    );
+    match dotenv::shell_word(typed(project, &project.env_dir(env)).as_os_str()) {
+        Some(dir) => Failure::hinted(why, format!("git checkout HEAD -- {dir}")),
+        None => anyhow!(why),
+    }
 }
 
 /// Refuse `side` of a conflict when `vault` was written for an older roster than `roster`,

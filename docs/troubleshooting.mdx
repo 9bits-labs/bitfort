@@ -56,6 +56,8 @@ top of the first roster.
 branches, or that a merge joined them. Git shows no order there, so BitFort refuses both, and
 `git revert` does not help.
 
+- If a merge is open and not committed, do not commit it. Follow
+  [A membership change met another change](#a-membership-change-met-another-change).
 - If your change is not on the remote yet, note it, take the remote's branch with
   `git fetch && git reset --hard @{upstream}`, and make the change again. The reset discards your
   local commits and changes, so save the ones you want to keep first.
@@ -299,7 +301,10 @@ merge stopped on it. BitFort refuses two cases:
 
 - **Both sides changed the roster.** Git leaves conflict markers in `keys.json`. `verify`,
   `status` and the commands that read or change secrets or members say that two membership
-  changes met, and print the steps below. A signed roster cannot be merged line by line.
+  changes met, and print the steps below. A signed roster cannot be merged line by line. To keep
+  one side of `keys.json` does not help: the commands then say that this history holds two rosters
+  of one version, and `resolve` does not merge the vault, because a member whom the other side
+  removed could then open the other side's secrets.
 - **One side of the vault was written for an older roster.** `resolve` names the side and the
   roster versions, and says whether the commit is yours or the remote's. A vault opens for every
   member of the roster it was written for, a member removed since included. If the commit is
@@ -332,3 +337,15 @@ Do not commit the merge. Do your change again on top of the remote's:
 The rebase replays your commits on top of the remote's, so a commit of yours that was written
 for the old roster does not reach the remote. BitFort prints these steps with the folder of your
 environment.
+
+In a `git cherry-pick` or a `git merge --squash`, undo it with `git reset --merge`, then repeat the
+change with `bitfort` commands on your branch.
+
+**`git does not record which commit the other side of the vault came from`** means that a command
+such as `git stash pop`, `git am` or `git cherry-pick --no-commit` stopped on the vault. BitFort
+cannot see for which members the other side was written, so `resolve` does not merge it. Take the
+environment folder from `HEAD`, then repeat your own `bitfort set` or `bitfort member` commands:
+
+```bash
+git checkout HEAD -- .bitfort/environments/<env>
+```

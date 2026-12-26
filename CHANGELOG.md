@@ -16,9 +16,17 @@ into that version's GitHub release notes.
   `bitfort rotate`.
 - When a merge joined two rosters of one version, Git shows no order, and every command refuses
   both. This includes a merge of two member changes that was settled by keeping one side. Reset the
-  branch to the commit before the merge, and make the other change again. An environment that was
+  branch to the commit before the merge, and make the other change again. While the merge is open,
+  every command refuses already and prints the steps to redo it as a rebase. An environment that was
   deleted and created again under the same name is refused too.
 - A next roster that is only in a committed `chain.json` counts as a newer version.
+- `resolve` refuses when the other side of a merge, squash, rebase or cherry-pick was made on another
+  roster of the same version. When someone settled `keys.json` with one side first, `resolve` merged
+  the vault and encrypted the secrets of both sides to the members of that one, so a member whom the
+  other side removed could read a secret set after the removal. It also refuses when git does not
+  record the commit of the other side, as after `git stash pop`, `git am` or
+  `git cherry-pick --no-commit`: take the vault from `HEAD`, and run your `bitfort set` commands
+  again.
 - A merge can no longer drop the vault changes of one side without a word. With a `binary` or
   `-merge` rule in `.gitattributes`, or `merge.default=binary` in the git config, Git keeps one
   side of `vault.enc` and leaves no conflict markers. `resolve` said that the vault had already been

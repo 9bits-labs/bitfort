@@ -496,8 +496,9 @@ common ancestor to merge against.
 A membership change is not merged. A teammate added or removed a member while you changed the
 same environment: then Git cannot merge the signed roster, or your side of the vault was written
 for the old roster. That old vault opens for every member of the old roster, a removed member
-too. A merge commit keeps your old commit, and a push sends it to the remote. `bitfort` says so
-and gives these steps:
+too. A merge commit keeps your old commit, and a push sends it to the remote. To take one side of
+`keys.json` does not help: while the merge is open, every command refuses, and in a rebase, a
+cherry-pick or a squash merge `resolve` refuses. `bitfort` says so and gives these steps:
 
 1. Stop the merge with `git merge --abort`, then run `git pull --rebase`.
 2. When the rebase stops on `.bitfort/environments/<env>`, take the remote's side with

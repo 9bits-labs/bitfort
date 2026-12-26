@@ -71,6 +71,18 @@ pub enum Error {
     #[error("the '{env}' vault has an open merge, and the file holds only one side of it")]
     OpenMerge { env: String },
 
+    /// A merge, squash, rebase or cherry-pick that git has open brings in another roster that
+    /// follows the same one as this roster, and this one did not come first. Kept apart from
+    /// [`Error::Verification`] because the way out is to undo that command first. A competitor that
+    /// was committed before it shows as that error then.
+    #[error("roster verification failed: {0}")]
+    CompetingMerge(String),
+
+    /// Git names no commit that holds the other side of the conflict in the vault, so the roster it
+    /// was written for cannot be compared with this one.
+    #[error("git does not record which commit the other side of the '{env}' vault came from")]
+    UnknownSide { env: String },
+
     /// Roster failed verification (bad signature chain, downgrade, or env mismatch).
     #[error("roster verification failed: {0}")]
     Verification(String),

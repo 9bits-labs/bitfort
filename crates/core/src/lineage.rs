@@ -88,13 +88,15 @@ impl<'a> Line<'a> {
     /// Refuse when a competitor of a roster in this line, another one that a maintainer of the
     /// roster before it signed, did not come later than it in one repository's history. `links` are
     /// the rosters of that history, and `ancestry` gives its commits, children first. Returns the
-    /// digests of the competitors that came later.
+    /// digests of the competitors that came later. With `merging`, that history holds what an open
+    /// git command brings in, and the refusal is [`Error::CompetingMerge`].
     ///
     /// A copy that nobody signed for its place counts for neither side, or anyone who can push
     /// could commit one early.
     pub fn refuse_competitors(
         &self,
         links: &[&Link],
+        merging: bool,
         ancestry: impl FnOnce() -> Result<Vec<Parents>>,
     ) -> Result<Vec<String>> {
         // The commits that hold each competitor, by its version and digest.
@@ -134,7 +136,7 @@ impl<'a> Line<'a> {
                 .flat_map(|link| link.commits.iter().copied())
                 .collect();
             if !all_after(&ancestry, &theirs, &own) {
-                return Err(self.refusal(version, &ancestry, &own, &theirs));
+                return Err(self.refusal(version, merging, &ancestry, &own, &theirs));
             }
             later.push(digest.clone());
         }
@@ -146,6 +148,7 @@ impl<'a> Line<'a> {
     fn refusal(
         &self,
         version: u64,
+        merging: bool,
         ancestry: &[Parents],
         own: &BTreeSet<&str>,
         theirs: &BTreeSet<&str>,
@@ -157,23 +160,34 @@ impl<'a> Line<'a> {
             oldest.map_or("", |(id, _)| git::short(id))
         };
         let their_first = first(theirs);
-        Error::Verification(if all_after(ancestry, own, theirs) {
-            format!(
-                "another roster v{version} came first in this history: commit {their_first} holds \
-                 it, and this roster v{current} does not follow it. If your team did not make this \
-                 change, take it out with `git revert`, then run `bitfort rotate`."
+        let (what, way_out) = if all_after(ancestry, own, theirs) {
+            (
+                format!(
+                    "another roster v{version} came first in this history: commit {their_first} \
+                     holds it, and this roster v{current} does not follow it."
+                ),
+                "If your team did not make this change, take it out with `git revert`, then run \
+                 `bitfort rotate`.",
             )
         } else {
-            format!(
-                "this history holds two rosters v{version}, and neither came first: commit {} \
-                 holds the one that this roster v{current} follows, and commit {their_first} holds \
-                 the other. Two maintainers changed the members at the same time, or someone added \
-                 a roster of their own. If your change is not on the remote yet, take the remote's \
-                 branch and make the change again. If a merge joined the two, reset the branch to \
-                 the commit before the merge and force-push it. `git revert` does not help here.",
-                first(own)
+            (
+                format!(
+                    "this history holds two rosters v{version}, and neither came first: commit {} \
+                     holds the one that this roster v{current} follows, and commit {their_first} \
+                     holds the other. Two maintainers changed the members at the same time, or \
+                     someone added a roster of their own.",
+                    first(own)
+                ),
+                "If your change is not on the remote yet, take the remote's branch and make the \
+                 change again. If a merge joined the two, reset the branch to the commit before \
+                 the merge and force-push it. `git revert` does not help here.",
             )
-        })
+        };
+        if merging {
+            Error::CompetingMerge(what)
+        } else {
+            Error::Verification(format!("{what} {way_out}"))
+        }
     }
 }
 
@@ -262,6 +276,16 @@ mod tests {
         current: &Roster,
         commits: &[Commit],
     ) -> std::result::Result<Vec<String>, String> {
+        judge_with(f, current, commits, false).map_err(|err| err.to_string())
+    }
+
+    /// The same, in the history that an open merge would leave when `merging`.
+    fn judge_with(
+        f: &Fork,
+        current: &Roster,
+        commits: &[Commit],
+        merging: bool,
+    ) -> Result<Vec<String>> {
         let links: Vec<Link> = commits
             .iter()
             .flat_map(|(id, _, held)| held.iter().map(|r| ((*r).clone(), BTreeSet::from([*id]))))
@@ -276,8 +300,7 @@ mod tests {
             .collect();
         Line::new(current, &f.chain, &f.anchor)
             .unwrap()
-            .refuse_competitors(&links.iter().collect::<Vec<_>>(), || Ok(ancestry))
-            .map_err(|err| err.to_string())
+            .refuse_competitors(&links.iter().collect::<Vec<_>>(), merging, || Ok(ancestry))
     }
 
     #[test]
@@ -324,6 +347,25 @@ mod tests {
             err.contains("commit b holds the one") && err.contains("commit c holds the other"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_refusal_before_the_merge_commit_does_not_name_the_ways_out_after_it() {
+        let f = fork();
+        let later: [Commit; 2] = [("b", &["a"], &[&f.mallorys]), ("a", &[], &[&f.team])];
+        let together: [Commit; 1] = [("a", &[], &[&f.team, &f.mallorys])];
+        for (commits, why) in [
+            (&later[..], "came first"),
+            (&together, "neither came first"),
+        ] {
+            match judge_with(&f, &f.mallorys, commits, true) {
+                Err(Error::CompetingMerge(what)) => {
+                    assert!(what.contains(why) && !what.contains("revert"), "{what}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(judge_with(&f, &f.team, &later, true).unwrap().len(), 1);
     }
 
     #[test]

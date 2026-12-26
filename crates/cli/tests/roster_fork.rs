@@ -138,8 +138,12 @@ fn refuse(dir: &Path, id: &Identity, why: &str, commands: &[&[&str]]) {
             .args(*args)
             .assert()
             .failure()
-            .stdout(predicate::str::contains("evil").not())
-            .stderr(predicate::str::contains(why));
+            .stdout(predicate::str::contains("mallorys-value").not())
+            // It merges no roster, so no refusal of one names it as the way out.
+            .stderr(
+                predicate::str::contains(why)
+                    .and(predicate::str::contains("`bitfort resolve`").not()),
+            );
     }
 }
 
@@ -166,12 +170,12 @@ fn a_fork_of_a_removed_maintainer_is_refused_at_every_version() {
     let eve = Identity::generate().unwrap();
     let same = copy(base.path());
     add_maintainer(same.path(), &t.mallory, &eve, "eve");
-    set(same.path(), &t.mallory, "evil");
+    set(same.path(), &t.mallory, "mallorys-value");
     let higher = copy(same.path());
     add_someone(higher.path(), &t.mallory, "x");
     let without_alice = copy(base.path());
     run(without_alice.path(), &t.mallory, &["member", "rm", "alice"]);
-    set(without_alice.path(), &t.mallory, "evil");
+    set(without_alice.path(), &t.mallory, "mallorys-value");
 
     let forks = [&same, &higher, &without_alice];
     for fork in forks {
@@ -241,7 +245,7 @@ fn a_fork_from_version_1_by_the_removed_founder_is_refused() {
 
     add(start.path(), &mallory, &bob, "bob");
     add(start.path(), &mallory, &eve, "eve");
-    set(start.path(), &mallory, "evil");
+    set(start.path(), &mallory, "mallorys-value");
     put(start.path(), dir);
     git_commit_all(dir, "routine update");
     refuses(clone(dir, &[]).path(), &bob, LATER);
@@ -292,7 +296,7 @@ fn rosters_that_a_merge_joined_are_refused_until_the_merge_is_gone() {
     let t = team();
     let fork = copy(t.dir());
     run(fork.path(), &t.mallory, &["member", "rm", "alice"]);
-    set(fork.path(), &t.mallory, "evil");
+    set(fork.path(), &t.mallory, "mallorys-value");
     let before = head(t.dir());
     t.remove_mallory();
     let removal = head(t.dir());
@@ -347,6 +351,136 @@ fn an_honest_merge_that_kept_one_of_two_member_changes_is_refused() {
     let list = bf(dir, &t.dave).args(["member", "list"]).assert().success();
     let list = String::from_utf8_lossy(&list.get_output().stdout).into_owned();
     assert!(!list.contains("mallory"), "{list}");
+}
+
+/// Start `git <args>`, which stops on the environment, and leave our `keys.json` there with no
+/// markers: git leaves it so itself where it merges no file as text, and else someone takes it.
+fn stop_with_our_roster(dir: &Path, binary: bool, args: &[&str]) {
+    let driver = if binary {
+        "merge.default=binary"
+    } else {
+        "merge.default=text"
+    };
+    assert!(!git_try(dir, &[&["-c", driver][..], args].concat()));
+    if !binary {
+        let [keys, chain] =
+            ["keys", "chain"].map(|f| format!(".bitfort/environments/development/{f}.json"));
+        git(dir, &["checkout", "-q", "--ours", "--", &keys, &chain]);
+    }
+}
+
+/// The vault on disk does not give mallory the value that was set after the removal.
+fn mallory_reads_no_team_value(dir: &Path, t: &Team) {
+    bf(copy(dir).path(), &t.mallory)
+        .args(["get", "API_KEY"])
+        .assert()
+        .stdout(predicate::str::contains("team").not());
+}
+
+/// Before the merge is committed it can still be aborted. `resolve` said that it had merged the
+/// vault, and encrypted the value set after the removal to mallory.
+#[test]
+fn an_open_merge_of_two_member_changes_is_refused_before_the_commit() {
+    for (binary, origin_head) in [(true, true), (false, false)] {
+        let t = team();
+        let mate = clone(t.dir(), &[]);
+        let dir = mate.path();
+        if !origin_head {
+            // As in a repository that `git init` made. The local `main` is the default branch then,
+            // and in the rebase it still names the commit that the rebase replaces.
+            git(dir, &["remote", "set-head", "origin", "-d"]);
+            git(dir, &["config", "remote.origin.followRemoteHEAD", "never"]);
+        }
+        t.remove_mallory();
+        run(dir, &t.dave, &["member", "rm", "bob"]);
+        git_commit_all(dir, "remove bob");
+
+        stop_with_our_roster(dir, binary, &["pull", "-q", "--no-rebase"]);
+        for why in [NO_ORDER, "git merge --abort && git pull --rebase"] {
+            refuses(dir, &t.dave, why);
+            refuse(
+                dir,
+                &t.dave,
+                why,
+                &[&["resolve"], &["set", "X=y"], &["rotate"]],
+            );
+        }
+        mallory_reads_no_team_value(dir, &t);
+
+        git(dir, &["merge", "--abort"]);
+        assert!(!git_try(dir, &["pull", "-q", "--rebase"]));
+        git(dir, &["checkout", "HEAD", "--", ".bitfort"]);
+        run(dir, &t.dave, &["member", "rm", "bob"]);
+        git(dir, &["add", ".bitfort"]);
+        git(dir, &["-c", "core.editor=true", "rebase", "--continue"]);
+        reads(dir, &t.dave, "team");
+        mallory_reads_no_team_value(dir, &t);
+    }
+}
+
+/// The commit that git replays or squashes never becomes part of the history, so no check after
+/// `resolve` can see that its secrets went to a member whom its roster removed. Some commands
+/// leave no record of that commit.
+#[test]
+fn resolve_refuses_the_secrets_of_a_replayed_commit_with_another_roster() {
+    let t = team();
+    let dir = t.dir();
+    git(dir, &["checkout", "-q", "-b", "removal"]);
+    t.remove_mallory();
+    git(dir, &["checkout", "-q", "main"]);
+    run(dir, &t.dave, &["member", "rm", "bob"]);
+    git_commit_all(dir, "remove bob");
+
+    // Git copies the message of a squashed commit byte by byte into the list that names it.
+    let raw = dir.join(".git/raw");
+    let tree = git_out(dir, &["rev-parse", "removal^{tree}"]);
+    let parent = git_out(dir, &["rev-parse", "removal"]);
+    let who = "t <t@example.invalid> 1700000000 +0000";
+    let head = format!("tree {tree}\nparent {parent}\nauthor {who}\ncommitter {who}\n\n");
+    fs::write(&raw, [head.as_bytes(), b"caf\xe9\n"].concat()).unwrap();
+    let raw = git_out(dir, &["hash-object", "-t", "commit", "-w", ".git/raw"]);
+
+    let unknown = "git does not record which commit";
+    let no_commit = ["cherry-pick", "--no-commit", "removal"];
+    let commands: [(&str, &[&str], [&str; 2]); 5] = [
+        (
+            "main",
+            &["cherry-pick", "removal"],
+            [NO_ORDER, "git reset --merge"],
+        ),
+        (
+            "main",
+            &["merge", "--squash", "removal"],
+            [NO_ORDER, "git reset --merge"],
+        ),
+        (
+            "main",
+            &["merge", "--squash", &raw],
+            [NO_ORDER, "git reset --merge"],
+        ),
+        ("main", &no_commit, [unknown, "git checkout HEAD -- "]),
+        (
+            "removal",
+            &["rebase", "main"],
+            [NO_ORDER, "git checkout HEAD -- "],
+        ),
+    ];
+    for (branch, command, whys) in commands {
+        for binary in [true, false] {
+            git(dir, &["checkout", "-q", branch]);
+            stop_with_our_roster(dir, binary, command);
+            for why in whys {
+                refuse(dir, &t.dave, why, &[&["resolve"]]);
+            }
+            mallory_reads_no_team_value(dir, &t);
+            if command[0] == "rebase" {
+                git(dir, &["rebase", "--abort"]);
+            } else {
+                git(dir, &["reset", "-q", "--merge"]);
+                reads(dir, &t.dave, "first");
+            }
+        }
+    }
 }
 
 /// A change that is committed and not pushed, when the remote holds another one: refused before

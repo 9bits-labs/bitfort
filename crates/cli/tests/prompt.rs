@@ -138,7 +138,12 @@ fn init_leads_from_the_import_to_the_next_steps() {
         common::git(dir.path(), &["init", "-q"]);
         std::fs::write(dir.path().join(".env"), "A=1\nB=2\n").unwrap();
         let mut cmd = raw_bf(dir.path(), &Identity::generate().unwrap());
-        cmd.arg("init");
+        // The commit that `init` makes needs a git identity, and a CI runner has none.
+        cmd.arg("init")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@e.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@e.com");
         let seen = session(
             cmd,
             &[

@@ -19,6 +19,16 @@ into that version's GitHub release notes.
   branch to the commit before the merge, and make the other change again. An environment that was
   deleted and created again under the same name is refused too.
 - A next roster that is only in a committed `chain.json` counts as a newer version.
+- A merge can no longer drop the vault changes of one side without a word. With a `binary` or
+  `-merge` rule in `.gitattributes`, or `merge.default=binary` in the git config, Git keeps one
+  side of `vault.enc` and leaves no conflict markers. `resolve` said that the vault had already been
+  resolved, and after the commit a rotated secret had its old value again, a removed one was back,
+  and `verify --strict` passed. `resolve` now merges such a vault, and commands that read it refuse
+  it until then. Every command also refuses a `merge` rule on `keys.json`, `chain.json` or
+  `vault.enc`. If your project has one, remove it, or use `-diff` to hide the diff only, and check
+  the values: a merge that was already committed is not found.
+- The refusal of a Git attributes rule on the signed files says so, also for `filter`, `ident` and
+  `working-tree-encoding`. It said that the roster verification failed.
 
 ## 0.3.1 - 2026-12-25
 

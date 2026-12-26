@@ -55,7 +55,7 @@ the SOPS/age model with a signed team roster and a runtime injector, packaged as
 | Attacker with repo write access replacing the **whole `.bitfort/`** with a project of their own, the members' public keys in its roster | Yes, where the first `config.toml` is in a full git history, or with the anchor pinned | Every signature in such a project is good, and nothing signs `config.toml`. Every command compares its trust anchor and project id with the first ones committed in HEAD's history, and with `BITFORT_ANCHOR` where that is set, which needs no history (§5.1). Without the pin it is not seen in a shallow clone, on a branch with unrelated history, after a history rewrite in a fresh clone, or as a new project in another folder (§5.1). |
 | Attacker with repo write access restoring an **older, validly-signed** `vault.enc` from history, to bring back a superseded value | Yes, for a vault whose history git holds, in a full git repository | A payload signed for an older `roster_version` is refused on every read, which covers the case that matters most: a vault predating a `member rm` cannot be replayed to hand back what the removed member knew. A vault restored from *within the same roster version* (an ordinary `set`, later changed) verifies, so git is the witness: a `vault.enc` that repeats a version that a later commit in HEAD's history replaced is refused (§4.4), at every path the project was committed at, so a commit that moves or renames the project folder, or replaces it with a submodule, does not start the vault's history again. Like anti-rollback, this needs the history; outside a repository or in a shallow clone it cannot run, and that is reported (§4.3). The same signed payload encrypted again by a holder of a decryption key, which makes a file no commit holds, is refused by a read that opens the vault; a read with no identity reports that it did not check for one (§4.4, §7.2). It does not see a version that only ever existed on a branch HEAD's history does not hold (§4.4). A copy of `.bitfort/` committed in another folder is refused while git tracks both (§4.4). Rotating the underlying credential remains the real fix for a leaked value (§8). |
 | Replaying a valid vault from another environment or another project | Yes | The signed payload carries `env` and `project_id`; both are checked on decrypt (§4.4). |
-| A secret removed with `bitfort unset` coming back through an ordinary merge, so a value withdrawn on one branch is live again | Partially | `resolve` merges three-way against the common ancestor, so an *accidental* merge no longer undoes a deletion (§4.5). All three inputs are index stages, never the conflict markers in the file, so nobody can hand the merge a chosen ancestor or force it onto a two-way path by writing `vault.enc`. What remains is that whoever can push chooses the *branch point*, and so the ancestor: a branch taken before a secret was first set makes their side read as **adding** it, which is an ordinary conflict-free merge, and a branch taken before the vault existed produces an add/add with no ancestor at all. Both are indistinguishable from a teammate legitimately adding that name. `resolve` therefore names every secret a merge adds, changes or removes, and warns whenever it has no ancestor. Closing it needs a monotonic vault version or deletion tombstones in the signed payload (§4.4). |
+| A secret removed with `bitfort unset` coming back through an ordinary merge, so a value withdrawn on one branch is live again | Partially | `resolve` merges three-way against the common ancestor, so an *accidental* merge no longer undoes a deletion (§4.5). All three inputs are index stages, never the conflict markers in the file, so nobody can hand the merge a chosen ancestor or force it onto a two-way path by writing `vault.enc`. What remains is that whoever can push chooses the *branch point*, and so the ancestor: a branch taken before a secret was first set makes their side read as **adding** it, which is an ordinary conflict-free merge, and a branch taken before the vault existed produces an add/add with no ancestor at all. A merge commit that holds the vault of one side unchanged is accepted too: a person can choose that side on purpose. Both are indistinguishable from a teammate legitimately adding that name. `resolve` therefore names every secret a merge adds, changes or removes, and warns whenever it has no ancestor. Closing it needs a monotonic vault version or deletion tombstones in the signed payload (§4.4). |
 | A **roster member** re-encrypting the vault to their own extra key, so someone with no seat can read every value | Partially | A signature says who wrote a file, not who can open it, so every read also checks that the ciphertext carries exactly as many recipient stanzas as the roster it was written for has members (§4.4). Only the size of the audience is checkable - a stanza does not name its recipient - and a member who can read the values can pass them on by other means; the check catches the file that quietly stays readable to an outsider. |
 | A **roster member** (or anyone who compromises one member's key) putting `LD_PRELOAD`, `PATH`, `NODE_OPTIONS`, `GIT_CONFIG_*`, ... in the vault, to run their own code in every teammate's `bitfort run` | Partially | A signature says a member wrote the vault, not that a member may execute code on every teammate's machine. No command writes such a name into a vault, and `run` and `export` refuse to turn one into an environment (§7), which bounds the blast radius; it is a bound, not a sandbox, since an interpreter has other hooks. |
 | A secret's **name** being a shell command (`BAD; touch /tmp/PWNED #`), to run under the documented `eval "$(bitfort export --format shell)"` recipe | Yes | Every name entering a vault must be an environment variable name, checked on `set`, on a merge, and on decrypt; both exporters refuse to render one that is not (§4.4, §6). |
@@ -645,6 +645,26 @@ the usual sense. The v1 stance:
   - no unmerged entry - nothing to resolve. If the file carries conflict markers anyway, the merge
     state was dropped (`git add` on the path, or a committed merge) or never came from a merge;
     `resolve` refuses and names `git checkout --merge -- <path>`, which restores all three inputs.
+- **A merge can be open with no conflict markers in the file.** Where git does not merge the vault
+  as text, it keeps our side in the working tree and only the index says that the path is
+  unmerged. The file decrypts, and holds none of the other side's changes. So a vault whose index
+  entry holds stages 2 and 3, and whose content is one of the two unchanged (line endings set
+  aside), counts as not merged: `resolve` merges it, and every command that reads the vault
+  refuses it. Any other content was written after the merge stopped, by `resolve` or by a later
+  `set`, and `resolve` leaves it alone. `git add` ends the merge, so a side taken on purpose
+  is staged. The check is for the vault only, and is part of the read that needs a key: with no
+  identity, `verify` and `status` report a vault that is locked.
+- **A `merge` attribute on `keys.json`, `chain.json` or `vault.enc` is refused by every command**,
+  unless it asks for the text merge that is git's default. `-merge`, which `binary` includes, and
+  `merge=binary` cause the state above, and a developer who stages the file and commits brings back
+  each secret that the other side rotated or removed, in a vault that is new and validly signed.
+  `merge=union` joins the lines of both files, and `merge=<driver>` does what the git config of
+  each clone says: `merge.ours.driver=true` keeps our side and reports no conflict. The rule is
+  looked up as the converting attributes are (§4.3), so CI refuses it too. `merge.default=binary` in
+  the git config does the same with no attribute, and only the check above sees it.
+- **Not seen: a merge commit that already holds one side.** History does not say whether a person
+  chose that side, so no command refuses it. After a merge rule is removed, the values need a
+  check.
 - **The ancestor's `roster_version` is not policed the way a side's is.** An ancestor is expected
   to predate a membership change, and it contributes no value to the output - every value the
   merge keeps comes from one of the two sides. An ancestor *newer* than the roster is still
@@ -704,7 +724,8 @@ the usual sense. The v1 stance:
   conflict), and repeat the local `set` or `member` change on it. The rebase replays the local
   commit, so the one written for the older roster never reaches the remote.
 - A future `.gitattributes` entry will mark the vault/roster paths so a custom merge driver can be
-  slotted in without changing the format. Not written yet - `init` writes only `.gitignore`.
+  slotted in without changing the format. Not written yet - `init` writes only `.gitignore` - and
+  the refusal of `merge` attributes has to admit that driver first.
 
 ---
 

@@ -2087,12 +2087,20 @@ pub fn ignored_by_rules(repo_dir: &Path, paths: &[Vec<u8>]) -> Result<Vec<Vec<u8
         .collect())
 }
 
-/// Each attribute among `working-tree-encoding`, `filter` and `ident` that applies to one of
-/// `paths` (relative to `repo_dir`): the path, the attribute and its value. Any of them makes
-/// git store a file in another form than the one checked out, and every check that reads
-/// history reads the stored form. `text` and `eol` change line endings only, which the
-/// parsers of the signed files accept, so they are not listed.
-pub fn converting_attributes(
+/// The attribute that chooses how git merges a file.
+pub const MERGE_ATTRIBUTE: &str = "merge";
+
+/// Each attribute that applies to one of `paths` (relative to `repo_dir`) and that a signed file
+/// must not have: the path, the attribute and its value.
+///
+/// - `working-tree-encoding`, `filter` and `ident` make git store a file in another form than the
+///   one checked out, and every check that reads history reads the stored form. `text` and `eol`
+///   change line endings only, which the parsers of the signed files accept, so they are not
+///   listed.
+/// - `merge`, with any value but the text merge git does by default. `-merge`, which `binary`
+///   includes, keeps one side of a merge and writes no conflict markers, `union` keeps the lines
+///   of both, and a named driver does what the git config of each clone says.
+pub fn refused_attributes(
     repo_dir: &Path,
     paths: &[&str],
 ) -> Result<Vec<(String, String, String)>> {
@@ -2102,6 +2110,7 @@ pub fn converting_attributes(
         "working-tree-encoding",
         "filter",
         "ident",
+        MERGE_ATTRIBUTE,
         "--",
     ];
     args.extend_from_slice(paths);
@@ -2114,7 +2123,10 @@ pub fn converting_attributes(
         .as_chunks::<3>()
         .0
         .iter()
-        .filter(|[_, _, value]| !matches!(value.as_str(), "unspecified" | "unset"))
+        .filter(|[_, attribute, value]| match attribute.as_str() {
+            MERGE_ATTRIBUTE => !matches!(value.as_str(), "unspecified" | "set" | "text"),
+            _ => !matches!(value.as_str(), "unspecified" | "unset"),
+        })
         .map(|[path, attribute, value]| (path.clone(), attribute.clone(), value.clone()))
         .collect())
 }
@@ -2242,7 +2254,7 @@ pub fn stored_apart_from_disk(dir: &Path, files: &[(&str, &str)]) -> Result<Vec<
 }
 
 /// `bytes` with each CRLF read as LF.
-fn without_crlf(bytes: &[u8]) -> Vec<u8> {
+pub fn without_crlf(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     for (i, &byte) in bytes.iter().enumerate() {
         if !(byte == b'\r' && bytes.get(i + 1) == Some(&b'\n')) {
@@ -4073,6 +4085,35 @@ mod tests {
                 path: b"Dir/a b.txt".to_vec()
             }]
         );
+    }
+
+    #[test]
+    fn refused_attributes_lists_every_merge_but_the_text_one() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        for (rule, refused) in [
+            ("-merge", Some(("merge", "unset"))),
+            ("binary", Some(("merge", "unset"))),
+            ("merge=binary", Some(("merge", "binary"))),
+            ("merge=union", Some(("merge", "union"))),
+            ("merge=ours", Some(("merge", "ours"))),
+            ("ident", Some(("ident", "set"))),
+            ("merge", None),
+            ("merge=text", None),
+            ("-diff", None),
+            ("-ident", None),
+        ] {
+            fs::write(repo.path().join(".gitattributes"), format!("f {rule}\n")).unwrap();
+            let expected: Vec<_> = refused
+                .iter()
+                .map(|(name, value)| ("f".to_string(), name.to_string(), value.to_string()))
+                .collect();
+            assert_eq!(
+                refused_attributes(repo.path(), &["f", "other"]).unwrap(),
+                expected,
+                "{rule}"
+            );
+        }
     }
 
     #[test]

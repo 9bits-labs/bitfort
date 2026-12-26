@@ -132,6 +132,9 @@ pub struct Verified {
     /// The vault's path relative to the git root, for reading its history (see
     /// [`Project::history_rel`]). `None` outside a repository.
     pub(crate) own_vault: Option<String>,
+    /// The blob ids of our side and their side of the vault, while git has a merge open on it
+    /// with both.
+    vault_sides: Option<[String; 2]>,
     /// Where git can witness the vault's history: the repository that holds the project first,
     /// then each that holds it as a submodule, each where its history is full. None where there
     /// is no such repository or it has no commits.
@@ -1327,6 +1330,11 @@ impl Project {
         // Name the file: a bare `No such file or directory` from `set`/`rotate`/`import`
         // gives the user nothing to act on.
         let armored = std::fs::read_to_string(&path).map_err(|e| Error::file("read", &path, e))?;
+        if self.is_one_side(armored.as_bytes(), verified)? {
+            return Err(Error::OpenMerge {
+                env: env.to_string(),
+            });
+        }
         Vault::decrypt(&armored, key, &verified.roster, &verified.chain, env)
             .map_err(|e| self.conflict_or(e, &path, armored.as_bytes()))
     }
@@ -1426,11 +1434,8 @@ impl Project {
             return Ok(None);
         };
         let listings: Vec<_> = listings.iter().map(|l| &l.revisions[..]).collect();
-        let path = self.vault_path(env);
-        let armored = match std::fs::read(&path) {
-            Ok(armored) => armored,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(Error::file("read", &path, e)),
+        let Some(armored) = self.vault_on_disk(env)? else {
+            return Ok(None);
         };
         let replaced = crate::vault::version(&armored)
             .and_then(|version| first_replacement(&verified.vault_histories, &listings, &version));
@@ -1595,18 +1600,47 @@ impl Project {
         })
     }
 
-    /// Whether the environment's `vault.enc` carries git conflict markers.
-    ///
-    /// Read together with [`Self::load_vault_conflict`], this separates "nothing to do" from
-    /// "the merge this file came from is gone". It answers `false` for a missing file, since
-    /// a vault that is not there carries nothing.
-    pub fn vault_has_conflict_markers(&self, env: &str) -> Result<bool> {
+    /// The content of the environment's `vault.enc`, not authenticated, or `None` when there is
+    /// no file.
+    fn vault_on_disk(&self, env: &str) -> Result<Option<Vec<u8>>> {
         let path = self.vault_path(env);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Ok(crate::resolve::has_conflict_markers(&text)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        match std::fs::read(&path) {
+            Ok(armored) => Ok(Some(armored)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(Error::file("read", &path, e)),
         }
+    }
+
+    /// Whether the environment's `vault.enc` still waits for the merge git has open on it: it
+    /// carries conflict markers, or it is one of the two sides unchanged, which is what git
+    /// leaves where it does not merge the file as text. A vault bitfort wrote is neither, since
+    /// each write encrypts it anew. A missing file waits for nothing.
+    ///
+    /// Read together with [`Self::load_vault_conflict`]: where that reports no conflict, only
+    /// markers can be left, and the merge this file came from is gone.
+    pub fn vault_awaits_merge(&self, env: &str, verified: &Verified) -> Result<bool> {
+        let Some(armored) = self.vault_on_disk(env)? else {
+            return Ok(false);
+        };
+        Ok(
+            crate::resolve::has_conflict_markers(&String::from_utf8_lossy(&armored))
+                || self.is_one_side(&armored, verified)?,
+        )
+    }
+
+    /// Whether `armored`, read from `vault.enc`, is our side or their side of the merge git has
+    /// open on it, line endings set aside. Asks git nothing when no merge is open.
+    fn is_one_side(&self, armored: &[u8], verified: &Verified) -> Result<bool> {
+        let Some(sides) = &verified.vault_sides else {
+            return Ok(false);
+        };
+        let Some(root) = self.git_root()? else {
+            return Ok(false);
+        };
+        let armored = git::without_crlf(armored);
+        Ok(git::read_blobs(&root, sides)?
+            .iter()
+            .any(|side| git::without_crlf(side) == armored))
     }
 
     /// Sign `vault` as `identity`, encrypt it to every recipient in `roster`, and write
@@ -2421,8 +2455,9 @@ impl Project {
         Ok(())
     }
 
-    /// Refuse while a `.gitattributes` rule makes git store one of the environment's signed
-    /// files in another form than the one checked out (see [`git::converting_attributes`]).
+    /// Refuse while an attributes rule makes git store one of the environment's signed files in
+    /// another form than the one checked out, or merge it other than as text (see
+    /// [`git::refused_attributes`]).
     /// Git matches the rules against the path it tracks, so the paths asked about are the exact
     /// ones and the spelling of each index entry that opens the file.
     ///
@@ -2432,12 +2467,11 @@ impl Project {
     /// cannot count, and the older file it replaced can be put back. Refusing while the rule
     /// applies keeps any change from being written under it. Removing the rule alone leaves the
     /// converted copy git already stored, which [`Self::refuse_converted_copies`] refuses.
-    fn refuse_converted_files(
-        &self,
-        env: &str,
-        root: &Path,
-        index: &[git::IndexEntry],
-    ) -> Result<()> {
+    ///
+    /// Under a merge rule git can keep one side of a merge with no conflict markers in the file.
+    /// Committed so, the changes of the other side are lost: a rotated or removed secret comes
+    /// back, in a vault that is new and validly signed.
+    fn refuse_attributes(&self, env: &str, root: &Path, index: &[git::IndexEntry]) -> Result<()> {
         let mut paths = [
             self.roster_path(env),
             self.chain_path(env),
@@ -2454,21 +2488,50 @@ impl Project {
             }
         }
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-        if let Some((path, attribute, value)) =
-            git::converting_attributes(root, &paths)?.into_iter().next()
-        {
-            return Err(Error::Verification(format!(
-                "a .gitattributes rule gives {} `{}: {}`, so git would store \
-                 it in another form than the one checked out, and rollback protection, which \
-                 reads the stored form, would not see what it holds. Remove the rule, then run \
-                 `git add --renormalize .bitfort` and commit: removing the rule alone leaves \
-                 the converted copy git already stored.",
-                crate::dotenv::escaped(path.as_bytes()),
-                crate::dotenv::escaped(attribute.as_bytes()),
-                crate::dotenv::escaped(value.as_bytes())
+        let Some((path, attribute, value)) =
+            git::refused_attributes(root, &paths)?.into_iter().next()
+        else {
+            return Ok(());
+        };
+        let rule = format!(
+            "{} `{}: {}`",
+            dotenv::escaped(path.as_bytes()),
+            dotenv::escaped(attribute.as_bytes()),
+            dotenv::escaped(value.as_bytes())
+        );
+        if attribute == git::MERGE_ATTRIBUTE {
+            // Any environment counts: a commit would record them all.
+            let unmerged = |name: &str| {
+                index.iter().any(|entry| {
+                    entry.stage != 0
+                        && entry.path.rsplit(|&b| b == b'/').next() == Some(name.as_bytes())
+                })
+            };
+            // `resolve` merges a vault and never a roster. Without the rule, the merge done again
+            // marks the conflict in `keys.json`, and that refusal names the way out.
+            let repair = if unmerged(ROSTER_FILE) || unmerged(CHAIN_FILE) {
+                "Two membership changes met in the open merge: abort the merge or rebase, remove \
+                 the rule and commit, then merge again."
+            } else if unmerged(VAULT_FILE) {
+                // A commit made now would record the one side git kept. The change is staged
+                // because git reads a deleted `.gitattributes` from the index.
+                "Remove the rule, then stage that change and run `bitfort resolve`."
+            } else {
+                "Remove the rule, then commit."
+            };
+            return Err(Error::Attributes(format!(
+                "a Git attributes rule gives {rule}, so git can keep one side of a merge \
+                 and drop the changes of the other side. {repair} To hide the diff only, \
+                 use `-diff`."
             )));
         }
-        Ok(())
+        Err(Error::Attributes(format!(
+            "a .gitattributes rule gives {rule}, so git would store it in another form than \
+             the one checked out, and rollback protection, which reads the stored form, \
+             would not see what it holds. Remove the rule, then run \
+             `git add --renormalize .bitfort` and commit: removing the rule alone leaves \
+             the converted copy git already stored."
+        )))
     }
 
     /// Refuse while git holds a signed file of the environment in another form than the file on
@@ -2670,7 +2733,7 @@ impl Project {
         }
         let outers = match &root {
             Some(root) => {
-                self.refuse_converted_files(env, root, &index)?;
+                self.refuse_attributes(env, root, &index)?;
                 self.refuse_converted_copies(env, root, &index)?;
                 let outers = git::superproject_roots(root)?;
                 self.refuse_a_copy(&config, root, &index, &outers)?;
@@ -2682,6 +2745,12 @@ impl Project {
             .as_deref()
             .map(|root| self.history_rel(env, root))
             .transpose()?;
+        let side = |stage| {
+            let path = own_vault.as_deref()?.as_bytes();
+            let entry = index.iter().find(|e| e.stage == stage && e.path == path)?;
+            Some(entry.id.clone())
+        };
+        let vault_sides = side(2).zip(side(3)).map(<[String; 2]>::from);
         let roster = self.load_roster(env)?;
         let chain = self.load_chain(env)?;
 
@@ -2728,6 +2797,7 @@ impl Project {
             guard,
             anchor_pinned: pin.is_some(),
             own_vault,
+            vault_sides,
             vault_histories,
         })
     }
@@ -4471,7 +4541,7 @@ mod tests {
 
         let err = refusal(project.verify_roster("development"));
         assert!(
-            matches!(&err, Error::Verification(m) if m.contains("a .gitattributes rule gives")
+            matches!(&err, Error::Attributes(m) if m.contains("a .gitattributes rule gives")
                 && m.contains("other/.bitfort")),
             "{err:?}"
         );
@@ -5534,14 +5604,16 @@ mod tests {
     }
 
     #[test]
-    fn vault_has_conflict_markers_reads_only_a_missing_file_as_clean() {
+    fn vault_awaits_merge_reads_only_a_missing_file_as_settled() {
         let (_dir, project, _id) = init_project();
+        let verified = project.verify_roster("development").unwrap();
+        let awaits = || project.vault_awaits_merge("development", &verified);
         let path = project.vault_path("development");
-        assert!(!project.vault_has_conflict_markers("development").unwrap());
+        assert!(!awaits().unwrap());
         std::fs::remove_file(&path).unwrap();
-        assert!(!project.vault_has_conflict_markers("development").unwrap());
+        assert!(!awaits().unwrap());
         std::fs::create_dir(&path).unwrap();
-        assert!(project.vault_has_conflict_markers("development").is_err());
+        assert!(awaits().is_err());
     }
 
     #[test]
@@ -5820,30 +5892,96 @@ mod tests {
         ));
     }
 
+    /// Replace the index entry of the development vault with unmerged ones: `stages` gives the
+    /// number of each and the blob it holds. `update-index --index-info` writes them directly.
+    fn unmerge_vault(project: &Project, stages: &[(u8, &str)]) {
+        let rel =
+            relativize_under_root(project.root(), &project.vault_path("development")).unwrap();
+        let mut entries = format!("0 {}\t{rel}\n", "0".repeat(40));
+        for (stage, blob) in stages {
+            entries.push_str(&format!("100644 {blob} {stage}\t{rel}\n"));
+        }
+        let mut update = std::process::Command::new("git")
+            .arg("-C")
+            .arg(project.root())
+            .args(["update-index", "--index-info"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut update.stdin.take().unwrap(), entries.as_bytes()).unwrap();
+        assert!(update.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_vault_that_is_one_side_of_an_open_merge_does_not_load() {
+        let (dir, project, id) = init_project();
+        git_init(dir.path());
+        git_commit_all(dir.path(), "init");
+        let path = project.vault_path("development");
+        let store = || {
+            let blob = run_git(dir.path(), &["hash-object", "-w", path.to_str().unwrap()]);
+            (blob.trim().to_string(), std::fs::read(&path).unwrap())
+        };
+        let rewrite = || {
+            let roster = project.load_roster("development").unwrap();
+            let vault = Vault::new("development");
+            project
+                .save_vault("development", &vault, &roster, &id)
+                .unwrap();
+        };
+        let (ours_id, ours) = store();
+        rewrite();
+        let (theirs_id, theirs) = store();
+        let crlf = String::from_utf8(theirs.clone())
+            .unwrap()
+            .replace('\n', "\r\n");
+        unmerge_vault(&project, &[(2, &ours_id), (3, &theirs_id)]);
+        let verified = project.verify_roster("development").unwrap();
+        for side in [ours.clone(), theirs, crlf.into_bytes()] {
+            std::fs::write(&path, side).unwrap();
+            assert!(matches!(
+                project.load_vault("development", &id, &verified),
+                Err(Error::OpenMerge { .. })
+            ));
+            assert!(project
+                .vault_awaits_merge("development", &verified)
+                .unwrap());
+        }
+
+        // Written again, it is the result of the merge, though the entry is still unmerged.
+        rewrite();
+        assert!(project.load_vault("development", &id, &verified).is_ok());
+        assert!(!project
+            .vault_awaits_merge("development", &verified)
+            .unwrap());
+        std::fs::write(&path, "<<<<<<< ours\n").unwrap();
+        assert!(project
+            .vault_awaits_merge("development", &verified)
+            .unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!project
+            .vault_awaits_merge("development", &verified)
+            .unwrap());
+
+        // With one side only, the other branch deleted the file: this one holds all there is.
+        std::fs::write(&path, ours).unwrap();
+        unmerge_vault(&project, &[(1, &theirs_id), (2, &ours_id)]);
+        let verified = project.verify_roster("development").unwrap();
+        assert!(project.load_vault("development", &id, &verified).is_ok());
+    }
+
     #[test]
     fn one_side_with_no_ancestor_is_an_incomplete_conflict() {
         // An unmerged entry that holds only our side is still a conflict, and must not read as
-        // "no merge in progress". `update-index --index-info` writes that entry directly.
+        // "no merge in progress".
         let (dir, project, id) = init_project();
         git_init(dir.path());
         git_commit_all(dir.path(), "init");
         let verified = project.verify_roster("development").unwrap();
 
-        let rel =
-            relativize_under_root(project.root(), &project.vault_path("development")).unwrap();
-        let blob = run_git(dir.path(), &["hash-object", "-w", &rel]);
-        let mut update = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir.path())
-            .args(["update-index", "--index-info"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        // Drop the merged entry, then add ours at stage 2.
-        let zero = "0".repeat(40);
-        let entries = format!("0 {zero}\t{rel}\n100644 {} 2\t{rel}\n", blob.trim());
-        std::io::Write::write_all(&mut update.stdin.take().unwrap(), entries.as_bytes()).unwrap();
-        assert!(update.wait().unwrap().success());
+        let path = project.vault_path("development");
+        let blob = run_git(dir.path(), &["hash-object", "-w", path.to_str().unwrap()]);
+        unmerge_vault(&project, &[(2, blob.trim())]);
 
         assert!(matches!(
             project.load_vault_conflict("development", &id, &verified),
@@ -6164,6 +6302,7 @@ mod tests {
             guard: RollbackGuard::NoRepository,
             anchor_pinned: false,
             own_vault: None,
+            vault_sides: None,
             vault_histories: Vec::new(),
         };
         let base = merge_base(

@@ -476,6 +476,19 @@ Fix a Git merge conflict in a vault. `resolve` reads three versions of the vault
 index: the common ancestor, yours and theirs. It does not use the conflict markers in the file.
 It merges the three and writes one re-encrypted vault.
 
+Git can also keep one side of the vault and leave no conflict markers. The Git setting
+`merge.default=binary` does this. Commands that read the vault then refuse it until you run
+`resolve`. To keep one side as it is, take it with `git checkout --ours` or
+`git checkout --theirs`, then stage it with `git add`.
+
+Every command refuses a `binary`, `-merge` or other `merge` rule for the signed files in
+`.gitattributes`, because Git can then drop the changes of one side. To hide the encrypted text
+in diffs, use `-diff`:
+
+```text
+.bitfort/environments/*/vault.enc -diff
+```
+
 When both sides changed the same key, choose one value: `--ours` keeps your value, and `--theirs`
 keeps theirs. `resolve` names every secret the merge adds or removes. It warns when there is no
 common ancestor to merge against.

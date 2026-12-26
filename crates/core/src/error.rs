@@ -65,9 +65,21 @@ pub enum Error {
     #[error("{} holds git conflict markers", crate::dotenv::quoted_path(.path))]
     Conflicted { path: PathBuf },
 
+    /// Git has a merge open on the vault, and the file is still one side of it with no conflict
+    /// markers: `merge.default=binary` leaves it so, and so does `git checkout --ours`. It
+    /// decrypts, but the changes of the other side are not in it.
+    #[error("the '{env}' vault has an open merge, and the file holds only one side of it")]
+    OpenMerge { env: String },
+
     /// Roster failed verification (bad signature chain, downgrade, or env mismatch).
     #[error("roster verification failed: {0}")]
     Verification(String),
+
+    /// A Git attributes rule applies to a signed file and changes how git stores or merges it.
+    /// Kept apart from [`Error::Verification`]: nothing is wrong with the roster, and the way out
+    /// is to remove the rule.
+    #[error("{0}")]
+    Attributes(String),
 
     /// A vault decrypted, but nothing authorized to write it produced those bytes: the
     /// payload signature is bad, its signer is not in the roster, or it belongs to another

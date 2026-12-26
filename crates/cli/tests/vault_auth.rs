@@ -1954,6 +1954,36 @@ fn a_normal_vault_still_reads_after_a_membership_change() {
 }
 
 #[test]
+fn a_merge_rule_on_a_signed_file_is_refused_wherever_it_is() {
+    // Each file that git reads rules from, and each signed file. No merge is open, so the repair
+    // is a commit. A rule that hides the diff only is accepted.
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let verify = || bf(dir, &f.id).args(["verify", "--strict"]).assert();
+    fs::create_dir_all(dir.join(".git/info")).unwrap();
+    for (file, pattern) in [
+        (".gitattributes", "*"),
+        (".gitattributes", ".bitfort/environments/*/keys.json"),
+        (".bitfort/.gitattributes", "vault.enc"),
+        (
+            ".bitfort/environments/development/.gitattributes",
+            "chain.json",
+        ),
+        (".git/info/attributes", "vault.enc"),
+    ] {
+        let rule = dir.join(file);
+        fs::write(&rule, format!("{pattern} binary\n")).unwrap();
+        verify().failure().stderr(
+            predicate::str::contains("FAILED: a Git attributes rule gives .bitfort/environments/")
+                .and(predicate::str::contains("Remove the rule, then commit.")),
+        );
+        fs::write(&rule, format!("{pattern} -diff\n")).unwrap();
+        verify().success();
+        fs::remove_file(&rule).unwrap();
+    }
+}
+
+#[test]
 fn a_gitattributes_rule_that_converts_the_signed_files_is_refused() {
     // A rule committed before a maintainer's next change has git store that change converted,
     // where history no longer shows it as a roster, so the older file it replaced could be put
@@ -1970,11 +2000,14 @@ fn a_gitattributes_rule_that_converts_the_signed_files_is_refused() {
             vec!["get", "API_KEY"],
             vec!["member", "add", &invite],
         ] {
-            bf(dir, &f.id)
-                .args(&args)
-                .assert()
-                .failure()
-                .stderr(predicate::str::contains("gitattributes rule"));
+            bf(dir, &f.id).args(&args).assert().failure().stderr(
+                predicate::str::contains("gitattributes rule")
+                    .and(predicate::str::contains(
+                        "x a Git attributes rule applies to the signed files of 'development'; \
+                             refusing to",
+                    ))
+                    .and(predicate::str::contains("roster verification failed").not()),
+            );
         }
     }
     fs::remove_file(dir.join(".gitattributes")).unwrap();

@@ -271,6 +271,27 @@ changed on both sides needs `--ours` or `--theirs`.
 If `resolve` says that a side was written for an older roster, do not settle it here. See
 [A membership change met another change](#a-membership-change-met-another-change).
 
+If the message says that the vault has an open merge and the file holds only one side of it, Git
+left no conflict markers. The repair is the same command.
+
+## A Git attributes rule stops the merge
+
+The message says that a Git attributes rule gives a file `merge: unset`, or another `merge`
+value. A rule such as `*.enc binary` does this. Under it, Git keeps one side of a merge, and a
+secret that was changed or removed on the other side can come back.
+
+If the message says that two membership changes met, abort the merge or the rebase first. Do the
+steps below, then merge again and follow
+[A membership change met another change](#a-membership-change-met-another-change).
+
+1. Remove the rule from `.gitattributes`, or from `.git/info/attributes`. To hide the encrypted
+   text in diffs, use `-diff` in its place.
+2. If a merge is open, stage that change with `git add .gitattributes`, then run
+   `bitfort resolve`.
+3. Commit the change.
+4. Check the values. A merge that was committed under the rule can hold older ones, and BitFort
+   does not find it.
+
 ## A membership change met another change
 
 One side added or removed a member while the other side changed the same environment, and a

@@ -2306,7 +2306,7 @@ pub fn resolve(start: Option<&Path>, env: Option<&str>, side: Option<Side>) -> R
             ],
         ),
         VaultConflict::NoRepository | VaultConflict::None => {
-            return no_conflict_to_resolve(project, env)
+            return no_conflict_to_resolve(project, env, &verified)
         }
         VaultConflict::Incomplete {
             ancestor,
@@ -2317,9 +2317,9 @@ pub fn resolve(start: Option<&Path>, env: Option<&str>, side: Option<Side>) -> R
 
     // Git keeps the unmerged entry until the path is staged, so a second `resolve` reads the
     // same stages and would rebuild the vault from them - discarding every `set` made since
-    // the first one, silently. The merged file has no markers, and that is the difference: it
-    // means this conflict has already been settled in the working tree.
-    if !project.vault_has_conflict_markers(env)? {
+    // the first one, silently. The merged file has no markers and is neither side, and that is
+    // the difference: it means this conflict has already been settled in the working tree.
+    if !project.vault_awaits_merge(env, &verified)? {
         outln!(
             "The '{env}' vault has already been resolved; leaving it alone.\nStage it to clear \
              the merge."
@@ -2845,8 +2845,9 @@ enum VaultState {
     Replayed(Replay),
     /// The file is missing or damaged - not a key problem.
     Unreadable(String),
-    /// The file holds git conflict markers: a merge or rebase stopped on it. Kept apart from
-    /// [`VaultState::Unreadable`], whose way out is git history: this one's is `resolve`.
+    /// A merge or rebase stopped on the file: it holds git conflict markers, or only one side
+    /// of the merge. Kept apart from [`VaultState::Unreadable`], whose way out is git history:
+    /// this one's is `resolve`.
     Conflicted(String),
     /// No identity source is configured.
     NoIdentity,
@@ -2945,7 +2946,10 @@ impl VaultState {
             // call for different actions: distrust the values, against remove the extra key.
             Err(bitfort_core::Error::VaultAudience(why)) => Self::WrongAudience(why),
             Err(bitfort_core::Error::NotAddressed(why)) => Self::NotAddressed(why),
-            Err(e @ bitfort_core::Error::Conflicted { .. }) => Self::Conflicted(e.to_string()),
+            Err(
+                e
+                @ (bitfort_core::Error::Conflicted { .. } | bitfort_core::Error::OpenMerge { .. }),
+            ) => Self::Conflicted(e.to_string()),
             // Only a missing seat is benign. A missing or damaged file is a failure, and
             // reporting it as a key problem would blame the wrong thing.
             Err(bitfort_core::Error::NotARecipient) => {
@@ -3296,13 +3300,19 @@ fn open(start: Option<&Path>, env: Option<&str>) -> Result<Opened> {
 /// `rotate`, `resolve`, `env add` and the membership commands all write in a shallow clone,
 /// and they used to do it with no word that anti-rollback was off.
 fn verify_or_refuse(project: &bitfort_core::Project, env: &str, action: &str) -> Result<Verified> {
-    let verified = project
-        .verify_roster_for_vault(env)
-        .map_err(|e| match e {
+    let verified = project.verify_roster_for_vault(env).map_err(|e| {
+        let what = match e {
+            bitfort_core::Error::Attributes(_) => {
+                format!("a Git attributes rule applies to the signed files of '{env}'")
+            }
+            _ => format!("roster verification failed for '{env}'"),
+        };
+        let e = match e {
             e @ bitfort_core::Error::Conflicted { .. } => roster_conflict(project, env, &e),
             e => e.into(),
-        })
-        .with_context(|| format!("roster verification failed for '{env}'; refusing to {action}"))?;
+        };
+        e.context(format!("{what}; refusing to {action}"))
+    })?;
     if let Some(why) = verified.guard.warning() {
         eprintln!("warning: {why}");
     }
@@ -3542,8 +3552,12 @@ fn typed(project: &bitfort_core::Project, path: &Path) -> std::path::PathBuf {
 /// came from a merge at all - and the inputs `resolve` needs are gone with it. Merging what
 /// the file holds is what this command no longer does, because those bytes are chosen by
 /// whoever wrote them, so the only honest answer is to refuse and name the way back.
-fn no_conflict_to_resolve(project: &bitfort_core::Project, env: &str) -> Result<()> {
-    if !project.vault_has_conflict_markers(env)? {
+fn no_conflict_to_resolve(
+    project: &bitfort_core::Project,
+    env: &str,
+    verified: &Verified,
+) -> Result<()> {
+    if !project.vault_awaits_merge(env, verified)? {
         outln!("No merge conflict in the '{env}' vault; nothing to resolve.")?;
         return Ok(());
     }
@@ -3675,6 +3689,9 @@ fn open_vault(
                      sides from what git recorded for them."
                 );
                 Failure::hinted(why, "bitfort resolve")
+            }
+            e @ bitfort_core::Error::OpenMerge { .. } => {
+                Failure::hinted(e.to_string(), "bitfort resolve")
             }
             e => e.into(),
         })?;

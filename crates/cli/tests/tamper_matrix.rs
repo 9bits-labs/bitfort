@@ -291,6 +291,12 @@ fn tampers() -> Vec<Tamper> {
             },
         },
         Tamper {
+            // Git would keep one side of a later merge, with no conflict markers in the file.
+            name: "a .gitattributes rule stops the merge of the signed files",
+            hits: Roster,
+            apply: |dir, _| fs::write(dir.join(".gitattributes"), ".bitfort/** binary\n").unwrap(),
+        },
+        Tamper {
             // The same with a submodule: each later write would be recorded in its repository.
             name: "the environment made a submodule",
             hits: Roster,

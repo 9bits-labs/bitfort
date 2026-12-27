@@ -545,12 +545,17 @@ pub fn exit_within(child: &mut Child, budget: Duration) -> ExitStatus {
     }
 }
 
-/// Read from the non-blocking pty master until `needle` appears or `budget` runs out.
+/// Read from the non-blocking pty master until `needle` appears or the terminal closes, and fail
+/// the test if `budget` runs out first.
 pub fn read_until(master: &mut std::fs::File, needle: &str, budget: Duration) -> String {
     let deadline = Instant::now() + budget;
     let mut seen = String::new();
     let mut buf = [0u8; 512];
-    while Instant::now() < deadline {
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "{needle:?} did not reach the terminal in time: {seen:?}"
+        );
         match master.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {

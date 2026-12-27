@@ -505,7 +505,7 @@ fn init_commits_the_project_when_git_ignores_agents_md() {
     let mut master = fs::File::from(master);
     // The default environment, then yes to the commit.
     master.write_all(b"\ny\n").unwrap();
-    let seen = read_until(&mut master, "run your app", Duration::from_secs(20));
+    let seen = read_until(&mut master, "start your app", Duration::from_secs(20));
     assert!(exit_within(&mut child, Duration::from_secs(10)).success());
     drop(slave);
 

@@ -588,3 +588,21 @@ pub fn short_form(anchor: &str) -> String {
 pub fn same_64_bits(anchor: &str) -> String {
     format!("{}{}", &anchor[.."bf2:".len() + 16], "0".repeat(16))
 }
+
+/// Run the command in backticks that `message` prints and that holds `part`, as a person pastes it
+/// in `dir`. Returns what it printed.
+pub fn run_printed(message: &str, part: &str, dir: &Path) -> String {
+    let printed = message
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .find(|command| command.starts_with("git") && command.contains(part))
+        .unwrap_or_else(|| panic!("no command with {part} in: {message}"));
+    let out = std::process::Command::new("sh")
+        .args(["-c", printed])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{printed}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}

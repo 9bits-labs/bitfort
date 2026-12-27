@@ -363,8 +363,8 @@ made at the old path, so each command that opens it refuses. To keep the changes
 5. Run `bitfort list`. Git has no common version of the vault here, so a secret that one branch
    removed can be back. Remove it again with `bitfort unset`.
 
-To keep only the vault in the new folder, run `git rm` on the path that the message names. The
-values that were changed at that path are then lost, also when they are your own, so set them again
+To keep only the vault in the new folder, run the `git rm` command that the message prints. The
+values that were changed at the old path are then lost, also when they are your own, so set them again
 with `bitfort set`.
 
 ## A Git attributes rule stops the merge

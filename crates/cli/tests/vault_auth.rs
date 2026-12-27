@@ -2139,6 +2139,19 @@ fn a_vault_stops_in_the_old_folder(join: &str, current: &str, other: &str, rotat
             "on the branch that did not move it",
         ));
 
+    // Regression: `git rm` had the path from the root of the work tree, and failed in the new folder.
+    for at in [&sub, dir] {
+        let out = bf(at, &f.id)
+            .args(["--dir", sub.to_str().unwrap(), "get", "K"])
+            .output()
+            .unwrap();
+        run_printed(&String::from_utf8(out.stderr).unwrap(), " rm ", at);
+        let one_side = bf(&sub, &f.id).args(["get", "K"]).output().unwrap();
+        assert_eq!(one_side.stdout, b"leaked\n", "{one_side:?}");
+        git(dir, &[join, "--abort"]);
+        assert!(!git_try(dir, &[join, other]));
+    }
+
     // The way out that the message gives.
     git(dir, &[join, "--abort"]);
     git(dir, &["checkout", "-q", "main"]);

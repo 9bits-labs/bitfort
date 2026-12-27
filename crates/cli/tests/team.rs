@@ -1016,6 +1016,26 @@ fn a_changed_default_environment_is_told_once() {
         .stdout("prod\n")
         .stderr(warned.clone().not());
 
+    // Regression: the printed command shows the change from any folder, and it showed nothing in
+    // another one than the project's.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let below = dir.join("src");
+    std::fs::create_dir(&below).unwrap();
+    for (at, name) in [
+        (dir, "development"),
+        (&below, "production"),
+        (elsewhere.path(), "development"),
+    ] {
+        use_default(name);
+        let out = bf(at, &f.id)
+            .args(["--dir", dir.to_str().unwrap(), "get", "K"])
+            .output()
+            .unwrap();
+        let log = common::run_printed(&String::from_utf8(out.stderr).unwrap(), " log ", at);
+        assert!(log.contains(&format!("+default_env = \"{name}\"")), "{log}");
+    }
+
+    use_default("production");
     // A clone that never ran a command has nothing to compare with.
     let clone = common::clone(dir, &[]);
     bf(clone.path(), &f.id)

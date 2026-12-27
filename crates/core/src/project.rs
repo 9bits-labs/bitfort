@@ -1952,7 +1952,7 @@ impl Project {
     /// # Errors
     ///
     /// A `.git` that git will not read, as [`git::repo_root`] reports it.
-    fn git_root(&self) -> Result<Option<PathBuf>> {
+    pub fn git_root(&self) -> Result<Option<PathBuf>> {
         Ok(self
             .located()?
             .map(|(root, _)| root.canonicalize().unwrap_or(root)))

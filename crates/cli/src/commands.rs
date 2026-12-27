@@ -3893,8 +3893,10 @@ fn open(start: Option<&Path>, env: Option<&str>) -> Result<Opened> {
         let before = bitfort_core::roster::display_name(&before);
         eprintln!(
             "warning: `default_env` in config.toml changed from '{before}' to '{env}' since your \
-             last command here, and this command uses '{env}'. `git log -p -- .bitfort/config.toml` \
-             shows who changed it; `--env {before}` selects the one before"
+             last command here, and this command uses '{env}'. \
+             `{} log -p -- .bitfort/config.toml` shows who changed it; `--env {before}` selects \
+             the one before",
+            git_in(project.root())
         );
     }
     Ok(Opened {
@@ -4193,12 +4195,19 @@ fn moved_in_merge(
         Some(Operation::Rebase) => "git rebase --abort",
         None => "git reset --merge",
     };
+    let root = project.git_root().ok().flatten();
+    let git = git_in(root.as_deref().unwrap_or(project.root()));
+    let path = match err {
+        bitfort_core::Error::MovedInMerge { path, .. } => dotenv::shell_word(path.as_os_str()),
+        _ => None,
+    };
+    let path = path.as_deref().unwrap_or("'<PATH>'");
     Failure::hinted(
         format!(
             "{err}.\nUndo it, move the folder in the same way on the branch that did not move it and \
              commit that. Then join the branches with `git merge`, not with a rebase, and run \
-             `{}`. To keep only the vault in the new folder, run `git rm` on the path above \
-             instead: the changes made at the old path are then lost.",
+             `{}`. To keep only the vault in the new folder, run `{git} rm {path}` instead: the \
+             changes made at the old path are then lost.",
             suggested(project, env, "resolve")
         ),
         undo,
@@ -4238,13 +4247,27 @@ fn stale_side(
     Err(rebase_way_out(project, env, during, &why))
 }
 
+fn is_current_dir(dir: &Path) -> bool {
+    std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .is_ok_and(|cwd| cwd == dir)
+}
+
+/// `git` for a printed command whose paths start at `dir`, as a person can paste it in the current
+/// folder: git reads a path from the folder it runs in, and finds nothing from another one.
+fn git_in(dir: &Path) -> String {
+    if is_current_dir(dir) {
+        return "git".into();
+    }
+    let word = dotenv::shell_word(dir.as_os_str());
+    format!("git -C {}", word.as_deref().unwrap_or("'<DIR>'"))
+}
+
 /// `path`, a path in the project, as a command typed in the current folder names it: by its
 /// path from the project root there, as git prints it, and by its full path from anywhere
 /// else, where the shorter one names another file.
 fn typed(project: &bitfort_core::Project, path: &Path) -> std::path::PathBuf {
-    let at_root = std::env::current_dir()
-        .and_then(std::fs::canonicalize)
-        .is_ok_and(|cwd| cwd == project.root());
+    let at_root = is_current_dir(project.root());
     match path.strip_prefix(project.root()) {
         Ok(relative) if at_root => relative.to_path_buf(),
         _ => path.to_path_buf(),

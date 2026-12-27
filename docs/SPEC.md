@@ -187,7 +187,7 @@ is encrypted to everyone.
 
 ### 4.2 `config.toml`
 ```toml
-schema_version           = 1
+schema_version           = 2
 project_id               = "b3f1c2..."   # random, stable per repo
 default_env              = "development"
 environments             = ["development", "production"]

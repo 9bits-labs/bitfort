@@ -3847,6 +3847,11 @@ mod tests {
         let list = root.join(".git/SQUASH_MSG");
         std::fs::write(&list, format!("commit {}\n", "1".repeat(40))).unwrap();
         assert!(in_progress_heads(root).unwrap().is_empty());
+        // Git writes each id in full, so a shorter id, or a name of 40 characters that is not an
+        // id, is not read from the list, though both name `side`.
+        let names = format!("commit {}\ncommit side{}\n", short(&side), "~0".repeat(18));
+        std::fs::write(&list, names).unwrap();
+        assert!(in_progress_heads(root).unwrap().is_empty());
         std::fs::write(&list, format!("commit {main}\n")).unwrap();
         merge_expecting_conflict(root, "side");
         assert_eq!(

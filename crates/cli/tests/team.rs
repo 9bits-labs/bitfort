@@ -953,3 +953,45 @@ fn an_open_merge_whose_other_side_is_unknown_is_refused() {
     git(dir, &["reset", "-q", "--merge"]);
     run(&["get", "K"]).success().stdout("v\n");
 }
+
+/// Regression: whoever can push could change `default_env`, and a command with no `--env` then used
+/// the other environment with no message.
+#[test]
+fn a_changed_default_environment_is_told_once() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let run = |args: &[&str]| bf(dir, &f.id).args(args).assert().success();
+    run(&["env", "add", "production"]);
+    run(&["--env", "production", "set", "K=prod"]);
+    run(&["set", "K=dev"]);
+    let use_default = |name: &str| {
+        let project = common::project(dir);
+        project
+            .update_config(|config| {
+                config.default_env = name.into();
+                Ok(())
+            })
+            .unwrap();
+        git_commit_all(dir, name);
+    };
+    let warned = predicate::str::contains("from 'development' to 'production'");
+    run(&["get", "K"]).stdout("dev\n");
+
+    use_default("production");
+    run(&["--env", "development", "get", "K"])
+        .stdout("dev\n")
+        .stderr(warned.clone().not());
+    run(&["get", "K"]).stdout("prod\n").stderr(warned.clone());
+    run(&["get", "K"])
+        .stdout("prod\n")
+        .stderr(warned.clone().not());
+
+    // A clone that never ran a command has nothing to compare with.
+    let clone = common::clone(dir, &[]);
+    bf(clone.path(), &f.id)
+        .args(["get", "K"])
+        .assert()
+        .success()
+        .stdout("prod\n")
+        .stderr(warned.not());
+}

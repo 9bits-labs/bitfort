@@ -22,6 +22,9 @@ into that version's GitHub release notes.
 - A commit with copies of the project in very many folders no longer stops every command. From about
   13,000 folders on macOS and 26,000 on Linux, reading the history failed with "git did not run", also
   after a later commit removed them.
+- A command with no `--env` prints a warning when `default_env` in `config.toml` changed since your
+  last command in the same clone. The file is not signed, so someone who can push could send your
+  `bitfort run` to another environment that you are a member of, with no message.
 - A signal that ends `bitfort` while a hidden prompt waits, such as `kill`, puts the terminal back
   first. The terminal kept its echo off, so it did not show what was typed next.
 - The command that `member rm` and `member add --agent` print to remove a member works for a name

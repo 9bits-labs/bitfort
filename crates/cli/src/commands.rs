@@ -3723,7 +3723,16 @@ struct Opened {
 fn open(start: Option<&Path>, env: Option<&str>) -> Result<Opened> {
     let project = discover(start)?;
     let config = project.load_config()?;
+    let requested = env;
     let env = project.resolve_env(env, &config).map_err(unknown_env)?;
+    if let Some(before) = project.default_env_before(&config, requested.is_none()) {
+        let before = bitfort_core::roster::display_name(&before);
+        eprintln!(
+            "warning: `default_env` in config.toml changed from '{before}' to '{env}' since your \
+             last command here, and this command uses '{env}'. `git log -p -- .bitfort/config.toml` \
+             shows who changed it; `--env {before}` selects the one before"
+        );
+    }
     Ok(Opened {
         project,
         config,

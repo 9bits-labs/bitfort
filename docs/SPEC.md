@@ -198,6 +198,14 @@ The name is joined under `environments/` to build every roster, chain and vault 
 `config.toml` is an ordinary tracked file a merge or a pull request can change, so an unchecked
 `../../evil` walks a vault write out of the project.
 
+`default_env` decides which environment a command with no `--env` uses, and the file is unsigned: a
+member of `production` who can push can make a teammate's bare `bitfort run` use it. The teammate has
+to be a member of that environment, so this gives nobody a value they could not read. A roster cannot
+sign the field, since each environment has its own. So bitfort keeps the last `default_env` it saw for
+each project id in the git directory (`bitfort/default-env`), and a command that uses the default
+prints a warning when `config.toml` holds another one, once. A command with `--env` neither warns nor
+changes the kept name. A new clone and a folder outside git have nothing to compare with.
+
 ### 4.3 `keys.json` (signed roster, per environment)
 ```json
 {

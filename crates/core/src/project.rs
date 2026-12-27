@@ -1388,6 +1388,34 @@ impl Project {
         Ok(env.to_string())
     }
 
+    /// The `default_env` that the last command in this clone saw, where `config` has another one now
+    /// and a command uses it (`uses_default`). The one `config` has is then kept in its place, so a
+    /// change is told once.
+    ///
+    /// `config.toml` is unsigned: whoever can push can send a command with no `--env` to another
+    /// environment that the user is a member of. The git directory is the one place a push cannot
+    /// write. Where there is none, or it cannot be read or written, nothing is told: a new clone
+    /// has nothing to compare with.
+    pub fn default_env_before(&self, config: &Config, uses_default: bool) -> Option<String> {
+        let (git_dir, _) = git::git_dirs_on_disk(&self.git_root().ok()??)?;
+        let dir = git_dir.join("bitfort");
+        let file = dir.join("default-env");
+        // By project id: a repository can hold several projects.
+        let mut kept: BTreeMap<String, String> = std::fs::read(&file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let before = kept.get(&config.project_id).cloned();
+        if before.as_ref() == Some(&config.default_env) || (before.is_some() && !uses_default) {
+            return None;
+        }
+        kept.insert(config.project_id.clone(), config.default_env.clone());
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = replace_file(&file, pretty_json(&kept).ok()?.as_bytes());
+        }
+        before
+    }
+
     /// Load and parse an environment's roster.
     pub fn load_roster(&self, env: &str) -> Result<Roster> {
         let path = self.roster_path(env);

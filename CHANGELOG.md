@@ -51,6 +51,10 @@ into that version's GitHub release notes.
   project with `--dir` where the current folder does not find it. `bitfort --env production get` could
   tell you to run `bitfort rotate`, which signed the vault of the default environment, and `run` could
   tell you to run `bitfort unset` there.
+- A `git` command that a message prints acts on the named path only. A folder name with characters
+  that the shell or Git acts on could make a pasted command run something else or change a file of
+  another project in the repository. This is so in 0.4.0 and older: read such a command before you
+  paste it there.
 
 ## 0.4.0 - 2026-12-26
 

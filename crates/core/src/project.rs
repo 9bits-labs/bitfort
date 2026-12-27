@@ -791,6 +791,17 @@ fn config_name(path: &[u8]) -> bool {
         && std::str::from_utf8(file).is_ok_and(|file| fold_name(file) == CONFIG_FILE)
 }
 
+/// [`dotenv::shell_word`] of `word` for a git command in a message, or a placeholder where no
+/// command can hold it. Whoever can push names the folders in a path, and a person pastes this.
+fn printed(word: &str) -> String {
+    dotenv::shell_word(word.as_ref()).unwrap_or_else(|| "'<PATH>'".into())
+}
+
+/// [`printed`] of the pathspec that names `path`, from the top of the work tree, and nothing else.
+fn printed_from_top(path: &str) -> String {
+    printed(&format!(":(top,literal){path}"))
+}
+
 /// The names `dir` lists, none when it cannot be read.
 fn names_in(dir: &Path) -> Vec<OsString> {
     std::fs::read_dir(dir)
@@ -1702,11 +1713,13 @@ impl Project {
         }
         if let Some(other) = tracked_as(root, "icase,literal", &lexical)? {
             if git::ignores_case(root)? {
+                let rename = format!("git mv -- {} {}", printed(&other), printed(&lexical));
                 let other = crate::dotenv::escaped(other.as_bytes());
                 return Err(Error::Verification(format!(
                     "git tracks the '{env}' vault as {other}, not as {lexical}. History is \
                      read at the exact name, so a vault recorded under another one escapes \
-                     rollback protection. Rename it back with `git mv {other} {lexical}`."
+                     rollback protection. Rename it back in the top folder of the work tree \
+                     with `{rename}`."
                 )));
             }
         }
@@ -2706,10 +2719,9 @@ impl Project {
         // the work-tree root.
         let repair = |tracked: &str, exact: &str| {
             format!(
-                "Run `git rm --cached -r -- \":(top,literal){}\"` and then `git add -- \
-                 \":(top,literal){}\"`.",
-                dotenv::escaped(tracked.as_bytes()),
-                dotenv::escaped(exact.as_bytes())
+                "Run `git rm --cached -r -- {}` and then `git add -- {}`.",
+                printed_from_top(tracked),
+                printed_from_top(exact)
             )
         };
         // The project folder's path from the work-tree root, and a path below it from there.
@@ -2935,12 +2947,7 @@ impl Project {
             let named: Vec<&str> = marks.iter().map(|(_, name)| *name).collect();
             let undo: Vec<String> = marks
                 .iter()
-                .map(|(_, name)| {
-                    format!(
-                        "`git update-index --no-{name} -- {}`",
-                        dotenv::quoted_path(Path::new(path))
-                    )
-                })
+                .map(|(_, name)| format!("`git update-index --no-{name} -- {}`", printed(path)))
                 .collect();
             return Err(Error::Verification(format!(
                 "git stores {} in another form than the file on disk, and the file is marked {}, \
@@ -2971,7 +2978,7 @@ impl Project {
         let keep_disk = "`git add --renormalize .bitfort` and a commit keep the file on disk";
         let keep_stored = format!(
             "`git checkout -- {}` restores the stored copy",
-            dotenv::quoted_path(Path::new(path))
+            printed_from_top(path)
         );
         let repair = match (reads(&on_disk), reads(&blob)) {
             (Some(true), Some(false)) => {
@@ -4899,6 +4906,116 @@ mod tests {
         }
     }
 
+    /// Run every git command in backticks in `err`, as a person pastes them at `top`, and check that
+    /// the shell ran nothing from the name of the project folder, which holds `$(touch pwned)`.
+    /// Returns the commands.
+    #[cfg(unix)]
+    fn paste_commands(err: &Error, top: &Path) -> Vec<String> {
+        let message = err.to_string();
+        let commands: Vec<String> = message
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|part| part.starts_with("git "))
+            .map(str::to_string)
+            .collect();
+        assert!(!commands.is_empty(), "{message}");
+        for command in &commands {
+            std::process::Command::new("sh")
+                .args(["-c", command])
+                .current_dir(top)
+                .output()
+                .unwrap();
+            assert!(!top.join("pwned").exists(), "{command}");
+        }
+        commands
+    }
+
+    /// Regression: these messages put a path in double quotes, or in none, so a pasted command ran
+    /// what the name of a folder holds. Whoever can push names the folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_printed_git_command_runs_nothing_from_a_folder_name() {
+        const FOLDER: &str = "App$(touch pwned)";
+        let project_in = |repo: &Path| {
+            let app = repo.join(FOLDER);
+            std::fs::create_dir(&app).unwrap();
+            let (project, _) = init_project_at(&app);
+            git_init(repo);
+            git_commit_all(repo, "v1");
+            project
+        };
+
+        // A signed file that git tracks under a second path.
+        let repo = tempfile::tempdir().unwrap();
+        let project = project_in(repo.path());
+        let other = project.env_dir("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::hard_link(project.roster_path("development"), other.join(ROSTER_FILE)).unwrap();
+        git_commit_all(repo.path(), "a second name");
+        let commands = paste_commands(&refusal(project.verify_roster("development")), repo.path());
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        let tracked = run_git(repo.path(), &["ls-files"]);
+        assert!(!tracked.contains("/other/"), "{tracked}");
+
+        // The vault, tracked under another case.
+        let repo = tempfile::tempdir().unwrap();
+        let project = project_in(repo.path());
+        let root = repo.path().canonicalize().unwrap();
+        run_git(&root, &["config", "core.ignorecase", "true"]);
+        let vault = format!("{FOLDER}/.bitfort/environments/development/vault.enc");
+        let id = run_git(&root, &["rev-parse", &format!("HEAD:{vault}")]);
+        run_git(&root, &["rm", "-q", "-r", "--cached", "."]);
+        let entry = format!("100644,{},{}", id.trim(), vault.replace("App", "app"));
+        run_git(
+            &root,
+            &[
+                "-c",
+                "core.ignorecase=false",
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &entry,
+            ],
+        );
+        let err = project.history_rel("development", &root).unwrap_err();
+        let commands = paste_commands(&err, &root);
+        assert!(commands[0].starts_with("git mv -- "), "{commands:?}");
+
+        // A file on disk in another form than the stored one, with a mark and with none.
+        for marked in [false, true] {
+            let repo = tempfile::tempdir().unwrap();
+            let project = project_in(repo.path());
+            let root = repo.path();
+            let rule = root.join(".gitattributes");
+            std::fs::write(
+                &rule,
+                format!("{ROSTER_FILE} working-tree-encoding=CP037\n"),
+            )
+            .unwrap();
+            let converted = project.roster_path("development");
+            std::fs::remove_file(&converted).unwrap();
+            run_git(root, &["checkout", "--", "."]);
+            make_older_than_the_index(&converted);
+            run_git(root, &["update-index", "--refresh"]);
+            std::fs::remove_file(&rule).unwrap();
+            let path = format!("{FOLDER}/.bitfort/environments/development/{ROSTER_FILE}");
+            if marked {
+                run_git(root, &["update-index", "--assume-unchanged", &path]);
+            }
+            let commands = paste_commands(&refusal(project.verify_roster("development")), root);
+            let want = if marked {
+                "git update-index --no-"
+            } else {
+                "git checkout -- "
+            };
+            assert!(commands[0].starts_with(want), "{commands:?}");
+            // `h` is the tag of a file with the mark, `H` of one with none.
+            let tags = run_git(root, &["ls-files", "-v", "--", &path]);
+            assert!(tags.starts_with("H "), "{tags}");
+        }
+    }
+
     #[test]
     fn a_file_listed_under_another_name_is_named_otherwise() {
         let dir = tempfile::tempdir().unwrap();
@@ -4938,8 +5055,8 @@ mod tests {
         let err = refusal(project.verify_roster("development"));
         assert!(
             matches!(&err, Error::Verification(m)
-                if m.contains("\":(top,literal)app/.bitfort/environments/other\"")
-                    && m.contains("\":(top,literal)app/.bitfort/environments/development\"")),
+                if m.contains("':(top,literal)app/.bitfort/environments/other'")
+                    && m.contains("':(top,literal)app/.bitfort/environments/development'")),
             "{err:?}"
         );
     }

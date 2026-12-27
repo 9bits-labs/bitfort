@@ -650,6 +650,28 @@ fn status_names_a_dotenv_file_that_holds_a_vault_value() {
         .stdout(predicate::str::contains(SECRET).not());
 }
 
+/// Regression: git read the name in the printed `git rm --cached` as a pattern, and took other files
+/// out of the index too.
+#[test]
+fn the_printed_git_rm_names_one_env_file() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    bf(dir, &f.id)
+        .args(["set", "API_KEY=hunter2hunter2"])
+        .assert()
+        .success();
+    std::fs::write(dir.join(".env.a*"), "API_KEY=hunter2hunter2\n").unwrap();
+    std::fs::write(dir.join(".env.ab"), "PORT=1\n").unwrap();
+    git(dir, &["add", "-f", "."]);
+    let out = bf(dir, &f.id).arg("status").output().unwrap();
+    run_printed(&String::from_utf8(out.stdout).unwrap(), " rm ", dir);
+    let tracked = git_command(dir)
+        .args(["ls-files", ".env.a*"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&tracked.stdout), ".env.ab\n");
+}
+
 /// A file git tracks has its value in history: a failure, with `git rm --cached` and a change
 /// of the credential as the next step. The exit code of `status` does not change.
 #[test]

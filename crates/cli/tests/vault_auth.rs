@@ -2172,6 +2172,43 @@ fn a_vault_stops_in_the_old_folder(join: &str, current: &str, other: &str, rotat
     }
 }
 
+/// Regression: git read the path in the printed `git checkout` as a pattern, so for a project in `a*`
+/// the command also put an older vault back in `ab`.
+#[test]
+fn the_printed_git_checkout_restores_the_vault_of_one_project() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let [starred, other] = ["a*", "ab"].map(|folder| dir.join(folder));
+    for at in [&starred, &other] {
+        std::fs::create_dir(at).unwrap();
+        for args in [&["init", "--yes"][..], &["set", "K=first"]] {
+            bf(at, &f.id).args(args).assert().success();
+        }
+    }
+    git_commit_all(dir, "first");
+    let older = std::fs::read(vault_path(&starred, ENV)).unwrap();
+    let set = |at: &std::path::Path| {
+        bf(at, &f.id)
+            .args(["--yes", "set", "K=second"])
+            .assert()
+            .success();
+    };
+    set(&starred);
+    git_commit_all(dir, "second");
+    set(&other);
+    std::fs::write(vault_path(&starred, ENV), older).unwrap();
+
+    let out = bf(&starred, &f.id).args(["get", "K"]).output().unwrap();
+    run_printed(&String::from_utf8(out.stderr).unwrap(), " checkout ", dir);
+    for at in [&starred, &other] {
+        bf(at, &f.id)
+            .args(["get", "K"])
+            .assert()
+            .success()
+            .stdout("second\n");
+    }
+}
+
 /// Regression: git read the old path in the printed `git rm` as a pattern, so with a folder named
 /// `a*` it also removed the vault in the new one, or as an option. Whoever can push names the folder.
 #[test]

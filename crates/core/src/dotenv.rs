@@ -350,11 +350,11 @@ pub fn is_template(name: &[u8]) -> bool {
 
 /// A file name as one shell word, for a command a user pastes or an agent runs: bare when it
 /// is plain, else in single quotes ([`shell_quote`]), so nothing in the name runs. `None` for a
-/// name that holds a control character or is not UTF-8, which no command shown on a terminal
-/// can hold.
+/// name that no command shown on a terminal can hold: one that is not UTF-8, or that has a
+/// control character or one that changes how the text around it is shown.
 pub fn shell_word(name: &OsStr) -> Option<String> {
     let name = name.to_str()?;
-    if name.chars().any(char::is_control) {
+    if name.chars().any(|c| c.is_control() || changes_layout(c)) {
         return None;
     }
     if !name.is_empty()
@@ -367,6 +367,18 @@ pub fn shell_word(name: &OsStr) -> Option<String> {
     let mut word = String::new();
     shell_quote(&mut word, name);
     Some(word)
+}
+
+/// [`shell_word`] of a path for a git command that reads a pathspec, such as `add`, `checkout`,
+/// `log` and `rm`. Git reads some names as a pattern, and whoever can push names the folders, so
+/// such a path is marked as literal: the command then acts on no other file. A path that starts
+/// with `-` still needs a `--` before it.
+pub fn pathspec(path: &Path) -> Option<String> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let plain = !bytes.starts_with(b":") && !bytes.iter().any(|b| b"*?[\\".contains(b));
+    let mut spec = std::ffi::OsString::from(if plain { "" } else { ":(literal)" });
+    spec.push(path);
+    shell_word(&spec)
 }
 
 /// The prefix dotenvx writes in front of each value it encrypts: a value that starts with it is
@@ -802,6 +814,19 @@ WITH_HASH=abc#notacomment
         }
     }
 
+    #[test]
+    fn a_pathspec_is_literal_where_git_reads_a_pattern() {
+        let spec = |path: &str| pathspec(Path::new(path));
+        assert_eq!(spec(".env").as_deref(), Some(".env"));
+        assert_eq!(spec("/a b/c").as_deref(), Some("'/a b/c'"));
+        for pattern in ["a*", "a?", "[ab]", "a\\b", ":a"] {
+            let literal = format!("':(literal){pattern}'");
+            assert_eq!(spec(pattern), Some(literal), "{pattern}");
+        }
+        assert_eq!(spec("a:b").as_deref(), Some("'a:b'"));
+        assert_eq!(spec("a\nb"), None);
+    }
+
     /// A plain name is bare, any other is quoted so the shell runs nothing in it, and a name
     /// with a control character or one that is not UTF-8 is no word at all.
     #[test]
@@ -815,6 +840,7 @@ WITH_HASH=abc#notacomment
         assert_eq!(word(".env.it's").as_deref(), Some("'.env.it'\\''s'"));
         assert_eq!(word("").as_deref(), Some("''"));
         assert_eq!(word(".env.\x1b[31m"), None);
+        assert_eq!(word(".env.\u{202e}cod"), None);
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;

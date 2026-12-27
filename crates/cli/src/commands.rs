@@ -2838,8 +2838,7 @@ pub fn resolve(ui: &Ui, start: Option<&Path>, env: Option<&str>, side: Option<Si
     )?;
     report_merge_effect(ours, &vault)?;
     if ui.interactive() {
-        if let Some(path) = dotenv::shell_word(typed(project, &project.vault_path(env)).as_os_str())
-        {
+        if let Some(path) = dotenv::pathspec(&typed(project, &project.vault_path(env))) {
             ui.hint(&format!("to finish the merge, stage it:  git add {path}"))?;
         }
     }
@@ -3222,7 +3221,7 @@ impl Plaintext {
             .iter()
             .find(|f| f.tracked && !f.found.values.is_empty())
             .or_else(|| self.files.iter().find(|f| f.tracked && !f.template))?;
-        let remove = match dotenv::shell_word(file.typed.as_os_str()) {
+        let remove = match dotenv::pathspec(&file.typed) {
             Some(word) => format!("run `git rm --cached {word}`"),
             None => "remove it from git with `git rm --cached`".to_string(),
         };
@@ -4089,7 +4088,7 @@ fn rebase_way_out(
 ) -> anyhow::Error {
     let steps = during.and_then(|during| {
         // The folders above `.bitfort` are the repository's choice, and the user pastes this.
-        let dir = dotenv::shell_word(typed(project, &project.env_dir(env)).as_os_str())?;
+        let dir = dotenv::pathspec(&typed(project, &project.env_dir(env)))?;
         let redo = format!(
             "repeat your own `bitfort set` or `bitfort member` changes, then `git add {dir}` and \
              `git rebase --continue`"
@@ -4176,7 +4175,7 @@ fn unknown_side(
          Take the environment folder from `HEAD`, and repeat your own `bitfort set` or `bitfort \
          member` changes."
     );
-    match dotenv::shell_word(typed(project, &project.env_dir(env)).as_os_str()) {
+    match dotenv::pathspec(&typed(project, &project.env_dir(env))) {
         Some(dir) => Failure::hinted(why, format!("git checkout HEAD -- {dir}")),
         None => anyhow!(why),
     }
@@ -4198,12 +4197,7 @@ fn moved_in_merge(
     let root = project.git_root().ok().flatten();
     let git = git_in(root.as_deref().unwrap_or(project.root()));
     let path = match err {
-        // `literal`: whoever can push names the old folder, and git reads a path as a pattern.
-        bitfort_core::Error::MovedInMerge { path, .. } => {
-            let mut spec = std::ffi::OsString::from(":(top,literal)");
-            spec.push(path);
-            dotenv::shell_word(&spec)
-        }
+        bitfort_core::Error::MovedInMerge { path, .. } => dotenv::pathspec(path),
         _ => None,
     };
     let path = path.as_deref().unwrap_or("'<PATH>'");
@@ -4472,7 +4466,7 @@ fn old_format_side(
     env: &str,
     err: &bitfort_core::Error,
 ) -> anyhow::Error {
-    let path = dotenv::shell_word(project.vault_path(env).as_os_str());
+    let path = dotenv::pathspec(&project.vault_path(env));
     let log = path.map(|path| format!(" -- {path}")).unwrap_or_default();
     let rotate = suggested(project, env, "rotate");
     let again = |abort| {
@@ -4503,7 +4497,7 @@ fn old_format(
     env: &str,
     err: &bitfort_core::Error,
 ) -> anyhow::Error {
-    let path = dotenv::shell_word(project.vault_path(env).as_os_str());
+    let path = dotenv::pathspec(&project.vault_path(env));
     let rotate = suggested(project, env, "rotate");
     let way_out = match (err, path) {
         (
@@ -4561,14 +4555,15 @@ fn check_replay(
         Use::Read | Use::Rewrite | Use::Ancestor => {
             // The absolute path, quoted: git resolves a relative one against the current
             // folder, and bitfort runs from any folder of the project.
-            let path = dotenv::shell_word(project.vault_path(env).as_os_str());
+            let vault = project.vault_path(env);
+            let path = dotenv::pathspec(&vault);
             // The command that restores the newer version, where there is one to restore.
             let restore = match (&replay.by, &path) {
                 (Replacement::Newer(commit), Some(path)) => Some(format!(
                     "git checkout {} -- {path}",
                     bitfort_core::git::short(commit)
                 )),
-                (Replacement::Moved { commit, from }, Some(path)) => {
+                (Replacement::Moved { commit, from }, _) => {
                     let mut object =
                         std::ffi::OsString::from(format!("{}:", bitfort_core::git::short(commit)));
                     object.push(bitfort_core::git::path_from_bytes(from));
@@ -4580,7 +4575,8 @@ fn check_replay(
                         "git -c core.precomposeunicode=false"
                     };
                     dotenv::shell_word(&object)
-                        .map(|object| format!("{git} cat-file blob {object} > {path}"))
+                        .zip(dotenv::shell_word(vault.as_os_str()))
+                        .map(|(object, path)| format!("{git} cat-file blob {object} > {path}"))
                 }
                 _ => None,
             };

@@ -1,0 +1,64 @@
+# Settings for cargo-nextest (https://nexte.st), which runs the tests of each mutant
+# (.cargo/mutants.toml). `cargo test` can stop only after a whole test binary, and one failing test
+# is enough to catch a mutant.
+
+# `terminate` needs this version; an older one would only warn.
+nextest-version = "0.9.111"
+
+[profile.mutants]
+fail-fast = { max-fail = 1, terminate = "immediate" }
+status-level = "fail"
+final-status-level = "fail"
+
+# The order decides how long a caught mutant takes, and changes no result: a mutant that no test
+# catches runs every test. First, fast tests that caught the most mutants per second in the CI runs
+# of December 2026. A test that is renamed or removed leaves the list with no error, and new code
+# needs no entry: a list from older runs did as well on the mutants of a later pull request.
+[[profile.mutants.overrides]]
+filter = '''
+test(=e2e::a_command_run_again_reads_the_kept_history)
+| test(=identity::a_read_only_agent_cannot_write)
+| test(=anchor::a_linked_config_that_reads_as_another_project_does_not_hide_a_rotation)
+| test(=scan::the_hook_of_a_project_below_the_root_runs_from_the_root)
+| test(=e2e::init_leaves_an_ignored_agents_md_out_of_the_git_add_hint)
+| test(=git::tests::repo_state_distinguishes_outside_no_commits_full_and_shallow)
+| test(=e2e::run_propagates_child_exit_code)
+| test(=git::tests::empty_tree_like_names_the_empty_tree_of_either_hash_function_with_no_git)
+| test(=import_dotenvx::status_names_the_dotenvx_import_and_not_dotenvx_keys)
+| test(=vault::tests::oversized_keys_reports_only_values_past_the_limit)
+| test(=vault_auth::a_newer_vault_where_the_project_is_now_is_restored_with_a_checkout)
+| test(=project::tests::the_keyless_replay_check_tells_no_vault_from_one_it_cannot_read)
+| test(=project::tests::a_marked_block_is_replaced_in_place)
+| test(=project::tests::a_staged_signed_file_that_is_not_the_file_on_disk_is_refused)
+| test(=project::tests::a_file_that_cannot_be_read_is_left_alone)
+| test(=project::tests::agent_files_to_commit_leaves_out_the_commit_and_what_git_ignores)
+| test(=e2e::init_adds_the_dotenv_rule_where_git_does_not_ignore_dotenv)
+| test(=project::tests::a_newer_version_in_an_outer_repository_is_named_as_the_replacement)
+| test(=e2e::init_adds_the_block_to_an_existing_claude_md)
+| test(=git::tests::path_history_reads_what_a_tree_holds_at_any_path)
+| test(=project::tests::a_crlf_checkout_can_stage_its_signed_files)
+| test(=project::tests::commit_init_commits_the_project_its_gitignore_and_the_created_files_only)
+| test(=run_signals::the_terminal_goes_back_to_the_group_that_held_it)
+| test(=e2e::verify_strict_fails_outside_git_but_bare_passes)
+| test(=json::verify_json_reports_an_unverified_roster)
+| test(=status::status_fails_every_tracked_dotenv_file_but_a_template)
+| test(=vault::format_vectors::vault_payload_signing_bytes_are_pinned)
+| test(=history::tests::a_walk_cut_into_ranges_finds_what_one_walk_finds)
+| test(=identity::agent_json_carries_the_key_and_its_environment)
+'''
+priority = 100
+
+# One slow test that catches what few others do.
+[[profile.mutants.overrides]]
+filter = 'test(=tamper_matrix::every_command_refuses_every_tamper_it_reads)'
+priority = 60
+
+# Most mutants are in this crate, and its unit tests are fast.
+[[profile.mutants.overrides]]
+filter = 'package(bitfort-core)'
+priority = 50
+
+# Generated tests: slow, and they seldom catch a mutant that no other test does.
+[[profile.mutants.overrides]]
+filter = 'test(/^(model|histories)::/)'
+priority = -50

@@ -63,13 +63,14 @@ is safe to run. Two more ci.yml jobs gate nothing in the ruleset: `coverage repo
 the job summary and an HTML artifact, no threshold) and `e2e release` (e2e.rs against a release
 build). `lint.yml` lints
 the workflows. `mutants.yml` runs cargo-mutants on the lines each pull request changes, and on
-the whole scope each week; `.cargo/mutants.toml` sets the scope and says what to do with a
-missed mutant. `release.yml` builds the release archives (macOS and static-musl Linux, arm64 and
-x86_64) and the Homebrew formula with dist (`dist-workspace.toml`) on each pull request
-that changes more than documents (`paths-ignore` lists them), and publishes them on a version tag;
-its header lists the hand edits that `dist generate` would undo. The formula job runs only for a
-stable tag, so `formula-rehearsal.yml` runs its commit step against a branch of the tap, then
-installs from it, for each pull request that changes release.yml.
+the whole scope each week; `.cargo/mutants.toml` sets the scope and says what to do with a missed
+mutant, and `.config/nextest.toml` sets the order of the tests. `release.yml` builds the release
+archives (macOS and static-musl Linux, arm64 and x86_64) and the Homebrew formula with dist
+(`dist-workspace.toml`) on each pull request that changes more than documents (`paths-ignore` lists
+them), and publishes them on a version tag; its header lists the hand edits that `dist generate`
+would undo. The formula job runs only for a stable tag, so `formula-rehearsal.yml` runs its commit
+step against a branch of the tap, then installs from it, for each pull request that changes
+release.yml.
 CI does not replace this loop: it does not drive the command you changed, and it runs no
 review.
 
@@ -108,7 +109,7 @@ cargo test -p bitfort-core version_is_reported   # one test by name
 cargo run -p bitfort -- --version                # run the CLI without building a path
 cargo build --release                            # optimized binary at target/release/bitfort
 ./scripts/check-cli-build.sh                     # dependency audit (see invariant 5)
-cargo mutants -j 4 --in-diff <(git diff "$(git merge-base main HEAD)")  # lines you changed
+cargo mutants -j 4 --in-diff <(git diff "$(git merge-base main HEAD)")  # lines you changed; needs cargo-nextest
 cargo llvm-cov --workspace                       # coverage table, as the `coverage report` job
 cargo test --release -p bitfort --test suite e2e::  # e2e.rs against a release build
 cargo +nightly fuzz run vault fuzz/corpus/vault fuzz/seeds/vault -- -max_total_time=300  # fuzz/README.md

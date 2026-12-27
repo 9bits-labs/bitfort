@@ -2062,19 +2062,26 @@ fn a_gitattributes_rule_that_converts_the_signed_files_is_refused() {
 /// found nothing to resolve.
 #[test]
 fn a_merge_that_stopped_on_the_vault_in_the_old_folder_is_refused() {
-    a_merge_stops_in_the_old_folder("moved", "main", "--theirs");
+    a_vault_stops_in_the_old_folder("merge", "moved", "main", "--theirs");
 }
 
 /// Regression: the message told the person to move the folder on the branch that had moved it, and
 /// said that `git rm` gives up the changes of the other branch, which were their own.
 #[test]
 fn a_merge_of_a_branch_that_moved_the_folder_names_the_right_way_out() {
-    a_merge_stops_in_the_old_folder("main", "moved", "--ours");
+    a_vault_stops_in_the_old_folder("merge", "main", "moved", "--ours");
 }
 
-/// Merge `other` into `current`, where `moved` moved the folder and `main` rotated `K`, which is on
-/// the side `rotated`.
-fn a_merge_stops_in_the_old_folder(current: &str, other: &str, rotated: &str) {
+/// Regression: the steps ended in another rebase, which replays the older commit of the vault first
+/// and stops in the same place again.
+#[test]
+fn a_rebase_that_stopped_on_the_vault_in_the_old_folder_names_a_merge() {
+    a_vault_stops_in_the_old_folder("rebase", "main", "moved", "--ours");
+}
+
+/// `git <join> <other>` on `current`, where `moved` moved the folder and `main` rotated `K`. Then
+/// the steps that the message gives, up to `resolve`, which finds the rotation on the side `rotated`.
+fn a_vault_stops_in_the_old_folder(join: &str, current: &str, other: &str, rotated: &str) {
     let f = init_git_project();
     let dir = f.dir.path();
     let set = |at: &std::path::Path, secret: &str| {
@@ -2100,7 +2107,7 @@ fn a_merge_stops_in_the_old_folder(current: &str, other: &str, rotated: &str) {
     git_commit_all(dir, "rotate K");
 
     git(dir, &["checkout", "-q", current]);
-    assert!(!git_try(dir, &["merge", other]));
+    assert!(!git_try(dir, &[join, other]));
     for args in [&["get", "K"][..], &["set", "NEW=v"], &["resolve"]] {
         bf(&sub, &f.id)
             .args(args)
@@ -2109,12 +2116,13 @@ fn a_merge_stops_in_the_old_folder(current: &str, other: &str, rotated: &str) {
             .stdout("")
             .stderr(
                 predicate::str::contains("\".bitfort/environments/development/vault.enc\"")
-                    .and(predicate::str::contains("git merge --abort"))
+                    .and(predicate::str::contains(format!("git {join} --abort")))
+                    .and(predicate::str::contains("`git merge`, not with a rebase"))
                     .and(predicate::str::contains(
                         "on the branch that did not move it",
                     ))
                     .and(predicate::str::contains(
-                        "the changes made there are then lost",
+                        "the changes made at the old path are then lost",
                     )),
             );
     }
@@ -2132,7 +2140,7 @@ fn a_merge_stops_in_the_old_folder(current: &str, other: &str, rotated: &str) {
         ));
 
     // The way out that the message gives.
-    git(dir, &["merge", "--abort"]);
+    git(dir, &[join, "--abort"]);
     git(dir, &["checkout", "-q", "main"]);
     move_folder();
     git_commit_all(dir, "move the project here too");

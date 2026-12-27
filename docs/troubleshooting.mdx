@@ -354,10 +354,11 @@ One branch moved the folder that holds `.bitfort`, and the other branch changed 
 stops on the vault at the old path. The vault in the new folder does not hold the changes that were
 made at the old path, so each command that opens it refuses. To keep the changes of both branches:
 
-1. Stop the merge with `git merge --abort`.
+1. Stop the merge with `git merge --abort`, or a rebase with `git rebase --abort`.
 2. Check out the branch that did not move the folder, move it in the same way with `git mv`, and
    commit. This can be your own branch.
-3. Check out your branch and merge again. Git now stops on the vault in the new folder.
+3. Check out your branch and run `git merge`, also when you began with a rebase: a rebase stops at
+   the old path again. Git now stops on the vault in the new folder.
 4. Run `bitfort resolve`, then `git add` on the vault, and commit.
 
 To keep only the vault in the new folder, run `git rm` on the path that the message names. The

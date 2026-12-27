@@ -208,6 +208,28 @@ fn all_after(ancestry: &[Parents], commits: &BTreeSet<&str>, held: &BTreeSet<&st
     commits.iter().all(|commit| after.contains(commit))
 }
 
+/// The names in `held`, each with the commits that hold it, that no other one came before: with two
+/// lines of history that a merge joined, there can be more than one. `ancestry` gives the commits,
+/// children first, and is asked only when there is something to compare.
+pub(crate) fn none_before(
+    held: BTreeMap<String, BTreeSet<&str>>,
+    ancestry: impl FnOnce() -> Result<Vec<Parents>>,
+) -> Result<BTreeSet<String>> {
+    if held.len() < 2 {
+        return Ok(held.into_keys().collect());
+    }
+    let ancestry = ancestry()?;
+    Ok(held
+        .iter()
+        .filter(|(name, commits)| {
+            !held
+                .iter()
+                .any(|(other, before)| other != *name && all_after(&ancestry, commits, before))
+        })
+        .map(|(name, _)| name.clone())
+        .collect())
+}
+
 /// Whether the roster with `digest` is one of `among`, or follows one through the rosters in
 /// `by_digest`.
 pub(crate) fn follows_one_of(
@@ -306,6 +328,45 @@ mod tests {
         Line::new(current, &f.chain, &f.anchor)
             .unwrap()
             .refuse_competitors(&links.iter().collect::<Vec<_>>(), merging, || Ok(ancestry))
+    }
+
+    #[test]
+    fn a_name_counts_when_no_other_came_before_it() {
+        let ancestry: Vec<Parents> = [
+            ("merge", vec!["later", "side"]),
+            ("later", vec!["first"]),
+            ("side", vec!["root"]),
+            ("first", vec!["root"]),
+            ("root", vec![]),
+        ]
+        .map(|(id, parents)| {
+            let parents = parents.into_iter().map(str::to_string).collect();
+            (id.to_string(), parents)
+        })
+        .to_vec();
+        let judge = |held: &[(&str, &[&'static str])]| {
+            let held = held
+                .iter()
+                .map(|(name, commits)| (name.to_string(), commits.iter().copied().collect()))
+                .collect();
+            let first = none_before(held, || Ok(ancestry.clone())).unwrap();
+            first.into_iter().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(judge(&[("x", &["first"]), ("y", &["later"])]), "x");
+        assert_eq!(judge(&[("x", &["later"]), ("y", &["first"])]), "y");
+        // The first of its commits decides, not one that holds it again.
+        assert_eq!(judge(&[("x", &["first", "merge"]), ("y", &["later"])]), "x");
+        // Neither line of a merge came first, nor either of two in one commit.
+        assert_eq!(judge(&[("x", &["first"]), ("y", &["side"])]), "x y");
+        assert_eq!(judge(&[("x", &["first"]), ("y", &["first"])]), "x y");
+        assert_eq!(
+            judge(&[("x", &["first"]), ("y", &["side"]), ("z", &["merge"])]),
+            "x y"
+        );
+        // One alone is not compared.
+        let one = BTreeMap::from([("x".to_string(), BTreeSet::from(["first"]))]);
+        let first = none_before(one, || panic!("the history is not asked for")).unwrap();
+        assert_eq!(first, BTreeSet::from(["x".to_string()]));
     }
 
     #[test]

@@ -169,7 +169,8 @@ Load-bearing. A change that breaks one is a regression even if tests pass. Detai
    roster refuses one whose anchor or `project_id` is not the first committed in HEAD's history, or
    does not match `BITFORT_ANCHOR` when that is set. The 64-bit `bf1:` form of an anchor is refused
    once the history holds the 128-bit `bf2:` one, which counts only when the keys that signed a
-   committed roster v1 give it (SPEC §4.6). Never decide from `config.toml` which project a
+   committed roster v1 give it, and no roster v1 of another anchor with the same 64 bits came before
+   that one (SPEC §4.6). Never decide from `config.toml` which project a
    commit's vault belongs to: one put beside a rotated vault would hide the rotation.
 4. **Deterministic signing bytes.** Roster and vault signatures are over RFC 8785 JCS with a
    per-payload domain tag, never ad-hoc key sorting - a byte-for-byte mismatch silently breaks

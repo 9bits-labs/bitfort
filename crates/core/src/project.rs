@@ -16,8 +16,8 @@ use crate::dotenv;
 use crate::error::{Error, Result};
 use crate::git;
 use crate::history::VaultListing;
-use crate::identity::{anchors_agree, is_full_anchor, DecryptionKey, Identity};
-use crate::lineage::{follows_one_of, Line, Link};
+use crate::identity::{anchors_agree, is_full_anchor, short_anchor, DecryptionKey, Identity};
+use crate::lineage::{follows_one_of, none_before, Line, Link};
 use crate::roster::Roster;
 use crate::vault::{NamedRoster, Vault, VaultFile};
 
@@ -675,6 +675,11 @@ fn signed_name(path: &[u8]) -> Option<(String, &'static str)> {
         .into_iter()
         .find(|name| *name == file)?;
     Some((env, file))
+}
+
+/// Whether a roster is one of the project and the environment that `current` names.
+fn of_env(current: &Roster) -> impl Fn(&Roster) -> bool + '_ {
+    |roster| roster.project_id == current.project_id && roster.env == current.env
 }
 
 /// The refusal of a `config.toml` that names `current`, where the history names `first`.
@@ -1729,7 +1734,8 @@ impl Project {
         }
         from.extend_from_slice(in_progress);
         let files = self.committed_signed_files(&[(root.to_path_buf(), from.clone())])?;
-        let rosters = self.committed_rosters(root, &files[0], env, &verified.roster)?;
+        let rosters =
+            self.committed_rosters(root, &files[0], Some(env), of_env(&verified.roster))?;
         let config = self.load_config()?;
         Line::new(
             &verified.roster,
@@ -2212,21 +2218,23 @@ impl Project {
             .collect()
     }
 
-    /// The rosters of `env`, of the same project as `current`, that `files`, from
-    /// [`Self::committed_signed_files`], hold in `repository`.
+    /// The rosters of `env`, or of every environment, that `files`, from
+    /// [`Self::committed_signed_files`], hold in `repository`, and that `wanted` accepts.
     fn committed_rosters<'a>(
         &self,
         repository: &Path,
         files: &'a [git::Written],
-        env: &str,
-        current: &Roster,
+        env: Option<&str>,
+        wanted: impl Fn(&Roster) -> bool,
     ) -> Result<CommittedRosters<'a>> {
-        let folded_env = fold_name(env);
+        let folded_env = env.map(fold_name);
         // The files named `file`, by blob id, so each is read once.
         let committed = |file: &str| {
             let mut found: BTreeMap<&str, Places> = BTreeMap::new();
             for (commit, path, id) in files {
-                if signed_name(path).is_some_and(|(env, name)| env == folded_env && name == file) {
+                if signed_name(path).is_some_and(|(env, name)| {
+                    folded_env.as_ref().is_none_or(|folded| env == *folded) && name == file
+                }) {
                     let places = found.entry(id).or_default();
                     places.paths.insert(path);
                     places.commits.insert(commit);
@@ -2235,13 +2243,12 @@ impl Project {
             let ids: Vec<String> = found.keys().map(|id| id.to_string()).collect();
             (ids, found.into_values())
         };
-        let of_this_env = |r: &Roster| r.project_id == current.project_id && r.env == current.env;
 
         let mut keys = Vec::new();
         let mut vaults = BTreeSet::new();
         let (ids, places) = committed(ROSTER_FILE);
         for (places, bytes) in places.zip(self.histories.blobs(repository, &ids)?) {
-            let Some(roster) = Roster::from_json(&bytes).ok().filter(of_this_env) else {
+            let Some(roster) = Roster::from_json(&bytes).ok().filter(&wanted) else {
                 continue;
             };
             // `signed_name` found the folders above the file, so its path has a `/`.
@@ -2265,7 +2272,7 @@ impl Project {
         let chained = read
             .rosters
             .into_iter()
-            .filter(|(_, roster)| of_this_env(roster))
+            .filter(|(_, roster)| wanted(roster))
             .map(|(key, roster)| Link::new(roster, commits.remove(&key).unwrap_or_default()))
             .collect::<Result<_>>()?;
         Ok(CommittedRosters {
@@ -2358,7 +2365,9 @@ impl Project {
         let committed = repositories
             .iter()
             .zip(&files)
-            .map(|((repository, _), files)| self.committed_rosters(repository, files, env, current))
+            .map(|((repository, _), files)| {
+                self.committed_rosters(repository, files, Some(env), of_env(current))
+            })
             .collect::<Result<Vec<_>>>()?;
 
         let line = Line::new(current, chain, &config.trust_anchor_fingerprint)?;
@@ -2404,9 +2413,15 @@ impl Project {
         // that names the project says which one is right, so the history is not asked for the first.
         let current_project = ProjectKey::of(config);
         let pinned = pin.is_some_and(AnchorPin::names_the_project);
-        for (((repository, _), head), files) in repositories.iter().zip(&heads).zip(&files) {
+        for (((repository, from), head), files) in repositories.iter().zip(&heads).zip(&files) {
             if let Some(head) = head {
-                self.refuse_another_project(&current_project, pinned, repository, head, files)?;
+                self.refuse_another_project(
+                    &current_project,
+                    pinned,
+                    (repository, from),
+                    head,
+                    files,
+                )?;
             }
         }
         // Past a shallow history's cut a newer roster can hide, so a ceiling that does not refuse
@@ -2466,8 +2481,8 @@ impl Project {
     /// A first one with the short form of the anchor is the same project as one with the 128-bit
     /// form, which `rotate` and `env add` write. Once the history holds the 128-bit form, that one
     /// counts: the short form is refused, and so is another anchor of the same 64 bits. It counts
-    /// only when the keys that signed a committed roster version 1 of this project give it. Anyone
-    /// who can push can commit any other value here, and it would refuse the real project for good.
+    /// only when it is one of [`Self::first_anchors`]. Anyone who can push can commit any other value
+    /// here, and it would refuse the real project for good.
     ///
     /// The vaults that a replacement committed still count as newer ones after it is taken out
     /// ([`Self::vault_replaced_by`]), so the real vault is refused until `rotate`. Which project a
@@ -2477,7 +2492,7 @@ impl Project {
         &self,
         current: &ProjectKey,
         pinned: bool,
-        repository: &Path,
+        (repository, from): (&Path, &[String]),
         head: &str,
         files: &[git::Written],
     ) -> Result<()> {
@@ -2508,10 +2523,10 @@ impl Project {
             .filter(|(project, _)| project.widens(current))
             .collect();
         if !widened.is_empty() {
-            let signed = self.committed_anchors(repository, files, &current.project_id)?;
+            let first = self.first_anchors(repository, from, files, current)?;
             let counts = widened
                 .into_iter()
-                .find(|(project, _)| signed.contains(&project.anchor));
+                .find(|(project, _)| first.contains(&project.anchor));
             if let Some((project, commit)) = counts {
                 return Err(if is_full_anchor(&current.anchor) {
                     another_project(project, current)
@@ -2559,34 +2574,31 @@ impl Project {
         }
     }
 
-    /// The 128-bit anchor of each identity that signed a roster version 1 of the project
-    /// `project_id`, in any environment, among `files` ([`Self::committed_signed_files`]).
-    fn committed_anchors(
+    /// The 128-bit anchors that share the first 64 bits of `current`'s and that a committed roster
+    /// version 1 of the project verifies against, in any environment, less each one that another
+    /// of them came before. Its owner signed such a roster at `init`, so whoever finds a key pair with
+    /// the same 64 bits comes later. The history is that of `from`, of which `files` are the
+    /// [`Self::committed_signed_files`].
+    fn first_anchors(
         &self,
         repository: &Path,
+        from: &[String],
         files: &[git::Written],
-        project_id: &str,
+        current: &ProjectKey,
     ) -> Result<BTreeSet<String>> {
-        let named = |file: &str| -> Vec<String> {
-            let ids: BTreeSet<&String> = files
-                .iter()
-                .filter(|(_, path, _)| signed_name(path).is_some_and(|(_, name)| name == file))
-                .map(|(_, _, id)| id)
-                .collect();
-            ids.into_iter().cloned().collect()
-        };
-        let keys = self.histories.blobs(repository, &named(ROSTER_FILE))?;
-        let chains = self.histories.chain_links(repository, &named(CHAIN_FILE))?;
-        let rosters = keys
-            .iter()
-            .filter_map(|bytes| Roster::from_json(bytes).ok())
-            .chain(chains.rosters.into_values())
-            .filter(|roster| roster.roster_version == 1 && roster.project_id == project_id);
-        let mut anchors = BTreeSet::new();
-        for roster in rosters {
-            anchors.extend(roster.signed_anchors()?);
+        let short = short_anchor(&current.anchor);
+        let rosters = self.committed_rosters(repository, files, None, |roster| {
+            roster.roster_version == 1 && roster.project_id == current.project_id
+        })?;
+        let mut held: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+        for link in rosters.all() {
+            for anchor in link.roster.signed_anchors() {
+                if short_anchor(&anchor) == short {
+                    held.entry(anchor).or_default().extend(&link.commits);
+                }
+            }
         }
-        Ok(anchors)
+        none_before(held, || git::ancestry(repository, from))
     }
 
     /// Every index entry below a `.bitfort` folder, in any ASCII case and under any folder of
@@ -3144,7 +3156,7 @@ impl Project {
             chain
                 .roster_at(1)
                 .unwrap_or(&roster)
-                .signed_anchors()?
+                .signed_anchors()
                 .into_iter()
                 .find(|signed| anchors_agree(signed, anchor))
                 .ok_or_else(|| Error::Verification("version 1 has no trust anchor".into()))?

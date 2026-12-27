@@ -331,25 +331,18 @@ impl Roster {
     /// predecessors for (see [`crate::project`]).
     pub fn is_signed_by_any(&self, keys: &HashSet<String>) -> Result<bool> {
         let bytes = self.signing_bytes()?;
-        Ok(self.has_signature_by(&bytes, |key| keys.contains(key)))
-    }
-
-    /// Whether a key that `is_key` accepts signed `bytes`, the signing bytes of this roster.
-    fn has_signature_by(&self, bytes: &[u8], is_key: impl Fn(&str) -> bool) -> bool {
-        self.signatures
-            .iter()
-            .any(|s| is_key(&s.sign_pubkey) && s.verifies(bytes))
-    }
-
-    /// The anchors of the maintainers who signed this roster: for version 1, those that it can
-    /// verify against.
-    pub(crate) fn signed_anchors(&self) -> Result<Vec<String>> {
-        let bytes = self.signing_bytes()?;
         Ok(self
-            .maintainers()
-            .filter(|m| self.has_signature_by(&bytes, |key| key == m.sign_pubkey))
-            .map(|m| m.anchor())
-            .collect())
+            .signatures
+            .iter()
+            .any(|s| keys.contains(&s.sign_pubkey) && s.verifies(&bytes)))
+    }
+
+    /// The anchors that this roster, a version 1, verifies against.
+    pub(crate) fn signed_anchors(&self) -> Vec<String> {
+        self.maintainers()
+            .map(Member::anchor)
+            .filter(|anchor| self.verify(None, anchor, 0, &self.env).is_ok())
+            .collect()
     }
 
     /// Verify this roster.

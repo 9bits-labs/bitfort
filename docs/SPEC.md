@@ -833,9 +833,11 @@ the form must agree, so a file cannot claim schema 2 with the short form.
 - The history of `config.toml` (§5.1) takes the two forms of one anchor for the same project. Once it
   holds the 128-bit form, a file with the short form is refused (rule 3), whatever the pin, and so
   is another 128-bit anchor with the same first 64 bits. The 128-bit form counts only when the keys
-  it stands for signed a committed roster version 1 of the project, in any environment: anyone who
-  can push can commit another value that starts the same, and it would refuse the real project for
-  good. The way out is to take the two lines from the commit that the message names.
+  it stands for signed a committed roster version 1 of the project, in any environment, and no such
+  roster of another anchor with the same 64 bits came before theirs in the commit graph (§4.5). The
+  anchor holder signed one at `init`. Without these two conditions, a value that someone else commits
+  would refuse the real project for good, also after a revert. The way out is to take the two lines
+  from the commit that the message names.
 - A `BITFORT_ANCHOR` pin of the short form is refused when `config.toml` has the 128-bit one. The
   message does not give the new value, because the pin is there to check it. A 128-bit pin works
   before the move too, and is compared in full with the keys that signed roster version 1, so CI can
@@ -852,9 +854,10 @@ Two ways to stop the commands of a project, with no other anchor accepted:
   the short form is still refused, until someone takes the two lines from that commit. The value is
   the correct one.
 - Whoever finds a key pair with the same 64 bits can commit a signed roster version 1 and its anchor.
-  After a revert the project is still refused, because the check does not ask which of two signed
-  anchors came first. A 128-bit pin with the project id is the way out, as for two projects begun on
-  two branches (§5.1).
+  When that commit is on a line of history that does not hold the project's first roster, and a merge
+  joined the two, neither came first and both are refused. A 128-bit pin with the project id is the
+  way out for the anchor, as for two projects begun on two branches (§5.1), and not for the rosters,
+  which compete as in §4.5.
 
 ---
 

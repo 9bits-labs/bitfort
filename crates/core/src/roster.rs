@@ -337,8 +337,8 @@ impl Roster {
             .any(|s| keys.contains(&s.sign_pubkey) && s.verifies(&bytes)))
     }
 
-    /// The 128-bit anchors that this roster, a version 1, verifies against and whose short form is
-    /// `short`.
+    /// The 128-bit anchors that this roster verifies against as a version 1 and whose short form is
+    /// `short`. None for a later version.
     pub(crate) fn signed_anchors(&self, short: &str) -> Vec<String> {
         self.maintainers()
             .map(Member::anchor)
@@ -653,6 +653,29 @@ mod tests {
         );
         r.sign(alice, "alice").unwrap();
         (r, alice.anchor())
+    }
+
+    #[test]
+    fn signed_anchors_are_those_of_the_maintainers_who_signed_version_1() {
+        let [alice, bob] = std::array::from_fn(|_| Identity::generate().unwrap());
+        let mut roster = Roster::new_v1(
+            "proj-1",
+            "development",
+            vec![
+                member(&alice, "alice", Role::Maintainer),
+                member(&bob, "bob", Role::Maintainer),
+            ],
+        );
+        roster.sign(&alice, "alice").unwrap();
+        let short = |id: &Identity| short_anchor(&id.anchor());
+        assert_eq!(roster.signed_anchors(&short(&alice)), [alice.anchor()]);
+        // bob did not sign, and nobody has the third one.
+        for other in [&short(&bob), "bf1:0000000000000000"] {
+            assert!(roster.signed_anchors(other).is_empty(), "{other}");
+        }
+        let mut later = roster.amend().unwrap();
+        later.sign(&alice, "alice").unwrap();
+        assert!(later.signed_anchors(&short(&alice)).is_empty());
     }
 
     #[test]

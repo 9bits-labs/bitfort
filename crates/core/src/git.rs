@@ -2509,6 +2509,25 @@ mod tests {
             .collect()
     }
 
+    /// The size of an argument here divides the limit, so a full list has no room left over.
+    #[test]
+    fn argument_lists_hold_every_path_and_fill_up_to_the_limit() {
+        let overhead = literal(b"").len() + 1 + size_of::<usize>();
+        let paths: Vec<Vec<u8>> = (0..MAX_ARGUMENTS / 256 + 1)
+            .map(|n| format!("{n:0>width$}", width = 256 - overhead).into_bytes())
+            .collect();
+        let lists = argument_lists(&paths);
+        let lengths: Vec<usize> = lists.iter().map(Vec::len).collect();
+        assert_eq!(lengths, [paths.len() - 1, 1]);
+        let held: Vec<_> = lists.into_iter().flatten().collect();
+        let all: Vec<_> = paths.iter().map(|path| literal(path)).collect();
+        assert!(held == all);
+        // One that is over the limit alone still gets a list.
+        let long = vec![b'a'; MAX_ARGUMENTS];
+        assert_eq!(argument_lists(&[long.clone(), long]).len(), 2);
+        assert!(argument_lists(&[]).is_empty());
+    }
+
     #[test]
     fn committed_blobs_returns_every_revision_newest_first() {
         let dir = tempfile::tempdir().unwrap();

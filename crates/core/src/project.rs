@@ -2537,7 +2537,8 @@ impl Project {
         let others: BTreeSet<&[u8]> = files
             .iter()
             .map(|(_, path, _)| path.as_slice())
-            .filter(|path| config_name(path) && *path != lexical)
+            .filter(|path| config_name(path))
+            .filter(|path| *path != lexical)
             .collect();
         let mut paths = vec![lexical];
         paths.extend(others.into_iter().map(<[u8]>::to_vec));
@@ -2593,7 +2594,7 @@ impl Project {
     ) -> Result<BTreeSet<String>> {
         let short = short_anchor(&current.anchor);
         let rosters = self.committed_rosters(repository, files, None, |roster| {
-            roster.roster_version == 1 && roster.project_id == current.project_id
+            roster.project_id == current.project_id
         })?;
         let mut held: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
         for link in rosters.all() {
@@ -6807,5 +6808,12 @@ mod tests {
         std::fs::create_dir(envs.join("prod uction")).unwrap();
         let err = project.environments_on_disk().unwrap_err().to_string();
         assert!(err.contains("prod uction"), "{err}");
+
+        // A folder that is not there holds none, and one that cannot be read is an error.
+        std::fs::remove_dir_all(&envs).unwrap();
+        assert!(project.environments_on_disk().unwrap().is_empty());
+        std::fs::write(&envs, "").unwrap();
+        let err = project.environments_on_disk().unwrap_err().to_string();
+        assert!(err.contains(ENVIRONMENTS), "{err}");
     }
 }

@@ -668,17 +668,22 @@ fn help_opens_with_the_package_description() {
 }
 
 #[test]
-fn anchor_shows_hex_and_six_word_phrase() {
+fn anchor_shows_hex_and_two_rows_of_six_words() {
     let f = init_project();
     let anchor = f.id.anchor();
     let words = bitfort_core::wordlist::anchor_words(&anchor).unwrap();
-    assert_eq!(words.split(' ').count(), 6);
+    let words: Vec<&str> = words.split(' ').collect();
+    assert_eq!(words.len(), 12);
+    let rows = |indent: &str, label: &str| {
+        let (first, second) = (words[..6].join(" "), words[6..].join(" "));
+        predicate::str::contains(format!("{label}{first}\n{indent}{second}\n"))
+    };
     // Default: styled readout carries both the hex source-of-truth and the word phrase.
     bf(f.dir.path(), &f.id)
         .arg("anchor")
         .assert()
         .success()
-        .stdout(predicate::str::contains(&anchor).and(predicate::str::contains(&words)));
+        .stdout(predicate::str::contains(&anchor).and(rows(&" ".repeat(16), "words       ")));
     // --share: a plain paste block for a README/Slack, carrying both.
     bf(f.dir.path(), &f.id)
         .args(["anchor", "--share"])
@@ -687,7 +692,7 @@ fn anchor_shows_hex_and_six_word_phrase() {
         .stdout(
             predicate::str::contains("verify this matches")
                 .and(predicate::str::contains(&anchor))
-                .and(predicate::str::contains(&words)),
+                .and(rows("  ", "  ")),
         );
 }
 

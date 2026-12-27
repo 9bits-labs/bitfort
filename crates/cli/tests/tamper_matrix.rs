@@ -388,6 +388,27 @@ fn tampers() -> Vec<Tamper> {
             },
         },
         Tamper {
+            name: "config.toml anchor changed after its first 64 bits",
+            hits: Roster,
+            apply: |dir, _| {
+                let project = project(dir);
+                let mut config = project.load_config().unwrap();
+                config.trust_anchor_fingerprint = same_64_bits(&config.trust_anchor_fingerprint);
+                project.save_config(&config).unwrap();
+            },
+        },
+        Tamper {
+            name: "config.toml anchor cut to its short form",
+            hits: Roster,
+            apply: |dir, _| {
+                let project = project(dir);
+                let mut config = project.load_config().unwrap();
+                config.schema_version = 1;
+                config.trust_anchor_fingerprint = short_form(&config.trust_anchor_fingerprint);
+                project.save_config(&config).unwrap();
+            },
+        },
+        Tamper {
             name: "config.toml names another project",
             hits: Roster,
             apply: |dir, _| {

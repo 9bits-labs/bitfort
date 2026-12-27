@@ -16,7 +16,7 @@ use crate::dotenv;
 use crate::error::{Error, Result};
 use crate::git;
 use crate::history::VaultListing;
-use crate::identity::{DecryptionKey, Identity};
+use crate::identity::{anchors_agree, is_full_anchor, DecryptionKey, Identity};
 use crate::lineage::{follows_one_of, Line, Link};
 use crate::roster::Roster;
 use crate::vault::{NamedRoster, Vault, VaultFile};
@@ -129,6 +129,9 @@ pub struct Verified {
     /// Whether [`ENV_ANCHOR`] pins the project from outside the repository. It matched, or there
     /// would be no `Verified`.
     pub anchor_pinned: bool,
+    /// The 128-bit trust anchor, from the keys that signed roster version 1. `config.toml` can
+    /// still hold its short form.
+    pub anchor: String,
     /// The vault's path relative to the git root, for reading its history (see
     /// [`Project::history_rel`]). `None` outside a repository.
     pub(crate) own_vault: Option<String>,
@@ -672,6 +675,24 @@ fn signed_name(path: &[u8]) -> Option<(String, &'static str)> {
         .into_iter()
         .find(|name| *name == file)?;
     Some((env, file))
+}
+
+/// The refusal of a `config.toml` that names `current`, where the history names `first`.
+fn another_project(first: &ProjectKey, current: &ProjectKey) -> Error {
+    // Unsigned fields, so any character can be in them.
+    let shown = |field: &str| dotenv::escaped(field.as_bytes());
+    Error::Verification(format!(
+        "config.toml names another project than the first one committed in this history: that one \
+         has trust anchor {} and project id {}, and this one has trust anchor {} and project id \
+         {}. Someone who can push can replace the whole `.bitfort` with their own, so every \
+         command refuses. If your team did not start the project again, take the change out with \
+         `git revert`. If a maintainer confirms the new values outside the repository, set \
+         {ENV_ANCHOR} to `<trust anchor>/<project id>` with those values.",
+        shown(&first.anchor),
+        shown(&first.project_id),
+        shown(&current.anchor),
+        shown(&current.project_id),
+    ))
 }
 
 /// Where one version of a signed file was committed in a repository.
@@ -2380,18 +2401,12 @@ impl Project {
         }
         // Decided before a cut history is reported, as the ceiling is, so a shallow submodule put
         // in place of the project folder cannot hide what the repository around it shows. A pin
-        // that names the project says which one is right, so the history is not asked.
-        if !pin.is_some_and(AnchorPin::names_the_project) {
-            let current_project = ProjectKey::of(config);
-            for (((repository, _), head), files) in repositories.iter().zip(&heads).zip(&files) {
-                if let Some(head) = head {
-                    let committed: Vec<(&[u8], &String)> = files
-                        .iter()
-                        .filter(|(_, path, _)| config_name(path))
-                        .map(|(_, path, id)| (path.as_slice(), id))
-                        .collect();
-                    self.refuse_another_project(&current_project, repository, head, &committed)?;
-                }
+        // that names the project says which one is right, so the history is not asked for the first.
+        let current_project = ProjectKey::of(config);
+        let pinned = pin.is_some_and(AnchorPin::names_the_project);
+        for (((repository, _), head), files) in repositories.iter().zip(&heads).zip(&files) {
+            if let Some(head) = head {
+                self.refuse_another_project(&current_project, pinned, repository, head, files)?;
             }
         }
         // Past a shallow history's cut a newer roster can hide, so a ceiling that does not refuse
@@ -2443,9 +2458,16 @@ impl Project {
     /// two lines of history that each began a project were merged, git cannot tell which of them
     /// came first, so both are first and one of them refuses.
     ///
-    /// `committed` are the path and blob id of every `config.toml` in that history, those of other
+    /// `files` are those of [`Self::committed_signed_files`]. They hold the `config.toml` of other
     /// projects in the repository too: the folder may have been moved from any of these paths.
-    /// Where no other project was ever committed this asks git nothing.
+    /// Where no other project was ever committed this asks git nothing. With `pinned`, a pin names
+    /// `current` with its project id, and the first project is not asked for.
+    ///
+    /// A first one with the short form of the anchor is the same project as one with the 128-bit
+    /// form, which `rotate` and `env add` write. Once the history holds the 128-bit form, that one
+    /// counts: the short form is refused, and so is another anchor of the same 64 bits. It counts
+    /// only when the keys that signed a committed roster version 1 of this project give it. Anyone
+    /// who can push can commit any other value here, and it would refuse the real project for good.
     ///
     /// The vaults that a replacement committed still count as newer ones after it is taken out
     /// ([`Self::vault_replaced_by`]), so the real vault is refused until `rotate`. Which project a
@@ -2454,19 +2476,57 @@ impl Project {
     fn refuse_another_project(
         &self,
         current: &ProjectKey,
+        pinned: bool,
         repository: &Path,
         head: &str,
-        committed: &[(&[u8], &String)],
+        files: &[git::Written],
     ) -> Result<()> {
-        let ids: BTreeSet<&String> = committed.iter().map(|(_, id)| *id).collect();
-        let ids: Vec<String> = ids.into_iter().cloned().collect();
-        let only_current = self
+        // Such a pin decides, except that it does not let the short form come back.
+        if pinned && is_full_anchor(&current.anchor) {
+            return Ok(());
+        }
+        let committed: Vec<&git::Written> = files
+            .iter()
+            .filter(|(_, path, _)| config_name(path))
+            .collect();
+        // A commit that wrote each file, by blob id.
+        let commits: BTreeMap<&String, &String> = committed
+            .iter()
+            .map(|(commit, _, id)| (id, commit))
+            .collect();
+        let ids: Vec<String> = commits.keys().map(|id| id.to_string()).collect();
+        let projects: Vec<(ProjectKey, &String)> = self
             .histories
             .blobs(repository, &ids)?
             .iter()
-            .filter_map(|bytes| ProjectKey::from_committed(bytes))
-            .all(|project| project == *current);
-        if only_current {
+            .zip(commits.into_values())
+            .filter_map(|(bytes, commit)| Some((ProjectKey::from_committed(bytes)?, commit)))
+            .collect();
+
+        let widened: Vec<_> = projects
+            .iter()
+            .filter(|(project, _)| project.widens(current))
+            .collect();
+        if !widened.is_empty() {
+            let signed = self.committed_anchors(repository, files, &current.project_id)?;
+            let counts = widened
+                .into_iter()
+                .find(|(project, _)| signed.contains(&project.anchor));
+            if let Some((project, commit)) = counts {
+                return Err(if is_full_anchor(&current.anchor) {
+                    another_project(project, current)
+                } else {
+                    Error::Verification(format!(
+                        "config.toml has the short form of the trust anchor, from bitfort 0.4 or \
+                         older, and this history holds the 128-bit form. Take the lines \
+                         `schema_version` and `trust_anchor_fingerprint` of config.toml from \
+                         commit {}.",
+                        git::short(commit)
+                    ))
+                });
+            }
+        }
+        if pinned || projects.iter().all(|(p, _)| p.agrees_with(current)) {
             return Ok(());
         }
 
@@ -2476,7 +2536,7 @@ impl Project {
         let lexical = relativize_under_root(repository, &config_path)?.into_bytes();
         let others: BTreeSet<&[u8]> = committed
             .iter()
-            .map(|(path, _)| *path)
+            .map(|(_, path, _)| path.as_slice())
             .filter(|path| *path != lexical)
             .collect();
         let mut paths = vec![lexical];
@@ -2493,24 +2553,40 @@ impl Project {
         let firsts = self
             .histories
             .first_projects(repository, head, paths, own)?;
-        if let Some(first) = firsts.iter().find(|first| *first != current) {
-            // Unsigned fields, so any character can be in them.
-            let shown = |field: &str| dotenv::escaped(field.as_bytes());
-            return Err(Error::Verification(format!(
-                "config.toml names another project than the first one committed in this \
-                 history: that one has trust anchor {} and project id {}, and this one has \
-                 trust anchor {} and project id {}. Someone who can push can replace the \
-                 whole `.bitfort` with their own, so every command refuses. If your team did \
-                 not start the project again, take the change out with `git revert`. If a \
-                 maintainer confirms the new values outside the repository, set {ENV_ANCHOR} \
-                 to `<trust anchor>/<project id>` with those values.",
-                shown(&first.anchor),
-                shown(&first.project_id),
-                shown(&current.anchor),
-                shown(&current.project_id),
-            )));
+        match firsts.iter().find(|first| !first.agrees_with(current)) {
+            Some(first) => Err(another_project(first, current)),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The 128-bit anchor of each identity that signed a roster version 1 of the project
+    /// `project_id`, in any environment, among `files` ([`Self::committed_signed_files`]).
+    fn committed_anchors(
+        &self,
+        repository: &Path,
+        files: &[git::Written],
+        project_id: &str,
+    ) -> Result<BTreeSet<String>> {
+        let named = |file: &str| -> Vec<String> {
+            let ids: BTreeSet<&String> = files
+                .iter()
+                .filter(|(_, path, _)| signed_name(path).is_some_and(|(_, name)| name == file))
+                .map(|(_, _, id)| id)
+                .collect();
+            ids.into_iter().cloned().collect()
+        };
+        let keys = self.histories.blobs(repository, &named(ROSTER_FILE))?;
+        let chains = self.histories.chain_links(repository, &named(CHAIN_FILE))?;
+        let rosters = keys
+            .iter()
+            .filter_map(|bytes| Roster::from_json(bytes).ok())
+            .chain(chains.rosters.into_values())
+            .filter(|roster| roster.roster_version == 1 && roster.project_id == project_id);
+        let mut anchors = BTreeSet::new();
+        for roster in rosters {
+            anchors.extend(roster.signed_anchors()?);
+        }
+        Ok(anchors)
     }
 
     /// Every index entry below a `.bitfort` folder, in any ASCII case and under any folder of
@@ -3056,18 +3132,29 @@ impl Project {
                 })
             })
             .map(|entry| entry.path.clone());
-        chain.verify(
-            &roster,
-            &config.trust_anchor_fingerprint,
-            guard.ceiling(),
-            &config.project_id,
-            env,
-        )?;
+        // A 128-bit pin is compared in full, whatever form `config.toml` has.
+        let anchor = pin
+            .as_ref()
+            .map_or(config.trust_anchor_fingerprint.as_str(), AnchorPin::anchor);
+        chain.verify(&roster, anchor, guard.ceiling(), &config.project_id, env)?;
+        // The signature was checked above, so only the short form asks for the keys again.
+        let anchor = if is_full_anchor(anchor) {
+            anchor.to_string()
+        } else {
+            chain
+                .roster_at(1)
+                .unwrap_or(&roster)
+                .signed_anchors()?
+                .into_iter()
+                .find(|signed| anchors_agree(signed, anchor))
+                .ok_or_else(|| Error::Verification("version 1 has no trust anchor".into()))?
+        };
         Ok(Verified {
             roster,
             chain,
             guard,
             anchor_pinned: pin.is_some(),
+            anchor,
             own_vault,
             vault_sides,
             unmerged_elsewhere,
@@ -6624,6 +6711,7 @@ mod tests {
             chain,
             guard: RollbackGuard::NoRepository,
             anchor_pinned: false,
+            anchor: alice.anchor(),
             own_vault: None,
             vault_sides: None,
             unmerged_elsewhere: None,
@@ -6670,6 +6758,7 @@ mod tests {
             chain: Chain::new(),
             guard: RollbackGuard::NoRepository,
             anchor_pinned: false,
+            anchor: alice.anchor(),
             own_vault: None,
             vault_sides: None,
             unmerged_elsewhere: None,

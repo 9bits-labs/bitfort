@@ -2,9 +2,9 @@
 source: crates/cli/tests/snapshots.rs
 ---
 {
-  "anchor": "bf1:b2ef9d3c874d8377",
+  "anchor": "bf2:b2ef9d3c874d8377b59a8637c9d498cf",
   "anchor_pinned": false,
-  "anchor_words": "real language execute attend subway romance",
+  "anchor_words": "real language execute attend subway rookie stool express daughter exchange change own",
   "environment": "development",
   "exit_code": 0,
   "member_count": 2,

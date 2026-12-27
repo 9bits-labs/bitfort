@@ -1,44 +1,40 @@
-//! Human-comparable rendering of the trust anchor: the 8 fingerprint bytes re-encoded as
-//! 6 BIP-39 English words (docs/SPEC.md §5.1). The hex fingerprint stays the source of
-//! truth; the words are a written side-by-side comparison layer (README/Slack vs terminal)
-//! that carries the *same* entropy in a form developers recognize and mistype less often.
+//! Human-comparable rendering of the trust anchor: its 16 bytes re-encoded as 12 BIP-39
+//! English words, or the 8 bytes of a short one as 6 (docs/SPEC.md §5.1). The hex fingerprint
+//! stays the source of truth; the words are a written side-by-side comparison layer
+//! (README/Slack vs terminal) that carries the *same* entropy in a form developers recognize
+//! and mistype less often.
 //!
-//! This is NOT a BIP-39 mnemonic: there is no checksum or seed derivation, just a
-//! base-2048 encoding of the raw bytes. The mapping is injective over the 64-bit anchor
-//! space, so two anchors share a word phrase only if their hex already collides - comparing
-//! words is exactly as strong as comparing hex.
+//! This is NOT a BIP-39 mnemonic: there is no checksum or seed derivation, just a base-2048
+//! encoding of the raw bytes. The mapping is injective, so two anchors share a word phrase only
+//! if their hex already collides - comparing words is exactly as strong as comparing hex.
+
+use crate::identity::anchor_bytes;
 
 /// The canonical BIP-39 English wordlist (2048 words), vendored so the CLI needs no
 /// wordlist dependency (invariant 5). Pinned by content:
 /// SHA-256 `2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda`.
 const WORDLIST: &str = include_str!("wordlist_en.txt");
 
-/// The `bf1:` prefix every fingerprint/anchor string carries (see `identity::anchor_of`).
-const ANCHOR_PREFIX: &str = "bf1:";
-
-/// Render an anchor fingerprint (`bf1:<16 hex>`) as its 6-word BIP-39 phrase, or `None`
-/// if it is not a well-formed anchor (wrong prefix or not 8 hex-encoded bytes) - callers
-/// then show the hex alone.
+/// Render an anchor as its phrase of BIP-39 words, 12 for `bf2:<32 hex>` and 6 for the short
+/// `bf1:<16 hex>`, or `None` if it is not a well-formed anchor - callers then show the hex alone.
 pub fn anchor_words(anchor: &str) -> Option<String> {
     let bytes = anchor_bytes(anchor)?;
     let words: Vec<&str> = WORDLIST.lines().collect();
-    // The 8 bytes are 64 bits; 6 words need 66, so shift left 2 to pad the low end. Each
-    // word is an 11-bit group taken MSB-first, so the phrase covers all 64 bits in order.
-    let padded = (u64::from_be_bytes(bytes) as u128) << 2;
-    let phrase = (0..6)
-        .map(|i| {
-            let index = ((padded >> (55 - 11 * i)) & 0x7FF) as usize;
-            words[index]
+    // Each word is an 11-bit group taken MSB-first. The last one is padded with zeros at the low
+    // end: 2 bits after 64, 4 after 128.
+    let bits: Vec<usize> = bytes
+        .iter()
+        .flat_map(|byte| (0..8).rev().map(move |at| usize::from(byte >> at & 1)))
+        .collect();
+    let phrase = bits
+        .chunks(11)
+        .map(|group| {
+            let index = group.iter().fold(0, |index, bit| index << 1 | bit);
+            words[index << (11 - group.len())]
         })
         .collect::<Vec<_>>()
         .join(" ");
     Some(phrase)
-}
-
-/// Parse the 8 raw bytes out of a `bf1:<16 hex>` anchor string.
-pub(crate) fn anchor_bytes(anchor: &str) -> Option<[u8; 8]> {
-    let hex = anchor.strip_prefix(ANCHOR_PREFIX)?;
-    hex::decode(hex).ok()?.try_into().ok()
 }
 
 #[cfg(test)]
@@ -83,10 +79,17 @@ mod tests {
     }
 
     #[test]
-    fn phrase_is_six_words() {
-        let phrase = anchor_words("bf1:59ecb202647caeff").unwrap();
-        assert_eq!(phrase.split(' ').count(), 6);
-        assert!(phrase.split(' ').all(|w| !w.is_empty()));
+    fn a_full_anchor_is_twelve_words_that_start_as_the_short_ones() {
+        let short = anchor_words("bf1:59ecb202647caeff").unwrap();
+        let full = anchor_words("bf2:59ecb202647caeffffffffffffffffff").unwrap();
+        let (short, full): (Vec<_>, Vec<_>) =
+            (short.split(' ').collect(), full.split(' ').collect());
+        assert_eq!((short.len(), full.len()), (6, 12));
+        assert_eq!(short[..5], full[..5]);
+        assert_ne!(short[5], full[5]);
+        // The last group is the low 7 bits (0x7F) and 4 zeros: 0x7F0 = 2032.
+        assert_eq!(full[6..11], ["zoo"; 5]);
+        assert_eq!(full[11], WORDLIST.lines().nth(2032).unwrap());
     }
 
     #[test]
@@ -104,5 +107,9 @@ mod tests {
         assert!(anchor_words("bf1:xyz").is_none()); // not hex
         assert!(anchor_words("bf1:00").is_none()); // too short (1 byte, not 8)
         assert!(anchor_words("bf1:000000000000000000").is_none()); // too long (9 bytes)
+        assert!(anchor_words("bf2:0000000000000000").is_none()); // the short length
+        assert!(anchor_words("bf1:00000000000000000000000000000000").is_none());
+        // Uppercase: not as bitfort writes it.
+        assert!(anchor_words("bf2:ABCDEF00000000000000000000000000").is_none());
     }
 }

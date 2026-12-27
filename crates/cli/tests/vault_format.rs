@@ -20,7 +20,7 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn ada() -> Identity {
+pub fn ada() -> Identity {
     Identity::from_secret_strings(
         "AGE-SECRET-KEY-PQ-1NL4HWTNZXYX527LXEFGQ9YD6Q9MTKK86DMXDQCP2HXJVVTGZPZWQ48H5T6",
         "l65v1wJvkVmayp0xCu1ZJSQK6J2Al4wk8GKYHMt8IG8=",
@@ -38,7 +38,7 @@ fn put(dir: &Path, name: &str) {
 }
 
 /// The project that 0.3.1 wrote, committed on `main`.
-fn project() -> TempDir {
+pub fn project() -> TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::create_dir_all(vault(dir).parent().unwrap()).unwrap();
@@ -52,7 +52,7 @@ fn project() -> TempDir {
     tmp
 }
 
-fn run(dir: &Path, args: &[&str]) {
+pub fn run(dir: &Path, args: &[&str]) {
     bf(dir, &ada()).args(args).assert().success();
 }
 
@@ -70,7 +70,7 @@ fn refused_with_none_to_restore(dir: &Path) {
         );
 }
 
-fn refused(dir: &Path, commands: &[&[&str]], why: &str) {
+pub fn refused(dir: &Path, commands: &[&[&str]], why: &str) {
     for args in commands {
         bf(dir, &ada())
             .args(*args)
@@ -80,7 +80,7 @@ fn refused(dir: &Path, commands: &[&[&str]], why: &str) {
     }
 }
 
-const COMMANDS: &[&[&str]] = &[
+pub const COMMANDS: &[&[&str]] = &[
     &["get", "ADDED_LATER"],
     &["list"],
     &["run", "--", "true"],

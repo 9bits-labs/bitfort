@@ -578,3 +578,13 @@ pub const NOT_INSTALL_PINS: &str = "TAG=\"$1\"\n\
                                     TAG:v9.9.9\n\
                                     set TAG=v9.9.9\n\
                                     TAGS=v9.9.9\n";
+
+/// The 64-bit form of `anchor`, as bitfort 0.4 and older wrote it.
+pub fn short_form(anchor: &str) -> String {
+    format!("bf1:{}", &anchor["bf2:".len()..][..16])
+}
+
+/// `anchor` with other digits after its first 64 bits, which are those that the older form holds.
+pub fn same_64_bits(anchor: &str) -> String {
+    format!("{}{}", &anchor[.."bf2:".len() + 16], "0".repeat(16))
+}

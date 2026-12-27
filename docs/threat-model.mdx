@@ -115,6 +115,12 @@ in these cases:
   removed the first one. A repository can hold several projects, so BitFort takes it for a new one,
   and a command run in that folder uses it.
 
+A trust anchor has 128 bits of a SHA-256 digest. A project that bitfort 0.4 or older started has 64
+bits until someone runs `bitfort rotate` or `bitfort env add`. Someone who can push, and who finds a
+key pair with the same 64 bits in about 2^64 attempts, could replace such a project and pass the
+check of the anchor. After the upgrade, run `bitfort rotate` and commit. See
+[Upgrade from 0.4 to 0.5](/docs/ci#upgrade-from-04-to-05).
+
 Set `BITFORT_ANCHOR` in CI, where no person compares the anchor. See
 [CI and headless use](/docs/ci).
 

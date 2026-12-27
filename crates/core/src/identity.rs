@@ -197,6 +197,12 @@ pub fn fingerprint_of(enc_pubkey: &str) -> String {
     format!("bf1:{}", hex::encode(&digest[..8]))
 }
 
+/// The prefix of a trust anchor: 128 bits of the digest, as 32 hex digits.
+const ANCHOR_PREFIX: &str = "bf2:";
+/// The prefix of the anchor's short form, which holds the first 64 bits of the same digest. A
+/// `config.toml` of schema 1 has this form (docs/SPEC.md §4.6).
+const SHORT_ANCHOR_PREFIX: &str = "bf1:";
+
 /// Compute the trust anchor over an identity's encryption and signing public keys.
 /// The separator prevents concatenation ambiguity between the two fields.
 pub fn anchor_of(enc_pubkey: &str, sign_pubkey: &str) -> String {
@@ -204,12 +210,66 @@ pub fn anchor_of(enc_pubkey: &str, sign_pubkey: &str) -> String {
     hasher.update(enc_pubkey.as_bytes());
     hasher.update(b"|");
     hasher.update(sign_pubkey.as_bytes());
-    format!("bf1:{}", hex::encode(&hasher.finalize()[..8]))
+    format!("{ANCHOR_PREFIX}{}", hex::encode(&hasher.finalize()[..16]))
+}
+
+/// The digest bytes of `anchor`: 16, or 8 for the short form. `None` when it is neither form as
+/// bitfort writes it.
+pub(crate) fn anchor_bytes(anchor: &str) -> Option<Vec<u8>> {
+    let (digits, length) = match anchor.strip_prefix(ANCHOR_PREFIX) {
+        Some(digits) => (digits, 32),
+        None => (anchor.strip_prefix(SHORT_ANCHOR_PREFIX)?, 16),
+    };
+    let lowercase = !digits.contains(|c: char| c.is_ascii_uppercase());
+    (digits.len() == length && lowercase).then(|| hex::decode(digits).ok())?
+}
+
+/// Whether `anchor` is a 128-bit one, and not the short form.
+pub fn is_full_anchor(anchor: &str) -> bool {
+    anchor_bytes(anchor).is_some_and(|bytes| bytes.len() == 16)
+}
+
+/// The short form of `anchor`, which is any other text itself.
+pub(crate) fn short_anchor(anchor: &str) -> String {
+    match anchor_bytes(anchor) {
+        Some(bytes) => format!("{SHORT_ANCHOR_PREFIX}{}", hex::encode(&bytes[..8])),
+        None => anchor.to_string(),
+    }
+}
+
+/// Whether `a` and `b` can be anchors of one identity: the same, or one the short form of the
+/// other. Two full anchors are compared in full.
+pub fn anchors_agree(a: &str, b: &str) -> bool {
+    a == b || short_anchor(a) == b || a == short_anchor(b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_anchor_agrees_with_the_full_one_and_two_full_ones_are_compared_in_full() {
+        let full = "bf2:59ecb202647caeff0123456789abcdef";
+        let same_start = "bf2:59ecb202647caeff0123456789abcdee";
+        let short = "bf1:59ecb202647caeff";
+        assert_eq!(short_anchor(full), short);
+        assert_eq!(short_anchor(short), short);
+        for (a, b, agree) in [
+            (full, full, true),
+            (short, short, true),
+            (short, full, true),
+            (full, short, true),
+            (full, same_start, false),
+            (full, "bf1:59ecb202647caefe", false),
+            (short, "bf1:59ecb202647caefe", false),
+            // Neither form: only equal to itself.
+            ("x", "x", true),
+            (full, "bf2:59ecb202647caeff", false),
+            (short, "bf2:59ecb202647caeff", false),
+        ] {
+            assert_eq!(anchors_agree(a, b), agree, "{a} {b}");
+        }
+    }
 
     #[test]
     fn generate_produces_distinct_wellformed_keys() {
@@ -220,7 +280,7 @@ mod tests {
         assert!(a.enc_secret().starts_with("AGE-SECRET-KEY-PQ-1"));
         assert!(a.sign_pubkey().starts_with("ed25519:"));
         assert!(a.fingerprint().starts_with("bf1:"));
-        assert!(a.anchor().starts_with("bf1:"));
+        assert!(is_full_anchor(&a.anchor()));
         assert_ne!(a.enc_pubkey(), b.enc_pubkey());
         assert_ne!(a.sign_pubkey(), b.sign_pubkey());
         assert_ne!(a.anchor(), b.anchor());

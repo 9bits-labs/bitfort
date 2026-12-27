@@ -2,8 +2,8 @@
 source: crates/cli/tests/snapshots.rs
 ---
 {
-  "anchor": "bf1:b2ef9d3c874d8377",
-  "anchor_words": "real language execute attend subway romance",
+  "anchor": "bf2:b2ef9d3c874d8377b59a8637c9d498cf",
+  "anchor_words": "real language execute attend subway rookie stool express daughter exchange change own",
   "dotenv_gitignored": true,
   "environment": "development",
   "next_step": "all set - inject secrets into a process with `bitfort run -- <cmd>`",

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::chain::Chain;
 use crate::error::{Error, Result};
 use crate::git::{self, Parents};
+use crate::identity::short_anchor;
 use crate::roster::Roster;
 
 /// A roster that a `keys.json` or a `chain.json` holds in one repository's history.
@@ -38,13 +39,15 @@ impl<'a> Link<'a> {
 pub(crate) struct Line<'a> {
     current: &'a Roster,
     chain: &'a Chain,
-    anchor: &'a str,
+    /// The short form, so that a project's version 1 competes with one whose `config.toml` holds
+    /// another 128-bit anchor of the same 64 bits.
+    anchor: String,
     /// The digest of each roster from version 1 to `current`.
     digests: Vec<String>,
 }
 
 impl<'a> Line<'a> {
-    pub fn new(current: &'a Roster, chain: &'a Chain, anchor: &'a str) -> Result<Self> {
+    pub fn new(current: &'a Roster, chain: &'a Chain, anchor: &str) -> Result<Self> {
         // A crash can leave `current` in the chain too ([`Chain::verify`]).
         let digests = chain
             .rosters
@@ -56,7 +59,7 @@ impl<'a> Line<'a> {
         Ok(Self {
             current,
             chain,
-            anchor,
+            anchor: short_anchor(anchor),
             digests,
         })
     }
@@ -76,7 +79,7 @@ impl<'a> Line<'a> {
             self.chain.roster_at(before)
         };
         link.roster
-            .verify(previous, self.anchor, 0, &self.current.env)
+            .verify(previous, &self.anchor, 0, &self.current.env)
             .is_ok()
     }
 
@@ -116,7 +119,7 @@ impl<'a> Line<'a> {
             self.chain
                 .verify(
                     self.current,
-                    self.anchor,
+                    &self.anchor,
                     0,
                     &self.current.project_id,
                     &self.current.env,

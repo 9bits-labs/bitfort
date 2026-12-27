@@ -5,6 +5,7 @@
 mod common;
 
 mod anchor;
+mod anchor_format;
 mod docs_reference;
 mod e2e;
 mod histories;

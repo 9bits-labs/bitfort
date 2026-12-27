@@ -7,13 +7,15 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
+use crate::identity::{anchor_bytes, anchors_agree, is_full_anchor, short_anchor};
 use crate::roster::display_name;
 
 /// The variable that pins the trust anchor from outside the repository (docs/SPEC.md §5.1).
 pub const ENV_ANCHOR: &str = "BITFORT_ANCHOR";
 
-/// Current `config.toml` schema.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Current `config.toml` schema. Schema 1 holds the short form of the trust anchor (docs/SPEC.md
+/// §4.6).
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// The parsed `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +59,14 @@ impl Config {
         })?;
         crate::error::check_schema("config", config.schema_version, SCHEMA_VERSION)?;
         config.check_env_names()?;
+        let anchor = &config.trust_anchor_fingerprint;
+        if (config.schema_version >= 2) != is_full_anchor(anchor) {
+            return Err(Error::Config(format!(
+                "`trust_anchor_fingerprint` does not have the form of schema {}: `bf2:` and 32 \
+                 hex digits from schema 2 on, and `bf1:` and 16 before it",
+                config.schema_version
+            )));
+        }
         // Commands print both, and the file is unsigned: an escape sequence would change what the
         // terminal shows.
         for (field, value) in [
@@ -90,6 +100,19 @@ impl Config {
     /// Serialize to `config.toml` text.
     pub fn to_toml(&self) -> Result<String> {
         toml::to_string_pretty(self).map_err(|e| Error::Config(e.to_string()))
+    }
+
+    /// Record `anchor`, the 128-bit one, in a config that holds its short form. Any other config
+    /// stays as it is: the file can have changed since the rosters that give `anchor` were
+    /// verified. Returns whether the config changed.
+    pub fn widen_anchor(&mut self, anchor: &str) -> bool {
+        let held = &self.trust_anchor_fingerprint;
+        let widens = held != anchor && *held == short_anchor(anchor);
+        if widens {
+            self.schema_version = SCHEMA_VERSION;
+            self.trust_anchor_fingerprint = anchor.to_string();
+        }
+        widens
     }
 
     /// Whether `env` is a declared environment of this project.
@@ -136,6 +159,20 @@ impl ProjectKey {
         }
     }
 
+    /// Whether both name one project, whose anchor either can hold in the short form.
+    pub(crate) fn agrees_with(&self, other: &Self) -> bool {
+        self.project_id == other.project_id && anchors_agree(&self.anchor, &other.anchor)
+    }
+
+    /// Whether this names the project of `other` by another 128-bit anchor, which `other` holds the
+    /// short form of or shares the first 64 bits with.
+    pub(crate) fn widens(&self, other: &Self) -> bool {
+        is_full_anchor(&self.anchor)
+            && self.anchor != other.anchor
+            && self.project_id == other.project_id
+            && short_anchor(&self.anchor) == short_anchor(&other.anchor)
+    }
+
     /// The project a committed `config.toml` names, or `None` when the file names none. Only the
     /// two fields are read, so a file that another build wrote with more of them still counts.
     pub(crate) fn from_committed(bytes: &[u8]) -> Option<Self> {
@@ -179,11 +216,11 @@ impl AnchorPin {
         };
         let is_id = |id: &str| id.len() == 32 && hex::decode(id).is_ok();
         if value.contains(|c: char| c.is_ascii_uppercase())
-            || crate::wordlist::anchor_bytes(anchor).is_none()
+            || anchor_bytes(anchor).is_none()
             || project_id.is_some_and(|id| !is_id(id))
         {
             return Err(Error::Config(format!(
-                "{ENV_ANCHOR} is not a trust anchor. Expected `bf1:` and 16 hex digits, as \
+                "{ENV_ANCHOR} is not a trust anchor. Expected `bf2:` and 32 hex digits, as \
                  `bitfort anchor` prints it, then optionally `/` and the project id"
             )));
         }
@@ -202,8 +239,17 @@ impl AnchorPin {
                  `.bitfort` is not the one your team published, or the pin is out of date"
             )))
         };
-        if self.anchor != current.anchor {
+        if !anchors_agree(&self.anchor, &current.anchor) {
             return refuse("trust anchor", &current.anchor, &self.anchor);
+        }
+        // The project's own value is not in the message: this pin does not vouch for it.
+        if is_full_anchor(&current.anchor) && !is_full_anchor(&self.anchor) {
+            return Err(Error::Verification(format!(
+                "{ENV_ANCHOR} pins {}, the short form of a trust anchor, and this project now has \
+                 the 128-bit form. Get the new anchor from a maintainer, outside the repository, \
+                 and set {ENV_ANCHOR} to it",
+                self.anchor
+            )));
         }
         match &self.project_id {
             Some(pinned) if *pinned != current.project_id => {
@@ -211,6 +257,12 @@ impl AnchorPin {
             }
             _ => Ok(()),
         }
+    }
+
+    /// The anchor to check the rosters of `current` against, which passed [`Self::check`]: the pin
+    /// is the longer one where `config.toml` still has the short form.
+    pub(crate) fn anchor(&self) -> &str {
+        &self.anchor
     }
 
     /// Whether this pin, which matches the project in use, says that this project was meant to
@@ -254,9 +306,11 @@ pub fn generate_project_id() -> Result<String> {
 mod tests {
     use super::*;
 
+    const ANCHOR: &str = "bf2:9c2a1f00000000000000000000000000";
+
     #[test]
     fn roundtrips_through_toml() {
-        let c = Config::new("abc123", "development", "bf1:9c2a1f00");
+        let c = Config::new("abc123", "development", ANCHOR);
         let text = c.to_toml().unwrap();
         assert_eq!(Config::from_toml(&text).unwrap(), c);
         assert!(!text.contains("rotated_at")); // omitted while None
@@ -265,7 +319,7 @@ mod tests {
     #[test]
     fn a_future_schema_version_is_rejected() {
         let text = r#"
-schema_version = 2
+schema_version = 3
 project_id = "x"
 default_env = "development"
 environments = ["development"]
@@ -273,8 +327,80 @@ trust_anchor_fingerprint = "bf1:0"
 "#;
         assert!(matches!(
             Config::from_toml(text),
-            Err(Error::UnsupportedSchema("config", 2, 1))
+            Err(Error::UnsupportedSchema("config", 3, 2))
         ));
+    }
+
+    #[test]
+    fn the_schema_says_which_form_the_anchor_has() {
+        let text = |schema: u32, anchor: &str| {
+            format!(
+                "schema_version = {schema}\nproject_id = \"x\"\ndefault_env = \"d\"\n\
+                 environments = [\"d\"]\ntrust_anchor_fingerprint = \"{anchor}\"\n"
+            )
+        };
+        let short = "bf1:9c2a1f0000000000";
+        let mut config = Config::from_toml(&text(1, short)).unwrap();
+        for (schema, anchor) in [(1, ANCHOR), (2, short), (2, "bf2:9c2a1f0000000000")] {
+            let err = Config::from_toml(&text(schema, anchor)).unwrap_err();
+            assert!(err.to_string().contains("does not have the form"), "{err}");
+        }
+        assert!(config.widen_anchor(ANCHOR));
+        assert_eq!(config.schema_version, SCHEMA_VERSION);
+        assert_eq!(
+            Config::from_toml(&config.to_toml().unwrap()).unwrap(),
+            config
+        );
+        // Not this one again, and not another one, whether it has the same first 64 bits or not.
+        let held = config.clone();
+        for anchor in [
+            ANCHOR,
+            "bf2:9c2a1f00000000000000000000000001",
+            "bf2:00000000000000000000000000000001",
+        ] {
+            assert!(!config.widen_anchor(anchor));
+            assert_eq!(config, held);
+        }
+        let mut other = Config::from_toml(&text(1, "bf1:0000000000000000")).unwrap();
+        assert!(!other.widen_anchor(ANCHOR));
+        assert_eq!(other.schema_version, 1);
+    }
+
+    #[test]
+    fn a_longer_anchor_widens_only_its_own_project() {
+        let key = |anchor: &str, id: &str| ProjectKey {
+            anchor: anchor.into(),
+            project_id: id.into(),
+        };
+        let current = key("bf1:9c2a1f0000000000", "x");
+        let full = key(ANCHOR, "x");
+        assert!(full.widens(&current));
+        assert!(full.widens(&key("bf2:9c2a1f00000000000000000000000001", "x")));
+        assert!(!full.widens(&full));
+        assert!(!current.widens(&full));
+        assert!(!key(ANCHOR, "y").widens(&current));
+        assert!(!full.widens(&key("bf1:9c2a1f0000000001", "x")));
+    }
+
+    #[test]
+    fn a_full_pin_is_checked_before_the_move_and_a_short_one_refused_after_it() {
+        let key = |anchor: &str| ProjectKey {
+            anchor: anchor.into(),
+            project_id: "x".into(),
+        };
+        let short = "bf1:9c2a1f0000000000";
+        let pin = AnchorPin::parse(ANCHOR).unwrap();
+        assert!(pin.check(&key(short)).is_ok());
+        assert_eq!(pin.anchor(), ANCHOR);
+        let near = "bf2:9c2a1f00000000000000000000000001";
+        assert!(pin.check(&key(near)).is_err());
+
+        let pin = AnchorPin::parse(short).unwrap();
+        assert!(pin.check(&key(short)).is_ok());
+        let err = pin.check(&key(ANCHOR)).unwrap_err().to_string();
+        assert!(err.contains("the short form"), "{err}");
+        // The value in the repository is not one to copy into the pin.
+        assert!(!err.contains("bf2:"), "{err}");
     }
 
     #[test]
@@ -353,7 +479,7 @@ trust_anchor_fingerprint = "bf1:0"
 
     #[test]
     fn has_env_reflects_membership() {
-        let c = Config::new("x", "development", "bf1:0");
+        let c = Config::new("x", "development", ANCHOR);
         assert!(c.has_env("development"));
         assert!(!c.has_env("production"));
     }
@@ -371,7 +497,7 @@ trust_anchor_fingerprint = "bf1:0"
 
     #[test]
     fn add_env_validates_and_dedups() {
-        let mut c = Config::new("x", "development", "bf1:0");
+        let mut c = Config::new("x", "development", ANCHOR);
         c.add_env("production").unwrap();
         assert!(c.has_env("production"));
         assert!(c.add_env("development").is_err()); // duplicate

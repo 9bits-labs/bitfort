@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
-use crate::identity::{anchor_of, Identity, B64, SIGN_PUBKEY_PREFIX};
+use crate::identity::{anchor_of, anchors_agree, Identity, B64, SIGN_PUBKEY_PREFIX};
 
 /// Current `keys.json` schema (mirrors `config`/`vault`; checked on every load).
 pub const SCHEMA_VERSION: u32 = 1;
@@ -37,6 +37,13 @@ pub struct Member {
     pub role: Role,
     pub added_by: String,
     pub added_at: String,
+}
+
+impl Member {
+    /// The trust anchor that this member's keys give ([`anchor_of`]).
+    pub(crate) fn anchor(&self) -> String {
+        anchor_of(&self.enc_pubkey, &self.sign_pubkey)
+    }
 }
 
 /// The longest display name a member may carry. A name is a label inside a signed payload,
@@ -317,17 +324,33 @@ impl Roster {
     /// predecessors for (see [`crate::project`]).
     pub fn is_signed_by_any(&self, keys: &HashSet<String>) -> Result<bool> {
         let bytes = self.signing_bytes()?;
-        Ok(self
-            .signatures
+        Ok(self.has_signature_by(&bytes, |key| keys.contains(key)))
+    }
+
+    /// Whether a key that `is_key` accepts signed `bytes`, the signing bytes of this roster.
+    fn has_signature_by(&self, bytes: &[u8], is_key: impl Fn(&str) -> bool) -> bool {
+        self.signatures
             .iter()
-            .any(|s| keys.contains(&s.sign_pubkey) && s.verifies(&bytes)))
+            .any(|s| is_key(&s.sign_pubkey) && s.verifies(bytes))
+    }
+
+    /// The anchors of the maintainers who signed this roster: for version 1, those that it can
+    /// verify against.
+    pub(crate) fn signed_anchors(&self) -> Result<Vec<String>> {
+        let bytes = self.signing_bytes()?;
+        Ok(self
+            .maintainers()
+            .filter(|m| self.has_signature_by(&bytes, |key| key == m.sign_pubkey))
+            .map(|m| m.anchor())
+            .collect())
     }
 
     /// Verify this roster.
     ///
     /// - `previous`: the immediately-preceding valid roster (`None` when verifying
     ///   version 1). Must be exactly `roster_version - 1`.
-    /// - `anchor_fingerprint`: the pinned trust anchor (docs/SPEC.md §5.1).
+    /// - `anchor_fingerprint`: the pinned trust anchor (docs/SPEC.md §5.1), of which the short
+    ///   form is compared on its 64 bits.
     /// - `highest_known_version`: the anti-rollback ceiling, the greatest `roster_version`
     ///   committed for this environment (0 if unknown); a lower current version is a rejected
     ///   downgrade.
@@ -393,7 +416,7 @@ impl Roster {
             }
             let anchored: HashSet<&str> = self
                 .maintainers()
-                .filter(|m| anchor_of(&m.enc_pubkey, &m.sign_pubkey) == anchor_fingerprint)
+                .filter(|m| anchors_agree(&m.anchor(), anchor_fingerprint))
                 .map(|m| m.sign_pubkey.as_str())
                 .collect();
             if anchored.is_empty() {

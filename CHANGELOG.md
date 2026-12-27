@@ -6,6 +6,15 @@ into that version's GitHub release notes.
 
 ## Unreleased
 
+- **Every member of a team and every CI job must upgrade together, and the trust anchor changes.**
+  It has 128 bits instead of 64: `bf2:` and 32 hex digits, or 12 words. This version reads a project
+  with the 64-bit anchor. `bitfort rotate` and `bitfort env add` save the 128-bit one and print it,
+  and 0.4.0 and older then cannot open the project. Publish the new anchor and set `BITFORT_ANCHOR`
+  to it in CI: a pin with the old anchor is refused after the change, and a pin with the new one
+  works before it too. Once the Git history holds the 128-bit anchor, a `config.toml` with the
+  64-bit one is refused. With 64 bits, someone who could push and found a key pair with the same
+  anchor, in about 2^64 attempts, could replace the whole `.bitfort` folder and pass the check of the
+  anchor and of the pin.
 - A command that writes a vault refuses when the files of the environment changed after it read them,
   and writes nothing. While `set KEY` waited for a value, or `resolve` for an answer, another terminal
   could change the vault. The waiting command then wrote what it had read before: a secret set in that

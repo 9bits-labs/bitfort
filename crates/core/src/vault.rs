@@ -953,9 +953,9 @@ mod format_vectors {
     }
 
     /// The key encodings a second implementation has to reproduce: `age1pq1` for the
-    /// encryption key, `ed25519:` plus standard base64 for the signing key, and `bf1:` plus the
-    /// first 8 bytes of a SHA-256 for both the display fingerprint and the trust anchor. The
-    /// anchor hashes `enc_pubkey`, a `|` separator, then `sign_pubkey`.
+    /// encryption key, `ed25519:` plus standard base64 for the signing key, `bf1:` plus the first 8
+    /// bytes of a SHA-256 for the display fingerprint, and `bf2:` plus the first 16 for the trust
+    /// anchor. The anchor hashes `enc_pubkey`, a `|` separator, then `sign_pubkey`.
     #[test]
     fn identity_encodings_are_pinned() {
         let (a, b) = identities();
@@ -967,7 +967,7 @@ mod format_vectors {
             "ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="
         );
         assert_eq!(a.fingerprint(), "bf1:1d64c3431ab76747");
-        assert_eq!(a.anchor(), "bf1:b2ef9d3c874d8377");
+        assert_eq!(a.anchor(), "bf2:b2ef9d3c874d8377b59a8637c9d498cf");
 
         assert_eq!(b.enc_pubkey(), B_PUB);
         assert_eq!(
@@ -975,7 +975,7 @@ mod format_vectors {
             "ed25519:XrfzFm7LaChQRjaOEPk1d8zCmIhrhPMA01oq6oK6uTw="
         );
         assert_eq!(b.fingerprint(), "bf1:e797a51c51c847d2");
-        assert_eq!(b.anchor(), "bf1:a2c9c16644835c77");
+        assert_eq!(b.anchor(), "bf2:a2c9c16644835c77c231de186e7dab63");
     }
 
     /// The roster's signing bytes: the domain tag, a newline, then RFC 8785 JCS over every

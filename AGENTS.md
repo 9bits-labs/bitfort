@@ -97,7 +97,8 @@ Mark each finding that survives as reproduced (give the command and its output) 
 the code only.
 
 A change to an on-disk format follows SPEC §4.6 "Format compatibility", with a test for each of its
-rules (`crates/cli/tests/vault_format.rs` has those of the vault).
+rules (`crates/cli/tests/vault_format.rs` has those of the vault, and `anchor_format.rs` those of the
+trust anchor).
 
 Every change gets test coverage: a new function gets a unit test; a bug fix gets a regression
 test that fails before the fix.
@@ -166,7 +167,9 @@ Load-bearing. A change that breaks one is a regression even if tests pass. Detai
    of the repository, which would then choose the `git` that answers.
    The trust anchor has a witness too: `config.toml` is unsigned, so every path that verifies the
    roster refuses one whose anchor or `project_id` is not the first committed in HEAD's history, or
-   does not match `BITFORT_ANCHOR` when that is set. Never decide from `config.toml` which project a
+   does not match `BITFORT_ANCHOR` when that is set. The 64-bit `bf1:` form of an anchor is refused
+   once the history holds the 128-bit `bf2:` one, which counts only when the keys that signed a
+   committed roster v1 give it (SPEC §4.6). Never decide from `config.toml` which project a
    commit's vault belongs to: one put beside a rotated vault would hide the rotation.
 4. **Deterministic signing bytes.** Roster and vault signatures are over RFC 8785 JCS with a
    per-payload domain tag, never ad-hoc key sorting - a byte-for-byte mismatch silently breaks

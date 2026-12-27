@@ -4,8 +4,8 @@ source: crates/cli/tests/snapshots.rs
 $ bitfort verify
 --- stdout
 environment:  development
-trust anchor: bf1:b2ef9d3c874d8377
-anchor words: real language execute attend subway romance
+trust anchor: bf2:b2ef9d3c874d8377b59a8637c9d498cf
+anchor words: real language execute attend subway rookie stool express daughter exchange change own
 (compare the anchor against the value published out-of-band, e.g. the README)
 anchor pin:   not set - set BITFORT_ANCHOR to the published anchor, so CI compares it
 OK: roster v2 verified, 2 member(s).

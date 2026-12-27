@@ -73,7 +73,7 @@ jobs:
     env:
       # The trust anchor that `bitfort anchor` prints, then `/` and the `project_id`
       # from `.bitfort/config.toml`. Use your own values.
-      BITFORT_ANCHOR: bf1:0123456789abcdef/0123456789abcdef0123456789abcdef
+      BITFORT_ANCHOR: bf2:0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdef
     steps:
       - uses: actions/checkout@v7
         with:
@@ -139,6 +139,32 @@ checksum comes from the same release as the archive.
 > `actions/checkout` defaults to `fetch-depth: 1`. In a shallow clone the roster still verifies
 > from `chain.json`, but BitFort cannot see the full history, so it cannot rule out an older
 > roster or an older vault. BitFort reports that, and `verify --strict` fails.
+
+## Upgrade from 0.4 to 0.5
+
+Every member of the team and every CI job must move to 0.5.0 together. The trust anchor in
+`config.toml` changed from 64 bits to 128 bits:
+
+- 0.5.0 reads a project with the 64-bit anchor, so the project keeps working after the upgrade.
+- `bitfort rotate` and `bitfort env add` save the 128-bit anchor and print it.
+- 0.4.0 and older cannot open a project with the 128-bit anchor. A job that still installs 0.4 then
+  fails with `unsupported config schema v2`.
+- A `BITFORT_ANCHOR` pin with the 64-bit anchor is refused after that.
+
+Do the upgrade in this order:
+
+1. Install 0.5.0 on every machine, and set `TAG` to that version in every workflow.
+2. Run `bitfort verify` in a clone that you trust, and compare the 64-bit anchor with the one your
+   team published.
+3. Run `bitfort rotate` there. It prints the new anchor, which starts with `bf2:`.
+4. Publish the new anchor in place of the old one.
+5. Set `BITFORT_ANCHOR` to it in every workflow, and commit that together with `.bitfort`. If the
+   pin is in a CI variable, change the variable first: 0.5.0 accepts the new pin before the project
+   has the new anchor.
+
+From then on BitFort refuses a `config.toml` with the 64-bit anchor, because the Git history holds
+the 128-bit one. If it does, see
+[The anchor has the short form](/docs/troubleshooting#the-anchor-has-the-short-form).
 
 ## Upgrade from 0.3 to 0.4
 

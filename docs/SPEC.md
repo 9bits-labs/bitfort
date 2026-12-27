@@ -189,7 +189,7 @@ schema_version           = 1
 project_id               = "b3f1c2..."   # random, stable per repo
 default_env              = "development"
 environments             = ["development", "production"]
-trust_anchor_fingerprint = "bf1:9c2a…"   # see §5.1; pins the root of trust out of the roster file
+trust_anchor_fingerprint = "bf2:9c2a…"   # see §5.1; pins the root of trust out of the roster file
 ```
 
 Every name in `environments`, and `default_env`, must be a safe single path component (letters,
@@ -819,6 +819,41 @@ Where this does not protect:
 - Outside a repository and in a shallow clone, there is no history to read, and with no identity no
   version can be opened. A vault of schema 1 is then not refused.
 
+**The trust anchor, `config.toml` schema 2 (0.5.0).** Schema 1 has the short form of the anchor:
+`bf1:` and the first 64 bits of the digest, of which `bf2:` holds 128. It is weaker: whoever can
+push, and finds a key pair with the same 64 bits, can replace the project (§5.1). The schema and
+the form must agree, so a file cannot claim schema 2 with the short form.
+
+- `rotate` and `env add` write schema 2 (rule 2). They are the two commands that write `config.toml`
+  after `init`. The 128-bit value comes from the public keys of the member who signed roster
+  version 1, so `rotate` does not need the anchor holder. Both print the value, because a person has
+  to publish it, and no other command changes what the team published.
+- The history of `config.toml` (§5.1) takes the two forms of one anchor for the same project. Once it
+  holds the 128-bit form, a file with the short form is refused (rule 3), whatever the pin, and so
+  is another 128-bit anchor with the same first 64 bits. The 128-bit form counts only when the keys
+  it stands for signed a committed roster version 1 of the project, in any environment: anyone who
+  can push can commit another value that starts the same, and it would refuse the real project for
+  good. The way out is to take the two lines from the commit that the message names.
+- A `BITFORT_ANCHOR` pin of the short form is refused when `config.toml` has the 128-bit one. The
+  message does not give the new value, because the pin is there to check it. A 128-bit pin works
+  before the move too, and is compared in full with the keys that signed roster version 1, so CI can
+  change first.
+- Two rosters of version 1 compete (§4.5) when the first 64 bits of their anchors are the same, so an
+  anchor that differs only after those does not hide the roster that was committed first.
+
+Where this does not protect: before the 128-bit form is committed, and with no 128-bit pin in a
+shallow clone or outside a repository, a short anchor has the strength of its 64 bits.
+
+Two ways to stop the commands of a project, with no other anchor accepted:
+
+- Anyone who can push can compute the 128-bit form from the public keys and commit it. After a revert
+  the short form is still refused, until someone takes the two lines from that commit. The value is
+  the correct one.
+- Whoever finds a key pair with the same 64 bits can commit a signed roster version 1 and its anchor.
+  After a revert the project is still refused, because the check does not ask which of two signed
+  anchors came first. A 128-bit pin with the project id is the way out, as for two projects begun on
+  two branches (§5.1).
+
 ---
 
 ## 5. Trust model (roster signing)
@@ -835,7 +870,8 @@ update. BitFort signs the roster.
   essential: `enc_pubkey` is public and committed to Git, so an anchor over the encryption key
   alone could be forged by a repo-write attacker who copies it and pairs their own signing key
   (they still cannot produce a valid v1 signature, but only because the anchor pins the signing
-  key). v1 verification requires a maintainer whose two-key anchor matches this pinned value.
+  key). The anchor is `bf2:` and the first 128 bits of the SHA-256 digest; 0.4 and older wrote 64
+  (§4.6). v1 verification requires a maintainer whose two-key anchor matches this pinned value.
 - The fundamental TOFU gap: a **fresh clone** has no prior state, so it trusts whatever roster v1
   is present - an attacker who rewrote history could ship their own self-signed v1. Signatures
   cannot close this; only out-of-band pinning can. v1 therefore requires the anchor fingerprint to
@@ -845,9 +881,11 @@ update. BitFort signs the roster.
   - `bitfort verify` **prints the anchor fingerprint** so a new contributor can compare it against
     a value published out-of-band (README badge, pinned Slack message, and ideally a signed Git
     tag `bitfort-anchor` on the init commit). Alongside the hex, the anchor is rendered as a
-    6-word BIP-39 phrase (surfaced by `anchor`, `verify`, `status`, and `init`) as the human
+    12-word BIP-39 phrase, in two rows of six (surfaced by `anchor`, `verify`, `status`, and `init`) as the human
     compare layer - the words are injective over the anchor, so a word match is a hex match; the
-    hex stays the source of truth. `bitfort anchor` prints both for publishing.
+    hex stays the source of truth. `bitfort anchor` prints both for publishing. The 4 bits left
+    after 128 are zero, and not the checksum of BIP-39: with it, every published anchor would be a
+    valid wallet seed phrase, which a secret scanner can report.
   - This one out-of-band comparison is the single unavoidable human trust step. Document it
     prominently; do not pretend it is automatic. `BITFORT_ANCHOR` keeps its result (below).
 - **The history of `config.toml` is a witness for the anchor.** Nothing signs the file, and the
@@ -857,6 +895,8 @@ update. BitFort signs the roster.
   `trust_anchor_fingerprint` or `project_id` is not the first one committed in HEAD's history. The
   project id counts because the anchor names an identity, not a project: all of one person's
   projects have the same one.
+  - The two forms of one anchor name the same project, and the 128-bit form counts once the history
+    holds it (§4.6).
   - *First*, not *any earlier one*: otherwise a replacement that was merged and then reverted would
     refuse the real project for good. A commit that removes the file does not end its history. Two
     lines of history that each began a project and were then merged have two first ones, and git
@@ -991,7 +1031,7 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 | `bitfort keygen [--name <n>] [--invite]` | Generate a local identity if none exists (idempotent); print public keys / invite blob. `--name` is the display name embedded in the invite. `--invite` prints only the blob on stdout. |
 | `bitfort identity new [--name <n>] [--force]` | Mint a fresh identity for a machine with no keyring (CI, containers) and print both secrets plus its invite blob (§7.1); never touches the keyring. Refuses a terminal without `--force`. `--json` prints one object with the keys `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY` and `invite`; that form is not an identity file. |
 | `bitfort import <path> [--env <name>] [--from dotenvx] [--delete-source]` | Migrate an existing `.env` (or dotenv-format file) into the vault. A file larger than 16 MiB stops it, so a link to a file that does not end (`/proc/self/pagemap` on Linux) cannot make it read forever; a pipe such as `<(command)` is read to its end. The adoption on-ramp; advises deleting the source `.env` (or deletes it with `--delete-source`). A value that starts with `encrypted:` stops it: that is a file dotenvx encrypted, and the value is ciphertext. `--from dotenvx` reads such a file through `dotenvx get --format json --strict --overload`, so it stores the values `dotenvx run` gives the app (decrypted, `${VAR}` expanded, `$(...)` run), through a pipe and never a file. dotenvx runs each `$(...)` as it reads the file, even without the key, so a `$(` on any line stops the import before dotenvx starts (a line that starts with `#` too: inside a double-quoted value that spans lines, dotenvx reads it as part of the value): `status` suggests this import for a file that a cloned repository chooses. Ciphertext is base64 and holds none. A command inside an encrypted value runs when dotenvx holds its key, and dotenvx reads `.env.keys` beside the file, so a `.env.keys` that git tracks stops the import too: it came with the repository, which then chose both the command and its key. Every repository whose work tree holds the file's folder is asked, from its top, where git uses that `.git` and never a bare repository planted below it; tracked files and their folders are compared with the key file and its folder by identity, not by name, because a file system that ignores case puts a committed `app/.env.keys`, or a superproject's file, into the folder `App` of the file or of a submodule. Where a `.git` exists above the file and git cannot answer (a repository that another user owns), the import stops too. The file is named by its real folder and its own name, and the `$(` check, the key-file check and dotenvx all read that path (dotenvx resolves `..` as text); dotenvx runs in an empty folder that `import` makes for it (mode 0700, in the temp folder, removed after), never in the file's folder: dotenvx 1.30 to 1.72 run a program or module from their working folder as they read a file (`node_modules/.bin/dotenvx-pro`, `dotenvx-ops`, `dotenvx-vlt`, `dotenvx-armor`, or `@dotenvx/dotenvx-pro`), and with a `DOTENV_PRIVATE_KEY*` variable set dotenvx also reads `.env.keys` from there. dotenvx before 1.55.0 puts the `-f` path into a shell command line, where a folder name can run a command, and dotenvx 1.55 asks a `dotenvx-ops` on `PATH` for the private key whatever the environment says, so `import` first asks `dotenvx --version` in that folder and stops on a version below 1.56.0 or one it cannot read. A file or a `.env.keys` that is a symbolic link stops the import: dotenvx would follow it on its own (one through `/proc/self/cwd` follows each process's working folder), and resolving the file here would move the key file to wherever the link points. A path that has a comma, ends in white space or is not UTF-8 stops it as well, because dotenvx 2.x splits `-f` at commas and trims each piece, and so would read files that no check read; and dotenvx does not get `DOTENV_CONVENTION` or `DOTENV_CONFIG_CONVENTION`, which make dotenvx 2.x also read `.env.local` and the like. A key file that git does not track may still not be the user's: a tool such as a package manager can write one, and the repository decides what git ignores, so nothing in git tells the two apart. So `import` shows the key file's path and asks whether it is the user's before dotenvx starts; off a terminal it needs `--yes`. A failed `dotenvx` run or a value still encrypted stops it, and the `dotenvx` child does not get the identity variables. dotenvx 2.x reads an `op://` value from the user's 1Password (`op read`) and a `bw://` value from Bitwarden (`bw get`), so a value a repository wrote would copy one of the user's secrets into the vault: dotenvx gets `DOTENVX_NO_1PASSWORD` and `DOTENVX_NO_BITWARDEN` set to `true`, which leave such a value as text (dotenvx 1.x reads neither), and such a value stops the import. dotenvx 2.x also finds a private key by the public key a file names, in the user's OS keychain, 1Password, Bitwarden or dotenvx Armor; such a key serves every folder and the public key is public, so a repository could ship a file encrypted to it with a `$(...)` in a value, and no question would come. dotenvx 1.56 to 1.72 kept keys in dotenvx Ops, through a `dotenvx-ops`, `dotenvx-vlt` or `dotenvx-armor` program. dotenvx gets `DOTENVX_NO_NATIVE`, `DOTENVX_NO_ARMOR`, `DOTENVX_NO_OPS`, `DOTENVX_NO_VLT` and `DOTENVX_OPS_OFF` set to `true` too, which with the two above turn every store off: only the `.env.keys` beside the file, asked about as above, or a `DOTENV_PRIVATE_KEY*` variable the user sets, decrypts. When dotenvx fails with no `.env.keys` there, the error says to set that variable. Both forms skip `DOTENV_PUBLIC_KEY*`, dotenvx's public key, and stop on a `DOTENV_PRIVATE_KEY*` name, which means the file is `.env.keys`. |
-| `bitfort anchor [--share]` | Print the trust anchor (hex + 6-word phrase) to publish out-of-band; `--share` emits a plain paste block. |
+| `bitfort anchor [--share]` | Print the trust anchor (hex + 12-word phrase) to publish out-of-band; `--share` emits a plain paste block. |
 | `bitfort verify [--strict]` | Verify roster: signature chain, anti-rollback vs git history, anchor vs git history and `BITFORT_ANCHOR`, env match. Exits non-zero on any hard failure; `--strict` also fails when protection is best-effort (e.g. outside a git repo), for CI. |
 | `bitfort set KEY[=VALUE]` | Add/update a secret. With the value omitted it is read without echo from the terminal (no shell history leak): one line, an empty answer changes nothing, and a paste of several lines is refused and discarded whole, because the lines left in the terminal would run in the shell and stay in its history. Or it is read from stdin when stdin is not a terminal - `printf %s "$SECRET" \| bitfort set KEY`, the headless path, one trailing newline stripped. Re-encrypts. Overwriting an existing key confirms first (skip with `-y`). |
 | `bitfort unset KEY` | Remove a secret. Re-encrypts. Confirms first (skip with `-y`). |

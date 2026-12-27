@@ -19,8 +19,8 @@ use bitfort_core::project::{
 use bitfort_core::resolve::Conflict;
 use bitfort_core::vault::{Drift, Provenance, VALUE_SIZE_WARN};
 use bitfort_core::{
-    clock, config, dotenv, keystore, scan, search_path, wordlist, Config, DecryptionKey, Identity,
-    Invite, Member, Role, Roster, Vault,
+    anchors_agree, clock, config, dotenv, is_full_anchor, keystore, scan, search_path, wordlist,
+    Config, DecryptionKey, Identity, Invite, Member, Role, Roster, Vault,
 };
 
 use crate::secret_prompt;
@@ -168,9 +168,7 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
     }
     ui.status(Level::Ok, "maintainer", &name)?;
     ui.status(Level::Ok, "anchor", &anchor)?;
-    if let Some(words) = wordlist::anchor_words(&anchor) {
-        ui.field("words", &words)?;
-    }
+    show_anchor_words(ui, &anchor)?;
     if committed {
         ui.status(Level::Ok, "git", "committed .bitfort")?;
     }
@@ -406,8 +404,55 @@ fn terminal_refusal(redirect: &str) -> anyhow::Error {
     )
 }
 
+/// The words of `anchor`, six to a row: 12 in one row can be 107 columns wide.
+fn anchor_word_rows(anchor: &str) -> Vec<String> {
+    let words = wordlist::anchor_words(anchor).unwrap_or_default();
+    let words: Vec<&str> = words.split_whitespace().collect();
+    words.chunks(6).map(|row| row.join(" ")).collect()
+}
+
+fn show_anchor(ui: &Ui, anchor: &str) -> Result<()> {
+    ui.field("anchor", anchor)?;
+    show_anchor_words(ui, anchor)
+}
+
+fn show_anchor_words(ui: &Ui, anchor: &str) -> Result<()> {
+    for (label, row) in ["words", ""].iter().zip(anchor_word_rows(anchor)) {
+        ui.field(label, &row)?;
+    }
+    Ok(())
+}
+
+/// What to do about a `config.toml` that still has the 64-bit form of the anchor.
+fn short_anchor_note(
+    project: &bitfort_core::Project,
+    env: &str,
+    config: &Config,
+) -> Option<String> {
+    (!is_full_anchor(&config.trust_anchor_fingerprint)).then(|| {
+        format!(
+            "this anchor has 64 bits, from bitfort 0.4 or older - `{}` writes the 128-bit one",
+            suggested(project, env, "rotate")
+        )
+    })
+}
+
+/// After `rotate` or `env add` wrote the 128-bit form of the anchor to `config.toml`.
+fn report_widened_anchor(ui: &Ui, anchor: &str) -> Result<()> {
+    ui.done(
+        "anchor",
+        anchor,
+        &format!("The trust anchor now has 128 bits: {anchor}"),
+    )?;
+    if ui.interactive() {
+        show_anchor_words(ui, anchor)?;
+    }
+    let what = "publish it in place of the old one, and set BITFORT_ANCHOR to it in CI: the old pin is now refused";
+    ui.advise(what, &format!("Next: {what}."))
+}
+
 /// `bitfort anchor [--share]`: print the project's trust anchor - the hex fingerprint plus
-/// its 6-word BIP-39 phrase - so it can be published out-of-band for a fresh clone to verify
+/// its BIP-39 words - so it can be published out-of-band for a fresh clone to verify
 /// (docs/SPEC.md §5.1). The hex is the source of truth; the words are the human compare
 /// layer. `--share` emits a plain, chrome-free block that pastes cleanly into a README or
 /// Slack even from a terminal.
@@ -415,9 +460,9 @@ pub fn anchor(ui: &Ui, start: Option<&Path>, share: bool) -> Result<()> {
     let project = discover(start)?;
     let config = project.load_config()?;
     let anchor = &config.trust_anchor_fingerprint;
-    let words = wordlist::anchor_words(anchor);
 
     if ui.json() {
+        let words = wordlist::anchor_words(anchor);
         ui.emit_json(&json!({ "anchor": anchor, "anchor_words": words }))?;
         return Ok(());
     }
@@ -425,17 +470,17 @@ pub fn anchor(ui: &Ui, start: Option<&Path>, share: bool) -> Result<()> {
         // Plain, no styling even on a TTY, so it copy-pastes into a README/Slack cleanly.
         outln!("BitFort trust anchor - verify this matches on a fresh clone:")?;
         outln!("  {anchor}")?;
-        if let Some(w) = &words {
-            outln!("  {w}")?;
+        for row in anchor_word_rows(anchor) {
+            outln!("  {row}")?;
         }
         return Ok(());
     }
     ui.header("Trust anchor")?;
-    ui.field("anchor", anchor)?;
-    if let Some(w) = &words {
-        ui.field("words", w)?;
-    }
+    show_anchor(ui, anchor)?;
     ui.blank()?;
+    if let Some(note) = short_anchor_note(&project, &config.default_env, &config) {
+        ui.hint(&note)?;
+    }
     ui.hint("publish this out-of-band (README/Slack) so teammates verify it on a fresh clone")?;
     Ok(())
 }
@@ -1270,6 +1315,9 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
             outln!("anchor words: {words}")?;
         }
         outln!("(compare the anchor against the value published out-of-band, e.g. the README)")?;
+        if let Some(note) = short_anchor_note(project, env, config) {
+            outln!("({note})")?;
+        }
         match &verified {
             Ok(v) => {
                 outln!("anchor pin:   {}", anchor_pin_line(v))?;
@@ -1306,11 +1354,11 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
     }
 
     ui.header(&format!("bitfort verify · {env}"))?;
-    ui.field("anchor", &config.trust_anchor_fingerprint)?;
-    if let Some(words) = wordlist::anchor_words(&config.trust_anchor_fingerprint) {
-        ui.field("words", &words)?;
-    }
+    show_anchor(ui, &config.trust_anchor_fingerprint)?;
     ui.hint("compare the anchor with the value published out-of-band (e.g. the README)")?;
+    if let Some(note) = short_anchor_note(project, env, config) {
+        ui.hint(&note)?;
+    }
     match &verified {
         Ok(v) => {
             let level = if v.anchor_pinned {
@@ -1978,25 +2026,29 @@ pub fn env_add(ui: &Ui, start: Option<&Path>, name: &str) -> Result<()> {
     // Every existing roster verifies before anything is written, as on every other write path
     // (docs/SPEC.md §5.5). The holder's display name is read from them, and a write into a
     // tampered project would otherwise pass without a word.
-    let rosters = config
+    let verified = config
         .environments
         .iter()
-        .map(|env| verify_or_refuse(&project, env, &format!("create '{name}'")).map(|v| v.roster))
+        .map(|env| verify_or_refuse(&project, env, &format!("create '{name}'")))
         .collect::<Result<Vec<_>>>()?;
 
     let identity = load_identity()?;
     // v1 verification requires a maintainer whose two-key anchor equals the pinned anchor
     // (§5.1); only that identity can produce a verifiable roster for a fresh environment.
-    if identity.anchor() != config.trust_anchor_fingerprint {
+    let anchor = identity.anchor();
+    // `config.toml` can have the short form, and a verified roster gives the whole anchor.
+    if !anchors_agree(&anchor, &config.trust_anchor_fingerprint)
+        || verified.iter().any(|v| v.anchor != anchor)
+    {
         bail!(
-            "only the trust-anchor holder can create a new environment\n  your anchor:   {}\n  pinned anchor: {}",
-            identity.anchor(),
+            "only the trust-anchor holder can create a new environment\n  your anchor:   {anchor}\n  pinned anchor: {}",
             config.trust_anchor_fingerprint
         );
     }
 
     // Reuse the holder's existing display name so it stays consistent across environments.
-    let holder_name = anchor_member_name(&rosters, &identity).unwrap_or_else(|| resolve_name(None));
+    let holder_name =
+        anchor_member_name(&verified, &identity).unwrap_or_else(|| resolve_name(None));
     // This name becomes the sole member of a fresh signed roster, so the same rule applies as
     // for an invite. A name reused from an older environment can predate the rule, so the
     // message says where it came from: the repair is in that roster, not in this command.
@@ -2024,13 +2076,20 @@ pub fn env_add(ui: &Ui, start: Option<&Path>, name: &str) -> Result<()> {
     // (resolve_env rejects anything not in config), but a config entry with no files would
     // break every command that touches the env.
     project.create_environment(name, &roster, &identity)?;
-    project.update_config(|config| config.add_env(name))?;
+    let mut widened = false;
+    project.update_config(|config| {
+        widened = config.widen_anchor(&anchor);
+        config.add_env(name)
+    })?;
 
     ui.done(
         "created",
         &format!("environment '{name}' · maintainer {holder_name}"),
         &format!("Created environment '{name}' with maintainer {holder_name}."),
     )?;
+    if widened {
+        report_widened_anchor(ui, &anchor)?;
+    }
     let add = suggested(&project, name, "member add <invite>");
     ui.advise(
         &format!("add members to it:  {add}"),
@@ -2621,8 +2680,10 @@ pub fn rotate(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     // `roster_version`, which is what re-syncs a vault left behind by an interrupted
     // membership change.
     project.save_vault(env, &vault, &verified, &identity)?;
+    let mut widened = false;
     project.update_config(|config| {
         config.rotated_at = Some(clock::now_rfc3339());
+        widened = config.widen_anchor(&verified.anchor);
         Ok(())
     })?;
 
@@ -2632,6 +2693,9 @@ pub fn rotate(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
         &format!("'{env}' encrypted again for {}", count(members, "member")),
         &format!("Re-encrypted '{env}' vault to the current roster ({members} member(s))."),
     )?;
+    if widened {
+        report_widened_anchor(ui, &verified.anchor)?;
+    }
     let set = suggested(project, env, "set");
     if !ui.interactive() {
         return outln!(
@@ -2955,10 +3019,7 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     }
 
     ui.header(&format!("BitFort · {env}"))?;
-    ui.field("anchor", &config.trust_anchor_fingerprint)?;
-    if let Some(words) = wordlist::anchor_words(&config.trust_anchor_fingerprint) {
-        ui.field("words", &words)?;
-    }
+    show_anchor(ui, &config.trust_anchor_fingerprint)?;
     match &roster {
         Ok(v) => ui.status(Level::Ok, "roster", &roster_line(ui, &v.roster))?,
         Err(e) => ui.status(Level::Fail, "roster", &format!("unverified: {e}"))?,
@@ -4729,11 +4790,11 @@ fn reencrypt_to_new_roster(
 
 /// The display name the anchor holder already uses in one of the verified `rosters` (matched
 /// by signing key), so new environments reuse it instead of re-deriving from `$USER`.
-fn anchor_member_name(rosters: &[Roster], identity: &Identity) -> Option<String> {
+fn anchor_member_name(verified: &[Verified], identity: &Identity) -> Option<String> {
     let sign_pubkey = identity.sign_pubkey();
-    rosters
+    verified
         .iter()
-        .find_map(|roster| roster.member_by_sign_pubkey(&sign_pubkey))
+        .find_map(|v| v.roster.member_by_sign_pubkey(&sign_pubkey))
         .map(|m| m.name.clone())
 }
 

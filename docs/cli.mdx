@@ -75,6 +75,10 @@ maintainer. If you already have an identity, `keygen` keeps it and prints its in
 
 `--name <NAME>` puts a display name in the invite, which the maintainer can change.
 
+`keygen` also prints your key fingerprint: `bfk1:` and 32 hex digits that stand for both of your
+public keys. A maintainer who added you can compare it with the one that `member list` prints for you.
+A different one means that the invite changed on its way.
+
 An invite has about 2,750 characters. `--invite` prints the invite and nothing else on standard
 output, so you can send it through a pipe and copy all of it:
 
@@ -486,7 +490,9 @@ then store the new value with `bitfort set`.
 
 ### `bitfort member list`
 
-Print the members on the roster, after the roster verifies. If the roster does not verify,
+Print the members on the roster and the key fingerprint of each one, after the roster verifies. The
+fingerprint stands for both public keys of the member. It is not the trust anchor, also for the member
+who ran `init`. If the roster does not verify,
 `member list` stops with an error and lists nobody. Anyone can edit `keys.json` without a key,
 and only the signatures show who wrote it.
 

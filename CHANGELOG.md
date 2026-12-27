@@ -15,6 +15,11 @@ into that version's GitHub release notes.
   64-bit one is refused. With 64 bits, someone who could push and found a key pair with the same
   anchor, in about 2^64 attempts, could replace the whole `.bitfort` folder and pass the check of the
   anchor and of the pin.
+- The key fingerprint that `keygen` and `member list` print, also with `--json`, covers both public
+  keys of a member and has 128 bits: `bfk1:` and 32 hex digits. The old one covered only the encryption
+  key, so a person who compared it did not see that the signing key in an invite was replaced. On a
+  terminal, `keygen` calls it `fingerprint` instead of `enc key`. No file holds it, and no command
+  checks it. A script that compares the old value must change.
 - A command that writes a vault refuses when the files of the environment changed after it read them,
   and writes nothing. While `set KEY` waited for a value, or `resolve` for an answer, another terminal
   could change the vault. The waiting command then wrote what it had read before: a secret set in that

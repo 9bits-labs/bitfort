@@ -310,14 +310,9 @@ pub fn keygen(ui: &Ui, name: Option<String>, invite_only: bool) -> Result<()> {
         "using your existing local identity"
     };
     ui.status(Level::Ok, "identity", status)?;
-    // The encryption key is 1,959 characters: the fingerprint names it, and the invite below
-    // carries it.
-    let label = if ui.interactive() {
-        "enc key"
-    } else {
-        "fingerprint"
-    };
-    ui.field(label, &identity.fingerprint())?;
+    // The encryption key is 1,959 characters: the invite below carries it, and the fingerprint
+    // stands for both keys, as `member list` shows them.
+    ui.field("fingerprint", &identity.fingerprint())?;
     ui.field("sign key", &identity.sign_pubkey())?;
     ui.blank()?;
     ui.status(
@@ -2587,7 +2582,7 @@ pub fn member_list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<(
                 json!({
                     "name": m.name,
                     "role": format!("{:?}", m.role).to_lowercase(),
-                    "fingerprint": bitfort_core::fingerprint_of(&m.enc_pubkey),
+                    "fingerprint": m.fingerprint(),
                     "you": me.as_ref().is_some_and(|k| *k == m.enc_pubkey),
                 })
             })
@@ -2606,7 +2601,7 @@ pub fn member_list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<(
             // newline, and `CLICOLOR_FORCE` restores pass-through into a pipe.
             ui.line(&format!(
                 "{}  {:<10}  {}",
-                bitfort_core::fingerprint_of(&m.enc_pubkey),
+                m.fingerprint(),
                 format!("{:?}", m.role).to_lowercase(),
                 bitfort_core::roster::display_name(&m.name)
             ))?;
@@ -2651,7 +2646,7 @@ pub fn member_list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<(
             Role::Maintainer => ui.bold(&role_str),
             Role::Member => ui.dim(&role_str),
         };
-        let fp = ui.dim(&bitfort_core::fingerprint_of(&m.enc_pubkey));
+        let fp = ui.dim(&m.fingerprint());
         ui.line(&format!(
             "  {name}{} {role}{} {fp}",
             pad(&name_plain, NAME_W),

@@ -151,11 +151,10 @@ impl Identity {
         )
     }
 
-    /// Stable short fingerprint of the encryption public key, e.g. `bf1:9c2a1f...`.
-    /// Used for display and keyring-account naming (docs/SPEC.md §3.1). This is NOT the
-    /// trust anchor; use [`Identity::anchor`] for that.
+    /// The key fingerprint, e.g. `bfk1:9c2a1f...`, for display (docs/SPEC.md §3.1). This is NOT
+    /// the trust anchor; use [`Identity::anchor`] for that.
     pub fn fingerprint(&self) -> String {
-        fingerprint_of(&self.enc_pubkey())
+        fingerprint_of(&self.enc_pubkey(), &self.sign_pubkey())
     }
 
     /// The trust-anchor fingerprint, binding BOTH public keys of the identity
@@ -191,10 +190,11 @@ impl Identity {
     }
 }
 
-/// Compute the display fingerprint of an `age1pq1...` encryption public key.
-pub fn fingerprint_of(enc_pubkey: &str) -> String {
-    let digest = Sha256::digest(enc_pubkey.as_bytes());
-    format!("bf1:{}", hex::encode(&digest[..8]))
+/// Compute the key fingerprint of a member's encryption and signing public keys. The label keeps
+/// its digits apart from those of the trust anchor, which hashes the same two keys.
+pub fn fingerprint_of(enc_pubkey: &str, sign_pubkey: &str) -> String {
+    let digest = Sha256::digest(format!("bitfort-member-key-v1\n{enc_pubkey}|{sign_pubkey}"));
+    format!("bfk1:{}", hex::encode(&digest[..16]))
 }
 
 /// The prefix of a trust anchor: 128 bits of the digest, as 32 hex digits.
@@ -271,6 +271,17 @@ mod tests {
         }
     }
 
+    /// Someone who changes an invite on its way can replace one key and keep the other.
+    #[test]
+    fn a_fingerprint_covers_both_keys_and_is_no_anchor() {
+        let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let own = a.fingerprint();
+        assert_eq!(own.len(), "bfk1:".len() + 32);
+        assert_ne!(own, fingerprint_of(&a.enc_pubkey(), &b.sign_pubkey()));
+        assert_ne!(own, fingerprint_of(&b.enc_pubkey(), &a.sign_pubkey()));
+        assert_ne!(own["bfk1:".len()..], a.anchor()["bf2:".len()..]);
+    }
+
     #[test]
     fn generate_produces_distinct_wellformed_keys() {
         let a = Identity::generate().unwrap();
@@ -279,7 +290,7 @@ mod tests {
         assert!(a.enc_pubkey().starts_with("age1pq1"));
         assert!(a.enc_secret().starts_with("AGE-SECRET-KEY-PQ-1"));
         assert!(a.sign_pubkey().starts_with("ed25519:"));
-        assert!(a.fingerprint().starts_with("bf1:"));
+        assert!(a.fingerprint().starts_with("bfk1:"));
         assert!(is_full_anchor(&a.anchor()));
         assert_ne!(a.enc_pubkey(), b.enc_pubkey());
         assert_ne!(a.sign_pubkey(), b.sign_pubkey());

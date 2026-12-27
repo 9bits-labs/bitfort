@@ -3,7 +3,7 @@ source: crates/cli/tests/snapshots.rs
 ---
 $ bitfort member list
 --- stdout
-bf1:1d64c3431ab76747  maintainer  ada
-bf1:e797a51c51c847d2  member      bob
+bfk1:369f6f8d3cbc4c18c76afccacc9660a9  maintainer  ada
+bfk1:194ebdc19e1d6e9d9a4bc109bd72b355  member      bob
 --- stderr
 --- exit 0

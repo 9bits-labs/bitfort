@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
-use crate::identity::{anchor_of, anchors_agree, Identity, B64, SIGN_PUBKEY_PREFIX};
+use crate::identity::{
+    anchor_of, anchors_agree, fingerprint_of, Identity, B64, SIGN_PUBKEY_PREFIX,
+};
 
 /// Current `keys.json` schema (mirrors `config`/`vault`; checked on every load).
 pub const SCHEMA_VERSION: u32 = 1;
@@ -43,6 +45,11 @@ impl Member {
     /// The trust anchor that this member's keys give ([`anchor_of`]).
     pub(crate) fn anchor(&self) -> String {
         anchor_of(&self.enc_pubkey, &self.sign_pubkey)
+    }
+
+    /// The key fingerprint, for display ([`fingerprint_of`]).
+    pub fn fingerprint(&self) -> String {
+        fingerprint_of(&self.enc_pubkey, &self.sign_pubkey)
     }
 }
 

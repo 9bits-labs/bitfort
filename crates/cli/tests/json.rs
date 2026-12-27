@@ -156,7 +156,7 @@ fn member_list_json_marks_the_local_identity() {
     assert!(members[0]["fingerprint"]
         .as_str()
         .unwrap()
-        .starts_with("bf1"));
+        .starts_with("bfk1:"));
 }
 
 #[test]

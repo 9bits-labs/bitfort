@@ -110,9 +110,11 @@ Private keys are loaded from one of two sources, resolved in this order:
 
    Keyring storage: service `bitfort`, a single account `identity` holding both the
    encryption and signing keys as one entry - so unlocking the identity is one keyring access
-   (one macOS authorization prompt), not one per secret. The identity's *display* fingerprint -
-   a short hash of the encryption public key, distinct from the **trust anchor** (§5.1), which
-   hashes both public keys - names it in CLI output, not in the keyring.
+   (one macOS authorization prompt), not one per secret. The identity's *key
+   fingerprint* - `bfk1:` and 128 bits of a SHA-256 over both public keys - names it in CLI output,
+   not in the keyring. No check uses it. A person can compare it, so it covers the signing key too:
+   whoever changes an invite on its way can replace one key and keep the other. A label in the hash
+   keeps its digits different from those of the **trust anchor** (§5.1), which hashes the same keys.
 
 Notes:
 - `BITFORT_IDENTITY` without `BITFORT_SIGN_IDENTITY` is a **read-only identity**, from the

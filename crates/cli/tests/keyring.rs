@@ -69,6 +69,9 @@ fn init_stores_the_identity_and_later_commands_load_it() {
         .stdout(predicate::str::contains(
             "using your existing local identity",
         ))
-        .stdout(predicate::str::contains(fingerprint_of(&member.enc_pubkey)))
+        .stdout(predicate::str::contains(fingerprint_of(
+            &member.enc_pubkey,
+            &member.sign_pubkey,
+        )))
         .stdout(predicate::str::contains(member.sign_pubkey.as_str()));
 }

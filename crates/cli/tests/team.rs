@@ -3,7 +3,7 @@
 //! isolation cases. Driven through the real binary with `assert_cmd`.
 
 use crate::common::{
-    self, bf, copy_tree, git, git_command, git_commit_all, init_git_project, init_project,
+    self, bf, copy_tree, git, git_command, git_commit_all, git_try, init_git_project, init_project,
     invite_for,
 };
 use bitfort_core::{clock, Identity, Invite, Member, Project, Role};
@@ -917,4 +917,39 @@ fn member_list_refuses_a_roster_edited_without_a_signature() {
             .stdout("")
             .stderr(predicate::str::contains("refusing to list members"));
     }
+}
+
+/// Regression: with a damaged `MERGE_HEAD`, the other side of an open merge was not read, and a
+/// roster from before the removal that it holds was accepted.
+#[test]
+fn an_open_merge_whose_other_side_is_unknown_is_refused() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let bob = Identity::generate().unwrap();
+    let run = |args: &[&str]| bf(dir, &f.id).args(args).assert();
+    run(&["--yes", "member", "add", &invite_for(&bob, "bob")]).success();
+    run(&["set", "K=v"]).success();
+    std::fs::write(dir.join("notes"), "a").unwrap();
+    git_commit_all(dir, "start");
+    git(dir, &["branch", "-M", "main"]);
+    git(dir, &["checkout", "-q", "-b", "other"]);
+    run(&["--yes", "member", "rm", "bob"]).success();
+    std::fs::write(dir.join("notes"), "b").unwrap();
+    git_commit_all(dir, "remove bob");
+    git(dir, &["checkout", "-q", "main"]);
+    std::fs::write(dir.join("notes"), "c").unwrap();
+    git_commit_all(dir, "notes");
+    assert!(!git_try(dir, &["merge", "other"]));
+    git(dir, &["checkout", "HEAD", "--", ".bitfort"]);
+    run(&["get", "K"])
+        .failure()
+        .stderr(predicate::str::contains("downgrade"));
+
+    std::fs::write(dir.join(".git/MERGE_HEAD"), "").unwrap();
+    run(&["get", "K"])
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("git reset --merge"));
+    git(dir, &["reset", "-q", "--merge"]);
+    run(&["get", "K"]).success().stdout("v\n");
 }

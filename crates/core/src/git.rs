@@ -496,6 +496,8 @@ fn history_refs(repo_dir: &Path) -> Result<Option<Tips>> {
 
 /// The commits in `MERGE_HEAD`, one a line, which git keeps while a merge is open. Read from the
 /// file: a tag of the same name is not one, and git's name lookup gives only the first of several.
+/// A file that names no commit, or a line that does not, is an error: the other side of the merge
+/// can hold the roster that replaced this one, and git itself says nothing about such a file.
 fn merge_parents(repo_dir: &Path) -> Result<Vec<String>> {
     let Some(text) = in_git_dir(repo_dir, "MERGE_HEAD")? else {
         return Ok(Vec::new());
@@ -503,16 +505,24 @@ fn merge_parents(repo_dir: &Path) -> Result<Vec<String>> {
     let text = String::from_utf8_lossy(&text);
     // A line can name a tag object.
     let ids: Vec<&str> = text.lines().collect();
-    Ok(commits_named(repo_dir, &ids)?
-        .into_iter()
-        .flatten()
-        .collect())
+    let named: Option<Vec<String>> = commits_named(repo_dir, &ids)?.into_iter().collect();
+    named.filter(|commits| !commits.is_empty()).ok_or_else(|| {
+        Error::Git(
+            "a merge is open, but the MERGE_HEAD file in the git directory does not name the \
+             commit being merged, so its rosters cannot be checked. Undo the merge with \
+             `git reset --merge`, then merge again"
+                .into(),
+        )
+    })
 }
 
-/// The file `name` in the git directory of `repo_dir`, `None` where there is none.
+/// The file `name` in the git directory of `repo_dir`, `None` where that holds none.
 fn in_git_dir(repo_dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
     let Some((git_dir, _)) = git_dirs_on_disk(repo_dir) else {
-        return Ok(None);
+        return Err(Error::Git(format!(
+            "the git directory that {} names cannot be read",
+            crate::dotenv::quoted_path(&repo_dir.join(".git"))
+        )));
     };
     let path = git_dir.join(name);
     match std::fs::read(&path) {
@@ -2733,6 +2743,41 @@ mod tests {
         };
         assert!(!listed(&[]).contains(&side));
         assert!(listed(&tips).contains(&side));
+    }
+
+    #[test]
+    fn an_open_merge_that_names_no_commit_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        init_at(dir.path());
+        commit_file(dir.path(), VAULT, "x");
+        run_git(dir.path(), &["checkout", "-q", "-b", "side"]);
+        let side = commit_file(dir.path(), VAULT, "y");
+        run_git(dir.path(), &["checkout", "-q", "main"]);
+        commit_file(dir.path(), VAULT, "z");
+        merge_expecting_conflict(dir.path(), "side");
+        assert!(history_tips(dir.path()).unwrap().contains(&side));
+
+        let absent = "1".repeat(40);
+        for damaged in [
+            String::new(),
+            "garbage\n".into(),
+            format!("{absent}\n"),
+            format!("{side}\n{absent}\n"),
+        ] {
+            std::fs::write(dir.path().join(".git/MERGE_HEAD"), &damaged).unwrap();
+            for tips in [history_tips(dir.path()), in_progress_heads(dir.path())] {
+                let err = tips.unwrap_err().to_string();
+                assert!(err.contains("MERGE_HEAD"), "{damaged:?}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_git_directory_that_cannot_be_found_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".git"), b"gitdir: \xff\n").unwrap();
+        let err = in_git_dir(dir.path(), "MERGE_HEAD").unwrap_err();
+        assert!(err.to_string().contains("cannot be read"), "{err}");
     }
 
     /// A revision whose tree names the vault but whose blob this repository does not have is

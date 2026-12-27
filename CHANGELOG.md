@@ -16,6 +16,9 @@ into that version's GitHub release notes.
   the old path and leave the vault of the first branch at the new one. `get` and `run` then gave the
   values from before the other branch changed them, and `resolve` found nothing to do. Every command
   that opens the vault now refuses until the conflict is settled, and prints the steps.
+- While a merge is open, every command that reads the roster refuses when the `MERGE_HEAD` file of Git
+  is damaged and names no commit. The other side of the merge was not read before, so a roster that it
+  replaced was accepted. The same applies when the Git directory cannot be read.
 - A signal that ends `bitfort` while a hidden prompt waits, such as `kill`, puts the terminal back
   first. The terminal kept its echo off, so it did not show what was typed next.
 - The command that `member rm` and `member add --agent` print to remove a member works for a name

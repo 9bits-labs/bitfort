@@ -4198,7 +4198,12 @@ fn moved_in_merge(
     let root = project.git_root().ok().flatten();
     let git = git_in(root.as_deref().unwrap_or(project.root()));
     let path = match err {
-        bitfort_core::Error::MovedInMerge { path, .. } => dotenv::shell_word(path.as_os_str()),
+        // `literal`: whoever can push names the old folder, and git reads a path as a pattern.
+        bitfort_core::Error::MovedInMerge { path, .. } => {
+            let mut spec = std::ffi::OsString::from(":(top,literal)");
+            spec.push(path);
+            dotenv::shell_word(&spec)
+        }
         _ => None,
     };
     let path = path.as_deref().unwrap_or("'<PATH>'");
@@ -4206,7 +4211,7 @@ fn moved_in_merge(
         format!(
             "{err}.\nUndo it, move the folder in the same way on the branch that did not move it and \
              commit that. Then join the branches with `git merge`, not with a rebase, and run \
-             `{}`. To keep only the vault in the new folder, run `{git} rm {path}` instead: the \
+             `{}`. To keep only the vault in the new folder, run `{git} rm -- {path}` instead: the \
              changes made at the old path are then lost.",
             suggested(project, env, "resolve")
         ),

@@ -2172,6 +2172,48 @@ fn a_vault_stops_in_the_old_folder(join: &str, current: &str, other: &str, rotat
     }
 }
 
+/// Regression: git read the old path in the printed `git rm` as a pattern, so with a folder named
+/// `a*` it also removed the vault in the new one, or as an option. Whoever can push names the folder.
+#[test]
+fn the_printed_git_rm_takes_the_old_folder_as_it_is_named() {
+    for old in ["a*", "[ab]", "-old"] {
+        let f = init_git_project();
+        let dir = f.dir.path();
+        let set = |folder: &str, secret: &str| {
+            bf(&dir.join(folder), &f.id)
+                .args(["--yes", "set", secret])
+                .assert()
+                .success();
+        };
+        let move_to = |from: &str, to: &str| {
+            std::fs::create_dir(dir.join(to)).unwrap();
+            git(dir, &["mv", "--", from, &format!("{to}/.bitfort")]);
+        };
+        git(dir, &["branch", "-M", "main"]);
+        move_to(".bitfort", old);
+        set(old, "K=v");
+        git_commit_all(dir, "the old folder");
+        git(dir, &["checkout", "-q", "-b", "moved"]);
+        move_to(&format!("{old}/.bitfort"), "a");
+        set("a", "OTHER=v");
+        git_commit_all(dir, "move the project");
+        git(dir, &["checkout", "-q", "main"]);
+        set(old, "K=changed");
+        git_commit_all(dir, "change K");
+        git(dir, &["checkout", "-q", "moved"]);
+        assert!(!git_try(dir, &["merge", "main"]));
+
+        let at = dir.join("a");
+        let out = bf(&at, &f.id).args(["get", "OTHER"]).output().unwrap();
+        run_printed(&String::from_utf8(out.stderr).unwrap(), " rm ", &at);
+        bf(&at, &f.id)
+            .args(["get", "OTHER"])
+            .assert()
+            .success()
+            .stdout("v\n");
+    }
+}
+
 /// A repository can hold two projects. A conflict in the vault of one does not stop the other.
 #[test]
 fn a_conflict_in_the_vault_of_another_project_is_not_a_moved_one() {

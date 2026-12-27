@@ -848,7 +848,7 @@ the form must agree, so a file cannot claim schema 2 with the short form.
 Where this does not protect: before the 128-bit form is committed, and with no 128-bit pin in a
 shallow clone or outside a repository, a short anchor has the strength of its 64 bits.
 
-Two ways to stop the commands of a project, with no other anchor accepted:
+Ways to stop the commands of a project, with no other anchor accepted:
 
 - Anyone who can push can compute the 128-bit form from the public keys and commit it. After a revert
   the short form is still refused, until someone takes the two lines from that commit. The value is
@@ -857,7 +857,11 @@ Two ways to stop the commands of a project, with no other anchor accepted:
   When that commit is on a line of history that does not hold the project's first roster, and a merge
   joined the two, neither came first and both are refused. A 128-bit pin with the project id is the
   way out for the anchor, as for two projects begun on two branches (§5.1), and not for the rosters,
-  which compete as in §4.5.
+  which compete as in §4.5. The same holds in the repository around a submodule that holds the
+  project, because that history has no roster of it.
+- With such a key pair they can also sign a roster version 1 for an environment name that is not in use
+  yet. After a revert, an environment that `env add` makes with that name is refused, because its
+  roster came later (§4.5). Another name works.
 
 ---
 

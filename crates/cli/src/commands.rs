@@ -2175,7 +2175,7 @@ pub fn member_add_agent(
     } else {
         LocalKey::ReadOnly(agent.into_decryption_key())
     };
-    let revoke = format!("bitfort --env {env} member rm {quoted}");
+    let revoke = format!("bitfort --env {env} {}", member_rm_command(name, ""));
     print_agent_identity(ui, &agent, name, env, version, &revoke).with_context(|| {
         format!(
             "agent '{name}' is now a member of '{env}', but its key was not printed\nremove \
@@ -2303,6 +2303,19 @@ fn admit(
     Ok(next.roster_version)
 }
 
+/// The `member rm` command for `name`, with `flags`, for a hint. It has to be runnable: a name can
+/// hold spaces and characters that the shell acts on, or start as a flag does. A sanitized name does
+/// not match the roster entry, so for one that the name rule refuses, a placeholder takes its place.
+fn member_rm_command(name: &str, flags: &str) -> String {
+    let word = dotenv::shell_word(name.as_ref())
+        .filter(|_| bitfort_core::roster::validate_member_name(name).is_ok());
+    match word {
+        Some(word) if name.starts_with('-') => format!("member rm{flags} -- {word}"),
+        Some(word) => format!("member rm {word}{flags}"),
+        None => format!("member rm <name>{flags}"),
+    }
+}
+
 /// `bitfort member rm <name>`: a maintainer removes a member, bumps + re-signs the
 /// roster, and re-encrypts so the removed key is no longer a recipient. Write path.
 pub fn member_rm(
@@ -2356,13 +2369,7 @@ pub fn member_rm(
         );
     }
 
-    // The hint has to be runnable. A sanitized name does not match the roster entry, so where
-    // the stored name is one the rule refuses, the hint names the flag instead of the member.
-    let try_cmd = if bitfort_core::roster::validate_member_name(name).is_ok() {
-        hint(&format!("member rm {name} --yes"))
-    } else {
-        hint("member rm <name> --yes")
-    };
+    let try_cmd = hint(&member_rm_command(name, " --yes"));
     if !ui.confirm(
         &format!("Remove member '{shown}' from '{env}' and re-encrypt without their key?"),
         yes,
@@ -4767,6 +4774,20 @@ fn warn_oversized(vault: &Vault) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_member_rm_hint_is_one_command_for_any_name() {
+        for (name, command) in [
+            ("bob", "member rm bob --yes"),
+            ("Bob Smith", "member rm 'Bob Smith' --yes"),
+            ("x; touch pwned", "member rm 'x; touch pwned' --yes"),
+            ("it's", r"member rm 'it'\''s' --yes"),
+            ("-dash", "member rm --yes -- -dash"),
+            ("a\u{1b}[2K", "member rm <name> --yes"),
+        ] {
+            assert_eq!(member_rm_command(name, " --yes"), command);
+        }
+    }
 
     #[test]
     fn a_near_name_is_found_and_a_different_one_is_not() {

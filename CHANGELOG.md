@@ -14,6 +14,8 @@ into that version's GitHub release notes.
   another command added to `config.toml` while they ran.
 - A signal that ends `bitfort` while a hidden prompt waits, such as `kill`, puts the terminal back
   first. The terminal kept its echo off, so it did not show what was typed next.
+- The command that `member rm` and `member add --agent` print to remove a member works for a name
+  with spaces, with characters that the shell acts on, or with `-` at its start.
 
 ## 0.4.0 - 2026-12-26
 

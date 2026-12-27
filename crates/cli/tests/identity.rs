@@ -536,7 +536,7 @@ fn an_agent_reads_its_environment_with_the_printed_key() {
         "a status line reached the key file:\n{printed}"
     );
     assert!(
-        printed.contains("# Revoke it with: bitfort --env development member rm 'bot'"),
+        printed.contains("# Revoke it with: bitfort --env development member rm bot"),
         "{printed}"
     );
     assert!(printed.contains("; this key reads only"), "{printed}");
@@ -883,7 +883,7 @@ fn a_failed_agent_write_names_the_member_to_remove() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("bitfort --env development member rm 'bot'"),
+        stderr.contains("bitfort --env development member rm bot"),
         "{stderr}"
     );
     assert!(

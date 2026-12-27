@@ -679,10 +679,10 @@ fn hook_install_reports_its_own_older_hook_and_leaves_it() {
 }
 
 /// Regression: fish reads a backslash and a quote as one quote, and ran the rest of a folder name in
-/// the hint. Whoever can push names the folder.
+/// a printed command. Whoever can push names the folder.
 #[cfg(unix)]
 #[test]
-fn the_hint_for_an_older_hook_leaves_out_a_folder_name_with_a_backslash() {
+fn a_printed_hook_command_leaves_out_a_folder_name_with_a_backslash() {
     let f = init_git_project();
     let dir = f.dir.path().join(r"p\';touch pwned;#");
     fs::create_dir(&dir).unwrap();
@@ -696,6 +696,17 @@ fn the_hint_for_an_older_hook_leaves_out_a_folder_name_with_a_backslash() {
     let hint = "pre-commit' && bitfort --dir '<DIR>' hook install";
     assert!(text(&out).contains(hint), "{}", text(&out));
     assert!(!text(&out).contains("touch pwned"), "{}", text(&out));
+
+    // The line to add to a hook of someone else, or for `core.hooksPath`.
+    fs::write(&hook, "#!/bin/sh\nmake lint\n").unwrap();
+    let occupied = install(&dir, &f.id);
+    git(f.dir.path(), &["config", "core.hooksPath", "hooks"]);
+    for out in [occupied, install(&dir, &f.id)] {
+        assert!(!out.status.success());
+        let line = "bitfort scan --staged --dir '<DIR>'";
+        assert!(text(&out).contains(line), "{}", text(&out));
+        assert!(!text(&out).contains("touch pwned"), "{}", text(&out));
+    }
 }
 
 #[test]

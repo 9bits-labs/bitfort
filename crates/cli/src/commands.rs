@@ -1926,10 +1926,14 @@ pub fn hook_install(ui: &Ui, start: Option<&Path>) -> Result<()> {
     let project = discover(start)?;
     // Git runs a hook from the work-tree root, so a project below it is named with `--dir`.
     let mut args = " scan --staged".to_string();
+    // The same for a person to paste, in any shell: the hook itself runs with sh.
+    let mut command = "bitfort scan --staged".to_string();
     let dir = project.dir_in_work_tree()?;
     if !dir.is_empty() {
         args.push_str(" --dir ");
         dotenv::shell_quote(&mut args, &dir);
+        command.push_str(" --dir ");
+        command.push_str(&dotenv::shell_word(dir.as_ref()).unwrap_or_else(|| "'<DIR>'".into()));
     }
     // The hook runs the binary that installed it while that binary is there: an older bitfort
     // earlier on PATH, with no `scan`, would refuse every commit, and a git GUI started from the
@@ -1955,7 +1959,6 @@ pub fn hook_install(ui: &Ui, start: Option<&Path>) -> Result<()> {
          echo \"bitfort is not at \"{installed}\", and in no absolute PATH entry; install it, \
          or run 'bitfort hook install' again\" >&2\nexit 1\n"
     );
-    let command = format!("bitfort{args}");
     let elsewhere = match project.install_pre_commit_hook(&script, HOOK_MARKER)? {
         HookInstall::Installed(path) => {
             ui.status(Level::Ok, "hook", &format!("installed {}", path.display()))?;

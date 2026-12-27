@@ -262,7 +262,9 @@ fn a_forged_roster_draws_nothing_on_a_terminal() {
             cmd.args(args);
             let (_, seen) = on_terminal(cmd);
             assert!(seen.contains(why), "{args:?}: {seen:?}");
-            for raw in ["\u{1b}[2K", "\u{1b}[8m", "x\r"] {
+            // The terminal ends each line with `\r\n`; any other `\r` is the forged one.
+            let seen = seen.replace("\r\n", "\n");
+            for raw in ["\u{1b}[2K", "\u{1b}[8m", "\r"] {
                 assert!(!seen.contains(raw), "{args:?}: {seen:?}");
             }
         }

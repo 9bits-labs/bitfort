@@ -4,7 +4,7 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
-## Unreleased
+## 0.5.0 - 2026-12-27
 
 - **Every member of a team and every CI job must upgrade together, and the trust anchor changes.**
   It has 128 bits instead of 64: `bf2:` and 32 hex digits, or 12 words. This version reads a project

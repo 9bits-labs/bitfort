@@ -64,7 +64,7 @@ fn merged() -> Merged {
     let dir = f.dir.path();
     let real = anchor_and_id(dir);
     git(dir, &["checkout", "-q", "-b", "tidy"]);
-    replace_project(dir, &mallory, &ci, "evil");
+    replace_project(dir, &mallory, &ci, "evil-value");
     git_commit_all(dir, "tidy config");
     git(dir, &["checkout", "-q", "main"]);
     git(dir, &["merge", "-q", "--no-ff", "-m", "merge", "tidy"]);
@@ -87,7 +87,8 @@ fn refuses(dir: &Path, id: &Identity) {
             .args(args)
             .assert()
             .failure()
-            .stdout(predicate::str::contains("evil").not())
+            // Not one word: `verify` prints the anchor words, which are random.
+            .stdout(predicate::str::contains("evil-value").not())
             .stderr(predicate::str::contains(REFUSAL));
     }
 }
@@ -122,7 +123,7 @@ fn a_merged_replacement_of_the_project_is_refused_in_a_full_clone() {
 #[test]
 fn a_replacement_by_another_project_of_the_same_anchor_is_refused() {
     let (f, ci) = project_on_main();
-    replace_project(f.dir.path(), &f.id, &ci, "evil");
+    replace_project(f.dir.path(), &f.id, &ci, "evil-value");
     git_commit_all(f.dir.path(), "swap");
     refuses(f.dir.path(), &ci);
     // The pinned anchor is the same one, so the pin alone does not say the change was meant.
@@ -167,7 +168,7 @@ fn a_replacement_in_two_commits_and_in_a_moved_folder_is_refused() {
     let dir = f.dir.path();
     git(dir, &["rm", "-rq", ".bitfort"]);
     git(dir, &["commit", "-q", "-m", "remove"]);
-    start_project(dir, &Identity::generate().unwrap(), &ci, "evil");
+    start_project(dir, &Identity::generate().unwrap(), &ci, "evil-value");
     git_commit_all(dir, "start again");
     refuses(dir, &ci);
 
@@ -179,7 +180,7 @@ fn a_replacement_in_two_commits_and_in_a_moved_folder_is_refused() {
     reads(&app, &ci, "real");
     let service = f.dir.path().join("service");
     fs::rename(&app, &service).unwrap();
-    replace_project(&service, &Identity::generate().unwrap(), &ci, "evil");
+    replace_project(&service, &Identity::generate().unwrap(), &ci, "evil-value");
     git_commit_all(f.dir.path(), "move and swap");
     refuses(&service, &ci);
 }
@@ -208,7 +209,7 @@ fn a_replacement_moved_behind_a_linked_config_is_refused() {
             git_commit_all(dir, "link");
         }
         fs::remove_dir_all(app.join(".bitfort")).unwrap();
-        start_project(dir, &Identity::generate().unwrap(), &ci, "evil");
+        start_project(dir, &Identity::generate().unwrap(), &ci, "evil-value");
         if link_the_new_file {
             link(&dir.join(".bitfort"));
         }
@@ -244,7 +245,7 @@ fn two_projects_begun_on_two_branches_need_the_pin() {
     let (f, ci) = project_on_main();
     let dir = f.dir.path();
     git(dir, &["checkout", "-q", "-b", "other", "HEAD~1"]);
-    start_project(dir, &Identity::generate().unwrap(), &ci, "evil");
+    start_project(dir, &Identity::generate().unwrap(), &ci, "evil-value");
     git_commit_all(dir, "another start");
     git(dir, &["merge", "-q", "-s", "ours", "--no-edit", "main"]);
     refuses(dir, &ci);
@@ -309,7 +310,7 @@ fn only_a_pin_with_the_project_id_accepts_a_change() {
         .success()
         .stdout(predicate::str::contains("matches BITFORT_ANCHOR"));
 
-    replace_project(dir, &m.mallory, &m.ci, "evil");
+    replace_project(dir, &m.mallory, &m.ci, "evil-value");
     git_commit_all(dir, "swap");
     verify(&anchor)
         .failure()
@@ -329,7 +330,7 @@ fn a_replacement_in_a_folder_that_git_spells_differently_is_refused() {
     fs::create_dir(&tracked).unwrap();
     git(dir, &["mv", ".bitfort", "caf\u{e9}/.bitfort"]);
     git_commit_all(dir, "move");
-    replace_project(&tracked, &Identity::generate().unwrap(), &ci, "evil");
+    replace_project(&tracked, &Identity::generate().unwrap(), &ci, "evil-value");
     git_commit_all(dir, "swap");
     fs::rename(&tracked, &on_disk).unwrap();
     if !tracked.exists() {
@@ -360,7 +361,12 @@ fn a_submodule_in_place_of_the_project_is_refused() {
     git_commit_all(f.dir.path(), "app");
     let evil = tempfile::tempdir().unwrap();
     git(evil.path(), &["init", "-q", "-b", "main"]);
-    start_project(evil.path(), &Identity::generate().unwrap(), &ci, "evil");
+    start_project(
+        evil.path(),
+        &Identity::generate().unwrap(),
+        &ci,
+        "evil-value",
+    );
     git_commit_all(evil.path(), "evil");
     git(f.dir.path(), &["rm", "-rq", "app"]);
     let url = evil.path().display().to_string();

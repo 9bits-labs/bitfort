@@ -206,7 +206,10 @@ to be a member of that environment, so this gives nobody a value they could not 
 sign the field, since each environment has its own. So bitfort keeps the last `default_env` it saw for
 each project id in the git directory (`bitfort/default-env`), and a command that uses the default
 prints a warning when `config.toml` holds another one, once. A command with `--env` neither warns nor
-changes the kept name. A new clone and a folder outside git have nothing to compare with.
+changes the kept name. The linked worktrees of a clone share the file, with a name for each: a new
+worktree is compared with the last name that any of them saw, and work in turn on two branches with
+different names is not told as a change. A new clone and a folder outside git have nothing to compare
+with.
 
 ### 4.3 `keys.json` (signed roster, per environment)
 ```json

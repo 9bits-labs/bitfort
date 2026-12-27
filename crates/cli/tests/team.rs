@@ -1035,7 +1035,30 @@ fn a_changed_default_environment_is_told_once() {
         assert!(log.contains(&format!("+default_env = \"{name}\"")), "{log}");
     }
 
+    // Regression: each new worktree of the clone started with nothing to compare with.
     use_default("production");
+    let trees = tempfile::tempdir().unwrap();
+    let tree = trees.path().join("tree");
+    git(
+        dir,
+        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+    );
+    let get = |at: &std::path::Path| bf(at, &f.id).args(["get", "K"]).assert().success();
+    get(&tree).stderr(warned.clone());
+    // Each one has its own value, so work in turn on two branches is not told as a change.
+    get(dir).stderr(warned.clone());
+    git(&tree, &["checkout", "-q", "HEAD~1"]);
+    let back = predicate::str::contains("from 'production' to 'development'");
+    get(&tree).stdout("dev\n").stderr(back.clone());
+    for _ in 0..2 {
+        get(dir)
+            .stdout("prod\n")
+            .stderr(warned.clone().or(back.clone()).not());
+        get(&tree)
+            .stdout("dev\n")
+            .stderr(warned.clone().or(back.clone()).not());
+    }
+
     // A clone that never ran a command has nothing to compare with.
     let clone = common::clone(dir, &[]);
     bf(clone.path(), &f.id)

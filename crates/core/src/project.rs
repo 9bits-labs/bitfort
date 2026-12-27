@@ -1420,32 +1420,43 @@ impl Project {
         Ok(env.to_string())
     }
 
-    /// The `default_env` that the last command in this clone saw, where `config` has another one now
-    /// and a command uses it (`uses_default`). The one `config` has is then kept in its place, so a
-    /// change is told once.
+    /// The `default_env` that the last command in this work tree saw, or in any one of the clone
+    /// where this one has no record, if `config` has another one now and a command uses it
+    /// (`uses_default`). The one `config` has is then kept in its place, so a change is told once.
     ///
     /// `config.toml` is unsigned: whoever can push can send a command with no `--env` to another
     /// environment that the user is a member of. The git directory is the one place a push cannot
     /// write. Where there is none, or it cannot be read or written, nothing is told: a new clone
     /// has nothing to compare with.
     pub fn default_env_before(&self, config: &Config, uses_default: bool) -> Option<String> {
-        let (git_dir, _) = git::git_dirs_on_disk(&self.git_root().ok()??)?;
-        let dir = git_dir.join("bitfort");
+        /// The value that any work tree saw last. The others are named by their git directory,
+        /// below the common one: empty for the main work tree, else `worktrees/<name>`.
+        const LAST: &str = "last";
+        let (own, common) = git::git_dirs_on_disk(&self.git_root().ok()??)?;
+        let tree = own.strip_prefix(&common).unwrap_or(&own).to_string_lossy();
+        let dir = common.join("bitfort");
         let file = dir.join("default-env");
         // By project id: a repository can hold several projects.
-        let mut kept: BTreeMap<String, String> = std::fs::read(&file)
+        let mut kept: BTreeMap<String, BTreeMap<String, String>> = std::fs::read(&file)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let before = kept.get(&config.project_id).cloned();
-        if before.as_ref() == Some(&config.default_env) || (before.is_some() && !uses_default) {
+        let seen = kept.entry(config.project_id.clone()).or_default();
+        let before = seen.get(&*tree).or_else(|| seen.get(LAST)).cloned();
+        let changed = before.as_ref().is_some_and(|b| *b != config.default_env);
+        let is_kept = [&*tree, LAST]
+            .iter()
+            .all(|name| seen.get(*name) == Some(&config.default_env));
+        if is_kept || (changed && !uses_default) {
             return None;
         }
-        kept.insert(config.project_id.clone(), config.default_env.clone());
+        for name in [&*tree, LAST] {
+            seen.insert(name.to_string(), config.default_env.clone());
+        }
         if std::fs::create_dir_all(&dir).is_ok() {
             let _ = replace_file(&file, pretty_json(&kept).ok()?.as_bytes());
         }
-        before
+        before.filter(|_| changed)
     }
 
     /// Load and parse an environment's roster.

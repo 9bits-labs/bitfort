@@ -166,8 +166,10 @@ impl<'a> Line<'a> {
                     "another roster v{version} came first in this history: commit {their_first} \
                      holds it, and this roster v{current} does not follow it."
                 ),
+                // Not the roster's `env`: nothing has compared it with the folder yet, and whoever
+                // can push chooses it.
                 "If your team did not make this change, take it out with `git revert`, then run \
-                 `bitfort rotate`.",
+                 `bitfort rotate`, with `--env` for an environment that is not the default one.",
             )
         } else {
             (

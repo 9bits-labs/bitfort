@@ -270,7 +270,8 @@ Rename it with letters, digits and underscores, not starting with a digit.
 `NODE_OPTIONS`, `PYTHONPATH`, `PERL5LIB`, `LD_*`, `DYLD_*`, `GIT_*` and `BITFORT_*`.
 
 `bitfort list` and `bitfort status` still show such a name if a vault already holds one, so you
-can find it. Then remove it:
+can find it. Then remove it with the command that the message prints. It has `--env` when the variable
+is not in the default environment:
 
 ```bash
 bitfort unset NODE_OPTIONS

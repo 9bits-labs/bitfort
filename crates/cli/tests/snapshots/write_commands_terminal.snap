@@ -44,7 +44,7 @@ $ bitfort rotate
 
 $ bitfort env add staging
   ␛[32m✓␛[0m created     environment 'staging' · maintainer ada
-␛[2m→ add members to it:  bitfort member add <invite> --env staging␛[0m
+␛[2m→ add members to it:  bitfort --env staging member add <invite>␛[0m
 --- exit 0
 
 $ bitfort list --all

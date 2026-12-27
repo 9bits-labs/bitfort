@@ -331,8 +331,9 @@ fn a_hint_keeps_the_environment_and_the_folder() {
         .assert()
         .success();
     let dir = f.dir.path().to_str().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
     for (input, want) in [(KEY.as_bytes(), "set PEM < <FILE>"), (b"\r", "set PEM=")] {
-        let mut cmd = raw_bf(f.dir.path(), &f.id);
+        let mut cmd = raw_bf(elsewhere.path(), &f.id);
         cmd.args(["--env", "production", "--dir", dir, "set", "PEM"]);
         let seen = session(cmd, &[("Value for PEM: ", input)]);
         let hint = seen.split("bitfort --env production --dir ").nth(1);

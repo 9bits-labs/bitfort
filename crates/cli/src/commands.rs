@@ -473,7 +473,10 @@ pub fn export(
         return Err(Failure::hinted(
             "refusing to print all secrets to a terminal\nthis would expose every value in \
              scrollback; redirect it to a file or a consumer instead",
-            "bitfort export > .env   (or pass --force)",
+            format!(
+                "{}   (or pass --force)",
+                suggested(project, env, "export > .env")
+            ),
         ));
     }
 
@@ -481,7 +484,7 @@ pub fn export(
     let vault = open_vault(project, env, &key, &verified, Use::Read)?;
     // Before the warning and the render: this output is `eval`ed or fed to a dotenv loader, so
     // emitting one of these names is the same injection `run` refuses, one step later.
-    refuse_process_control_vars(&vault, "export it")?;
+    refuse_process_control_vars(project, env, &vault, "export it")?;
 
     eprintln!(
         "warning: exposing {} plaintext secret(s) from '{env}'",
@@ -545,7 +548,10 @@ pub fn import(
             ImportFrom::Dotenvx => "is still there",
         };
         ui.status(Level::Warn, "source", &format!("{shown} {state}"))?;
-        ui.hint("check the import with `bitfort get`, then delete the file")?;
+        let get = suggested(&opened.project, &opened.env, "get");
+        ui.hint(&format!(
+            "check the import with `{get}`, then delete the file"
+        ))?;
     } else {
         let (state, note) = match from {
             ImportFrom::Dotenv => (
@@ -585,11 +591,12 @@ fn store_import(
 
     // The command this import suggests for a file that dotenvx encrypted.
     let retry = import_command(path, start, env, " --from dotenvx");
+    let hint = |command: &str| suggested(project, env, command);
     let mut pairs = match from {
-        ImportFrom::Dotenv => read_dotenv(path)?,
+        ImportFrom::Dotenv => read_dotenv(path, hint)?,
         // A cloned repository names the folders, so the question shows them escaped
         // (`dotenv::escaped`): one could rewrite or reorder the line the user reads.
-        ImportFrom::Dotenvx => read_dotenvx(path, &retry, |keys| {
+        ImportFrom::Dotenvx => read_dotenvx(path, &retry, hint, |keys| {
             ui.confirm(
                 &format!(
                     "dotenvx will decrypt {} with {}, and run any `$(...)` in its values. Is that \
@@ -665,15 +672,30 @@ fn store_import(
     Ok(())
 }
 
-/// `bitfort <command>` for a hint, with the `--env` and the `--dir` (`start`) that the user gave.
-/// Without them the command acts on another environment than the one the message is about. A
-/// folder that has no shell word ([`dotenv::shell_word`]) shows as a quoted placeholder.
-fn suggested(start: Option<&Path>, env: Option<&str>, command: &str) -> String {
-    let env = env.map_or_else(String::new, |env| format!(" --env {env}"));
-    let dir = start.map_or_else(String::new, |dir| {
-        let word = dotenv::shell_word(dir.as_os_str());
+/// `bitfort <command>` for a message about `env` of `project`, as a person can paste it in the
+/// current folder: with `--env` unless `env` is the default one, and with `--dir` unless the
+/// command finds this project there. Without them it acts on another environment than the one the
+/// message is about. [`import_command`] is apart: its placeholders have to come last.
+/// A folder that has no shell word ([`dotenv::shell_word`]) shows as a quoted placeholder.
+fn suggested(project: &bitfort_core::Project, env: &str, command: &str) -> String {
+    let is_default = project
+        .load_config()
+        .is_ok_and(|config| config.default_env == env);
+    let env = if is_default {
+        String::new()
+    } else {
+        format!(" --env {env}")
+    };
+    let found_here = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| bitfort_core::Project::discover(&cwd).ok())
+        .is_some_and(|found| found.root() == project.root());
+    let dir = if found_here {
+        String::new()
+    } else {
+        let word = dotenv::shell_word(project.root().as_os_str());
         format!(" --dir {}", word.as_deref().unwrap_or("'<DIR>'"))
-    });
+    };
     format!("bitfort{env}{dir} {command}")
 }
 
@@ -707,7 +729,10 @@ fn warn_skipped(program: &str) -> Vec<std::path::PathBuf> {
 }
 
 /// The pairs of a dotenv file, read directly.
-fn read_dotenv(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
+fn read_dotenv(
+    path: &Path,
+    hint: impl Fn(&str) -> String,
+) -> Result<Vec<(String, Zeroizing<String>)>> {
     let contents = Zeroizing::new(
         read_capped_text(path, FILE_LIMIT)
             .with_context(|| format!("cannot read {}", path.display()))?,
@@ -718,8 +743,8 @@ fn read_dotenv(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
     let pairs = dotenv::parse(&contents).map_err(|e| match e {
         bitfort_core::Error::NotAnAssignment(_) => {
             anyhow!(
-                "{e}. Multi-line values are not supported here - add them with \
-                 `bitfort set KEY < FILE`."
+                "{e}. Multi-line values are not supported here - add them with `{}`.",
+                hint("set KEY < FILE")
             )
         }
         e => e.into(),
@@ -740,6 +765,7 @@ fn read_dotenv(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
 fn read_dotenvx(
     path: &Path,
     retry: &str,
+    hint: impl Fn(&str) -> String,
     confirm_key: impl FnOnce(&Path) -> Result<bool>,
 ) -> Result<Vec<(String, Zeroizing<String>)>> {
     use std::process::Stdio;
@@ -795,9 +821,10 @@ fn read_dotenvx(
     if let Some(line) = text.lines().position(|line| line.contains("$(")) {
         bail!(
             "line {} of {} holds `$(`, a command that dotenvx would run as it reads the file; \
-             remove it, import, then add that value with `bitfort set`",
+             remove it, import, then add that value with `{}`",
             line + 1,
-            path.display()
+            path.display(),
+            hint("set")
         );
     }
     refuse_a_key_file_from_the_repository(dir)?;
@@ -943,8 +970,9 @@ fn read_dotenvx(
             bail!(
                 "{key} in {} holds a reference that dotenvx reads from a password manager \
                  (`{prefix}`); bitfort imports no such value. Remove it, import, then add {key} \
-                 with `bitfort set {key}`",
-                path.display()
+                 with `{}`",
+                path.display(),
+                hint(&format!("set {key}"))
             );
         }
         pairs.push((key, value));
@@ -1122,8 +1150,8 @@ pub fn set(
     yes: bool,
 ) -> Result<()> {
     let opened = open(start, env)?;
-    let hint = |command: &str| suggested(start, env, command);
     let (project, env) = (&opened.project, opened.env.as_str());
+    let hint = |command: &str| suggested(project, env, command);
 
     // Re-use the verified roster for re-encryption (see `import` for the rationale).
     let verified = opened.verified("set")?;
@@ -1390,8 +1418,8 @@ pub fn get(start: Option<&Path>, env: Option<&str>, key: &str) -> Result<()> {
 /// `bitfort unset KEY`: remove a secret and re-encrypt (write path).
 pub fn unset(ui: &Ui, start: Option<&Path>, env: Option<&str>, key: &str, yes: bool) -> Result<()> {
     let opened = open(start, env)?;
-    let hint = |command: &str| suggested(start, env, command);
     let (project, env) = (&opened.project, opened.env.as_str());
+    let hint = |command: &str| suggested(project, env, command);
 
     // Re-use the verified roster for re-encryption (see `set` for the rationale).
     let verified = opened.verified("unset")?;
@@ -1598,8 +1626,19 @@ pub fn run(
     use std::io::IsTerminal;
 
     let opened = open(start, env)?;
+    if command.is_empty() {
+        return Err(Failure::hinted(
+            "no command given to `run`",
+            suggested(&opened.project, &opened.env, "run -- npm run dev"),
+        ));
+    }
     let vault = opened.read_vault("run")?;
-    refuse_process_control_vars(&vault, "inject it into the child")?;
+    refuse_process_control_vars(
+        &opened.project,
+        &opened.env,
+        &vault,
+        "inject it into the child",
+    )?;
     if !redact {
         return crate::run::exec(vault, clean, None, command);
     }
@@ -1992,9 +2031,10 @@ pub fn env_add(ui: &Ui, start: Option<&Path>, name: &str) -> Result<()> {
         &format!("environment '{name}' · maintainer {holder_name}"),
         &format!("Created environment '{name}' with maintainer {holder_name}."),
     )?;
+    let add = suggested(&project, name, "member add <invite>");
     ui.advise(
-        &format!("add members to it:  bitfort member add <invite> --env {name}"),
-        &format!("Add members to it with `bitfort member add <invite> --env {name}`."),
+        &format!("add members to it:  {add}"),
+        &format!("Add members to it with `{add}`."),
     )
 }
 
@@ -2119,7 +2159,11 @@ pub fn member_add(
             });
             return Err(Failure::hinted(
                 "`-` reads the invite from a pipe, and standard input is a terminal",
-                suggested(start, env, &format!("member add -{role}{name} < <FILE>")),
+                suggested(
+                    &opened.project,
+                    &opened.env,
+                    &format!("member add -{role}{name} < <FILE>"),
+                ),
             ));
         }
         "-" => {
@@ -2190,13 +2234,15 @@ pub fn member_add_agent(
     dotenv::shell_quote(&mut quoted, name);
 
     if ui.stdout_is_terminal() && !force {
+        let add = suggested(
+            &opened.project,
+            env,
+            &format!("member add --agent {quoted}"),
+        );
         let redirect = if ui.json() {
-            format!(
-                "(umask 077; bitfort --env {env} member add --agent {quoted} --json > \
-                 ~/agent.json)"
-            )
+            format!("(umask 077; {add} --json > ~/agent.json)")
         } else {
-            format!("(umask 077; bitfort --env {env} member add --agent {quoted} > ~/agent.key)")
+            format!("(umask 077; {add} > ~/agent.key)")
         };
         return Err(terminal_refusal(&redirect));
     }
@@ -2212,6 +2258,7 @@ pub fn member_add_agent(
     } else {
         LocalKey::ReadOnly(agent.into_decryption_key())
     };
+    // `--env` always, not [`suggested`]: the key file keeps this line, and the default can change.
     let revoke = format!("bitfort --env {env} {}", member_rm_command(name, ""));
     print_agent_identity(ui, &agent, name, env, version, &revoke).with_context(|| {
         format!(
@@ -2363,8 +2410,8 @@ pub fn member_rm(
     yes: bool,
 ) -> Result<()> {
     let opened = open(start, env)?;
-    let hint = |command: &str| suggested(start, env, command);
     let (project, env) = (&opened.project, opened.env.as_str());
+    let hint = |command: &str| suggested(project, env, command);
 
     let (identity, verified) = authorize_maintainer(&opened, "change membership")?;
     let current = &verified.roster;
@@ -2392,7 +2439,8 @@ pub fn member_rm(
         // so that advice was a dead end. A second maintainer can only arrive as a new member.
         bail!(
             "'{shown}' is the only maintainer of '{env}'; add a second one first with \
-             `bitfort member add <invite> --maintainer`, then remove this one"
+             `{}`, then remove this one",
+            hint("member add <invite> --maintainer")
         );
     }
     // Removing yourself cannot work: the re-encrypted vault must be signed by a member of the
@@ -2434,13 +2482,14 @@ pub fn member_rm(
     if !ui.interactive() {
         return outln!(
             "The vault is re-encrypted without their key, but they may retain previously seen \
-             values - run `bitfort rotate` and change any secrets you consider compromised."
+             values - run `{}` and change any secrets you consider compromised.",
+            hint("rotate")
         );
     }
     let left = count(next.members.len(), "member");
     ui.status(Level::Ok, "vault", &format!("encrypted again for {left}"))?;
     ui.hint("they can still know the old values: change each credential at its source,")?;
-    ui.hint("then store the new one with `bitfort set`")
+    ui.hint(&format!("then store the new one with `{}`", hint("set")))
 }
 
 /// `bitfort member list`: show the target env's verified roster (read path). Terminal: a
@@ -2583,14 +2632,17 @@ pub fn rotate(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
         &format!("'{env}' encrypted again for {}", count(members, "member")),
         &format!("Re-encrypted '{env}' vault to the current roster ({members} member(s))."),
     )?;
+    let set = suggested(project, env, "set");
     if !ui.interactive() {
         return outln!(
             "This refreshes the ciphertext only. To invalidate values a departed member saw, \
-             change the real credentials at their source and `bitfort set` the new values."
+             change the real credentials at their source, then store the new values with `{set}`."
         );
     }
     ui.hint("the values are the same: to replace one that a former member saw, change it")?;
-    ui.hint("at its source, then store the new one with `bitfort set`")
+    ui.hint(&format!(
+        "at its source, then store the new one with `{set}`"
+    ))
 }
 
 /// Which side of a merge conflict `resolve` keeps for a key both sides changed.
@@ -2623,7 +2675,7 @@ pub fn resolve(ui: &Ui, start: Option<&Path>, env: Option<&str>, side: Option<Si
         .load_vault_conflict(env, &identity, &verified)
         .map_err(|e| match e {
             e @ bitfort_core::Error::UnknownSide { .. } => unknown_side(project, env, &e),
-            e @ bitfort_core::Error::MovedInMerge { .. } => moved_in_merge(project, &e),
+            e @ bitfort_core::Error::MovedInMerge { .. } => moved_in_merge(project, env, &e),
             e @ bitfort_core::Error::OldVaultFormat { .. } => old_format_side(project, env, &e),
             e => with_way_out(project, env, e),
         })?;
@@ -2669,7 +2721,7 @@ pub fn resolve(ui: &Ui, start: Option<&Path>, env: Option<&str>, side: Option<Si
     // command accepts becomes a vault every later read trusts.
     for (side, vault, replaced_by) in &sides {
         stale_side(project, env, *side, vault, &verified.roster)
-            .and_then(|()| check_drift(vault, &verified.roster, env, Use::Rewrite))
+            .and_then(|()| check_drift(project, vault, &verified.roster, env, Use::Rewrite))
             .and_then(|()| check_replay(project, env, replaced_by.clone(), Use::Rewrite))
             .with_context(|| {
                 let side = match side {
@@ -2680,7 +2732,7 @@ pub fn resolve(ui: &Ui, start: Option<&Path>, env: Option<&str>, side: Option<Si
             })?;
     }
     let [(_, ours, _), (_, theirs, _)] = &sides;
-    let base = merge_base(base, &verified, env)?;
+    let base = merge_base(project, base, &verified, env)?;
 
     let mut outcome = bitfort_core::resolve::merge_vars(
         base.as_ref().map(Vault::vars),
@@ -2846,6 +2898,11 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
         plaintext.cleanup_step(env, start),
     );
     let access = vault_state.access_step(env);
+    let vault_step = vault_state.next_step(project, env);
+    let all_set = format!(
+        "all set - inject secrets into a process with `{}`",
+        suggested(project, env, "run -- <cmd>")
+    );
     let roster_step;
     let next_step = match &roster {
         Err(e) if is_roster_conflict(e) => {
@@ -2855,9 +2912,15 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
                 .replace('\n', " ");
             &roster_step
         }
-        Err(_) => "roster does not verify - run `bitfort verify` and confirm the anchor matches the value published out-of-band",
-        Ok(_) => vault_state
-            .next_step()
+        Err(_) => {
+            roster_step = format!(
+                "roster does not verify - run `{}` and confirm the anchor matches the value published out-of-band",
+                suggested(project, env, "verify")
+            );
+            &roster_step
+        }
+        Ok(_) => vault_step
+            .as_deref()
             .or(committed.as_deref())
             .or_else(|| guard.and_then(|g| g.unavailable()).map(|u| u.fix))
             .or_else(|| {
@@ -2868,7 +2931,7 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
             })
             .or(cleanup.as_deref())
             .or(access.as_deref())
-            .unwrap_or("all set - inject secrets into a process with `bitfort run -- <cmd>`")
+            .unwrap_or(&all_set),
     };
 
     if ui.json() {
@@ -3582,61 +3645,73 @@ impl VaultState {
     /// The single next action this state calls for, or `None` when the vault is healthy and
     /// the caller should look at the next source of advice. A `match`, not a chain, so a new
     /// variant fails to compile until it is answered here too.
-    fn next_step(&self) -> Option<&'static str> {
+    fn next_step(&self, project: &bitfort_core::Project, env: &str) -> Option<String> {
+        let bitfort = |command: &str| suggested(project, env, command);
         match self {
             Self::Unauthentic(_) => Some(
-                "the vault was not written by a member of this roster - restore it from git history and treat every value in it as compromised",
+                "the vault was not written by a member of this roster - restore it from git history and treat every value in it as compromised".to_string(),
             ),
             Self::WrongAudience(_) => Some(
-                "the vault is encrypted to a key its roster does not list - somebody with a seat addressed it to somebody without one; treat every value in it as compromised and rotate the credentials",
+                "the vault is encrypted to a key its roster does not list - somebody with a seat addressed it to somebody without one; treat every value in it as compromised and rotate the credentials".to_string(),
             ),
-            Self::NotAddressed(_) => Some(
-                "the roster lists you, but the vault is not addressed to you - if it was replaced, restore it from git history; if it predates your admission, a member who can open it runs `bitfort rotate`",
-            ),
-            Self::ProcessControl(_) => Some(
-                "the vault holds a variable that controls how a process runs - `bitfort run` and `bitfort export` refuse it; remove it with `bitfort unset`",
-            ),
-            Self::Unreadable(_) => Some(
-                "the vault is missing or damaged - restore it from git history; `bitfort verify` fails on this state too",
-            ),
+            Self::NotAddressed(_) => Some(format!(
+                "the roster lists you, but the vault is not addressed to you - if it was replaced, restore it from git history; if it predates your admission, a member who can open it runs `{}`",
+                bitfort("rotate")
+            )),
+            Self::ProcessControl(key) => Some(format!(
+                "the vault holds a variable that controls how a process runs - `bitfort run` and `bitfort export` refuse it; remove it with `{}`",
+                bitfort(&format!("unset {key}"))
+            )),
+            Self::Unreadable(_) => Some(format!(
+                "the vault is missing or damaged - restore it from git history; `{}` fails on this state too",
+                bitfort("verify")
+            )),
             Self::OldFormat {
                 former_member: true,
                 ..
-            } => Some(
-                "the vault has an older format than one in the history - check with `git log` that your team made the last change to it, then sign it in the newer format with `bitfort rotate`; every member must use bitfort 0.4 or later",
-            ),
-            Self::OldFormat { .. } => Some(
-                "the vault has an older format than one in the history - restore the newer one from git history, then re-sign it with `bitfort rotate`; every member must use bitfort 0.4 or later",
-            ),
-            Self::Conflicted { moved: true, .. } => Some(
-                "a merge stopped on the vault in the folder that the project had before it moved - undo the merge, move the folder on the other branch too, then merge again and run `bitfort resolve`",
-            ),
-            Self::Conflicted { .. } => Some(
-                "a merge or rebase stopped on the vault - run `bitfort resolve` to merge its two sides",
-            ),
-            Self::Replayed(replay) if restores_before_rotate(replay) => Some(
-                "the vault repeats an older version that someone encrypted again - restore the newer one from git history, then re-sign it with `bitfort rotate`; `bitfort verify` names the commit",
-            ),
+            } => Some(format!(
+                "the vault has an older format than one in the history - check with `git log` that your team made the last change to it, then sign it in the newer format with `{}`; every member must use bitfort 0.4 or later",
+                bitfort("rotate")
+            )),
+            Self::OldFormat { .. } => Some(format!(
+                "the vault has an older format than one in the history - restore the newer one from git history, then re-sign it with `{}`; every member must use bitfort 0.4 or later",
+                bitfort("rotate")
+            )),
+            Self::Conflicted { moved: true, .. } => Some(format!(
+                "a merge stopped on the vault in the folder that the project had before it moved - undo the merge, move the folder on the other branch too, then merge again and run `{}`",
+                bitfort("resolve")
+            )),
+            Self::Conflicted { .. } => Some(format!(
+                "a merge or rebase stopped on the vault - run `{}` to merge its two sides",
+                bitfort("resolve")
+            )),
+            Self::Replayed(replay) if restores_before_rotate(replay) => Some(format!(
+                "the vault repeats an older version that someone encrypted again - restore the newer one from git history, then re-sign it with `{}`; `{}` names the commit",
+                bitfort("rotate"), bitfort("verify")
+            )),
             Self::Replayed(Replay {
                 by: Replacement::Newer(_) | Replacement::Moved { .. },
                 ..
-            }) => Some(
-                "the vault repeats an older version that a later commit replaced - restore the newer one from git history, or re-sign this one with `bitfort rotate` if it is the one you want",
-            ),
+            }) => Some(format!(
+                "the vault repeats an older version that a later commit replaced - restore the newer one from git history, or re-sign this one with `{}` if it is the one you want",
+                bitfort("rotate")
+            )),
             Self::Replayed(Replay {
                 by: Replacement::Removed(_) | Replacement::Replaced(_),
                 ..
-            }) => Some(
-                "check `git log` for the vault file to see what became of it, then re-sign it with `bitfort rotate` if this older version is the one you want",
-            ),
-            Self::Drifted(Drift::Behind { .. }) => Some(
-                "the vault predates the current roster - re-sign it with `bitfort rotate` once you have checked what it holds, or restore the vault you want from git history first",
-            ),
+            }) => Some(format!(
+                "check `git log` for the vault file to see what became of it, then re-sign it with `{}` if this older version is the one you want",
+                bitfort("rotate")
+            )),
+            Self::Drifted(Drift::Behind { .. }) => Some(format!(
+                "the vault predates the current roster - re-sign it with `{}` once you have checked what it holds, or restore the vault you want from git history first",
+                bitfort("rotate")
+            )),
             Self::Drifted(Drift::Ahead { .. }) => Some(
-                "keys.json is older than the vault - check out `.bitfort` whole, at one revision, so the roster, the chain and the vault come from the same commit",
+                "keys.json is older than the vault - check out `.bitfort` whole, at one revision, so the roster, the chain and the vault come from the same commit".to_string(),
             ),
             Self::IdentityUnusable(_) => Some(
-                "the local identity does not load - fix the identity source the vault line names; `run` and `get` fail until then",
+                "the local identity does not load - fix the identity source the vault line names; `run` and `get` fail until then".to_string(),
             ),
             // Nothing to fix, or nothing this readout can fix: a missing local identity and an
             // unverified roster are already reported by their own lines.
@@ -3857,7 +3932,13 @@ enum Use {
 /// one that takes a side out of a merge conflict. `resolve` is where a second copy would
 /// cost the most: its output is re-signed at the current version, so a side it accepts
 /// becomes a vault every later read trusts.
-fn check_drift(vault: &Vault, roster: &Roster, env: &str, intent: Use) -> Result<()> {
+fn check_drift(
+    project: &bitfort_core::Project,
+    vault: &Vault,
+    roster: &Roster,
+    env: &str,
+    intent: Use,
+) -> Result<()> {
     // Matched as a pair rather than as guarded arms over the drift alone. The policy is a
     // table of four intents against three drift states, and written as guards the cells that
     // fell through to a catch-all were invisible - a reader had to simulate the arm order to
@@ -3908,7 +3989,7 @@ fn check_drift(vault: &Vault, roster: &Roster, env: &str, intent: Use) -> Result
                  completes an interrupted change; if the vault you want is a different one, \
                  restore it from git history first."
             ),
-            "bitfort rotate",
+            suggested(project, env, "rotate"),
         )),
 
         // Newer than the roster, which no write path produces: `keys.json` is not the newest
@@ -4050,7 +4131,11 @@ fn unknown_side(
 /// The refusal for `err`, a conflict in the vault at the path it had before one side moved the
 /// project folder. Once both sides have the folder in one place, git stops on the vault there, and
 /// `resolve` has its two versions.
-fn moved_in_merge(project: &bitfort_core::Project, err: &bitfort_core::Error) -> anyhow::Error {
+fn moved_in_merge(
+    project: &bitfort_core::Project,
+    env: &str,
+    err: &bitfort_core::Error,
+) -> anyhow::Error {
     let undo = match project.operation_in_progress() {
         Some(Operation::Merge) => "git merge --abort",
         Some(Operation::Rebase) => "git rebase --abort",
@@ -4059,8 +4144,9 @@ fn moved_in_merge(project: &bitfort_core::Project, err: &bitfort_core::Error) ->
     Failure::hinted(
         format!(
             "{err}.\nUndo the merge, move the folder on the other branch too and commit that, then \
-             merge again and run `bitfort resolve`. To give up the changes of the other branch, run \
-             `git rm` on the path above instead."
+             merge again and run `{}`. To give up the changes of the other branch, run \
+             `git rm` on the path above instead.",
+            suggested(project, env, "resolve")
         ),
         undo,
     )
@@ -4201,15 +4287,20 @@ fn incomplete_conflict(env: &str, ancestor: bool, ours: bool, theirs: bool) -> a
 /// commit* does not hold the path, which is what any branch taken before the vault existed
 /// produces. Its side can still carry a vault restored from history, and the two-way union
 /// then brings back a secret the other branch withdrew (finding 1.7). Reproduced.
-fn merge_base(base: MergeBase, verified: &Verified, env: &str) -> Result<Option<Vault>> {
+fn merge_base(
+    project: &bitfort_core::Project,
+    base: MergeBase,
+    verified: &Verified,
+    env: &str,
+) -> Result<Option<Vault>> {
     let union = "so both sides are merged whole, and a secret `unset` on one branch can come \
                  back. Check the summary below against what you expect to be in this \
                  environment";
     match base {
         MergeBase::Found(vault) => {
-            check_drift(&vault, &verified.roster, env, Use::Ancestor).with_context(|| {
-                format!("the common ancestor of the '{env}' conflict cannot be merged against")
-            })?;
+            check_drift(project, &vault, &verified.roster, env, Use::Ancestor).with_context(
+                || format!("the common ancestor of the '{env}' conflict cannot be merged against"),
+            )?;
             Ok(Some(*vault))
         }
         MergeBase::Absent => {
@@ -4252,16 +4343,17 @@ fn open_vault(
         .load_vault(env, key, verified)
         .map_err(|e| match e {
             e @ bitfort_core::Error::Conflicted { .. } => {
+                let resolve = suggested(project, env, "resolve");
                 let why = format!(
-                    "{e}: a merge or rebase stopped on it\n`bitfort resolve` merges its two \
-                     sides from what git recorded for them."
+                    "{e}: a merge or rebase stopped on it\n`{resolve}` merges its two sides from \
+                     what git recorded for them."
                 );
-                Failure::hinted(why, "bitfort resolve")
+                Failure::hinted(why, resolve)
             }
             e @ bitfort_core::Error::OpenMerge { .. } => {
-                Failure::hinted(e.to_string(), "bitfort resolve")
+                Failure::hinted(e.to_string(), suggested(project, env, "resolve"))
             }
-            e @ bitfort_core::Error::MovedInMerge { .. } => moved_in_merge(project, &e),
+            e @ bitfort_core::Error::MovedInMerge { .. } => moved_in_merge(project, env, &e),
             e @ bitfort_core::Error::NotARecipient => anyhow!(e).context(format!(
                 "you are not a member of '{env}', so its vault does not open\nA maintainer adds \
                  you with the invite that `bitfort keygen` prints.\nThe key of an agent opens \
@@ -4269,7 +4361,7 @@ fn open_vault(
             )),
             e => e.into(),
         })?;
-    check_drift(&vault, &verified.roster, env, intent)?;
+    check_drift(project, &vault, &verified.roster, env, intent)?;
     match project.vault_replaced_by(verified, &vault, key) {
         Ok(replaced) => check_replay(project, env, replaced, intent)?,
         Err(
@@ -4301,11 +4393,12 @@ fn old_format_side(
 ) -> anyhow::Error {
     let path = dotenv::shell_word(project.vault_path(env).as_os_str());
     let log = path.map(|path| format!(" -- {path}")).unwrap_or_default();
+    let rotate = suggested(project, env, "rotate");
     let again = |abort| {
         format!(
             "Stop with `git {abort} --abort`.\nOn the branch that holds the 0.3 vault, check with \
              `git log{log}` that your team made the last change to it: a copy from another branch \
-             can hold values that a member there must not read.\nThen run `bitfort rotate` and \
+             can hold values that a member there must not read.\nThen run `{rotate}` and \
              commit, and join the branches with `git merge`."
         )
     };
@@ -4330,6 +4423,7 @@ fn old_format(
     err: &bitfort_core::Error,
 ) -> anyhow::Error {
     let path = dotenv::shell_word(project.vault_path(env).as_os_str());
+    let rotate = suggested(project, env, "rotate");
     let way_out = match (err, path) {
         (
             bitfort_core::Error::OldVaultFormat {
@@ -4338,16 +4432,16 @@ fn old_format(
             },
             path,
         ) => format!(
-            "Check with `git log{}` that your team made the last change to it. Then run `bitfort \
-             rotate` and commit.",
+            "Check with `git log{}` that your team made the last change to it. Then run \
+             `{rotate}` and commit.",
             path.map(|path| format!(" -- {path}")).unwrap_or_default()
         ),
         (bitfort_core::Error::OldVaultFormat { commit, .. }, Some(path)) => format!(
-            "Restore the 0.4 one with `git checkout {} -- {path}`, then run `bitfort rotate`. It \
+            "Restore the 0.4 one with `git checkout {} -- {path}`, then run `{rotate}`. It \
              does not hold a value that was set with 0.3 after that commit: set such a value again.",
             bitfort_core::git::short(commit)
         ),
-        _ => "Restore the 0.4 one from git history, then run `bitfort rotate`.".to_string(),
+        _ => format!("Restore the 0.4 one from git history, then run `{rotate}`."),
     };
     anyhow!(
         "{err}.\nA 0.3 vault does not say which roster it was written for, so it can be a copy from \
@@ -4428,9 +4522,10 @@ fn check_replay(
                 "the '{env}' vault {repeats}: {what}.\nIts values may have been changed since - a \
                  rotated credential, say - and {who}, so it is refused. {advice}"
             );
+            let rotate = suggested(project, env, "rotate");
             if restores_before_rotate(&replay) {
                 let refused = format!(
-                    "{refused} Then run `bitfort rotate`: a check with no identity, as in CI, \
+                    "{refused} Then run `{rotate}`: a check with no identity, as in CI, \
                      cannot see that this file is the older one."
                 );
                 return Err(match restore {
@@ -4440,7 +4535,7 @@ fn check_replay(
             }
             Err(Failure::hinted(
                 format!("{refused} If this older version is the one you want, re-sign it."),
-                "bitfort rotate",
+                rotate,
             ))
         }
     }
@@ -4770,7 +4865,12 @@ fn refuse_process_control(key: &str) -> Result<()> {
 ///
 /// `bitfort-core` still *stores* the name deliberately, so a vault holding one stays readable
 /// and `list` and `status` can show what has to be removed.
-fn refuse_process_control_vars(vault: &Vault, action: &str) -> Result<()> {
+fn refuse_process_control_vars(
+    project: &bitfort_core::Project,
+    env: &str,
+    vault: &Vault,
+    action: &str,
+) -> Result<()> {
     let Some(key) = vault.process_control_key() else {
         return Ok(());
     };
@@ -4781,7 +4881,7 @@ fn refuse_process_control_vars(vault: &Vault, action: &str) -> Result<()> {
              land, so bitfort refuses to {action}. Remove it from the vault; if the process \
              really needs it, set it in the environment you launch bitfort from."
         ),
-        format!("bitfort unset {key}"),
+        suggested(project, env, &format!("unset {key}")),
     ))
 }
 
@@ -4833,7 +4933,8 @@ fn read_value(ui: &Ui, key: &str, hint: impl Fn(&str) -> String) -> Result<Strin
         return Err(Failure::hinted(
             format!(
                 "no value for `{key}` on stdin\nstdin is not a terminal, so the value has to \
-                 be piped in; write `bitfort set {key}=` to store an empty one"
+                 be piped in; write `{}` to store an empty one",
+                hint(&format!("set {key}="))
             ),
             format!("printf %s \"$SECRET\" | {}", hint(&format!("set {key}"))),
         ));

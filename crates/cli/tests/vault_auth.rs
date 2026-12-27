@@ -99,6 +99,100 @@ fn every_read_path_refuses_a_forged_vault() {
     }
 }
 
+/// Regression: the commands that a refusal or `status` prints had no `--env`, so for another
+/// environment than the default one they acted on the default one: `rotate` signed that vault, and
+/// `unset` removed a variable of the same name there.
+#[test]
+fn a_printed_command_acts_on_the_environment_it_is_about() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    const PRODUCTION: &str = "production";
+    let run = |args: &[&str]| bf(dir, &f.id).args(args).assert();
+    let production = |args: &[&str]| {
+        bf(dir, &f.id)
+            .args(["--env", PRODUCTION])
+            .args(args)
+            .assert()
+    };
+    let names =
+        |command: &str| predicate::str::contains(format!("bitfort --env production {command}"));
+    run(&["env", "add", PRODUCTION])
+        .success()
+        .stdout(names("member add <invite>"));
+    production(&["set", "K=old"]).success();
+    git_commit_all(dir, "old");
+    let older = fs::read(vault_path(dir, PRODUCTION)).unwrap();
+    production(&["--yes", "set", "K=new"]).success();
+    git_commit_all(dir, "new");
+    production(&["status"])
+        .success()
+        .stdout(names("run -- <cmd>"));
+    production(&["rotate"]).success().stdout(names("set`"));
+    production(&["run"])
+        .failure()
+        .stderr(names("run -- npm run dev"));
+
+    // Refused as a replay, also where the command checks every environment.
+    fs::write(vault_path(dir, PRODUCTION), &older).unwrap();
+    production(&["get", "K"]).failure().stderr(names("rotate"));
+    run(&["list", "--all"]).failure().stderr(names("rotate"));
+    production(&["status"]).success().stdout(names("rotate"));
+
+    // A variable that no command writes.
+    let mut vault = Vault::new(PRODUCTION);
+    vault.set("LD_PRELOAD", "/tmp/a.so").unwrap();
+    let roster = project(dir).load_roster(PRODUCTION).unwrap();
+    fs::write(
+        vault_path(dir, PRODUCTION),
+        vault.encrypt(&roster, &f.id).unwrap(),
+    )
+    .unwrap();
+    production(&["status"])
+        .success()
+        .stdout(names("unset LD_PRELOAD"));
+    production(&["export"])
+        .failure()
+        .stderr(names("unset LD_PRELOAD"));
+    production(&["run", "--", "true"])
+        .failure()
+        .stderr(names("unset LD_PRELOAD"));
+
+    // From a folder with no project the command needs the folder too, and it works as printed.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let root = dir.canonicalize().unwrap();
+    let refused = bf(elsewhere.path(), &f.id)
+        .args(["--env", PRODUCTION, "--dir"])
+        .arg(dir)
+        .args(["run", "--", "true"])
+        .assert()
+        .failure();
+    let shown = String::from_utf8(refused.get_output().stderr.clone()).unwrap();
+    let command = shown
+        .lines()
+        .last()
+        .unwrap()
+        .split_once("bitfort ")
+        .unwrap()
+        .1;
+    let root = format!("'{}'", root.display());
+    assert_eq!(
+        command,
+        format!("--env production --dir {root} unset LD_PRELOAD")
+    );
+    let args = command.split(' ').map(|word| word.trim_matches('\''));
+    bf(elsewhere.path(), &f.id)
+        .args(args)
+        .arg("--yes")
+        .assert()
+        .success();
+    production(&["run", "--", "true"]).success();
+
+    // The default environment needs no `--env`.
+    run(&["status"])
+        .success()
+        .stdout(predicate::str::contains("`bitfort run -- <cmd>`"));
+}
+
 #[test]
 fn a_write_path_refuses_a_forged_vault() {
     // `set` decrypts before it re-encrypts, so the forged payload must be refused there too

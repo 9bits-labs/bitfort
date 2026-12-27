@@ -781,7 +781,7 @@ fn agent_refuses_a_terminal_and_changes_nothing() {
         "a secret reached the terminal despite the guard:\n{seen}"
     );
     assert!(
-        seen.contains("bitfort --env development member add --agent 'bot' > ~/agent.key"),
+        seen.contains("bitfort member add --agent 'bot' > ~/agent.key"),
         "wrong try command:\n{seen}"
     );
     assert_eq!(roster_version(&f, "development"), 1);

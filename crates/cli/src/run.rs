@@ -17,8 +17,6 @@ use bitfort_core::scan::{Matcher, Redactor};
 use bitfort_core::{keystore, Vault};
 use zeroize::Zeroizing;
 
-use crate::ui::Failure;
-
 /// What `run --redact` filters: the values, and which of the child's output streams pass
 /// through them. A stream that is not filtered is inherited, byte for byte.
 pub struct Redaction<'m> {
@@ -130,9 +128,7 @@ fn spawn(
     terminal: Option<Handover>,
     (stdout, stderr): (bool, bool),
 ) -> Result<Child> {
-    let (program, args) = command.split_first().ok_or_else(|| {
-        Failure::hinted("no command given to `run`", "bitfort run -- npm run dev")
-    })?;
+    let (program, args) = command.split_first().context("no command given to `run`")?;
     let stream = |piped: bool| {
         if piped {
             Stdio::piped()

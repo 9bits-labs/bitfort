@@ -2771,7 +2771,8 @@ impl Project {
             } else if unmerged(VAULT_FILE) {
                 // A commit made now would record the one side git kept. The change is staged
                 // because git reads a deleted `.gitattributes` from the index.
-                "Remove the rule, then stage that change and run `bitfort resolve`."
+                "Remove the rule, then stage that change and run `bitfort resolve`, with `--env` for \
+                 an environment that is not the default one."
             } else {
                 "Remove the rule, then commit."
             };

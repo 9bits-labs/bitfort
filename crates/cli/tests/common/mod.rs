@@ -463,8 +463,10 @@ pub fn spawn_on_controlling_terminal(mut cmd: std::process::Command) -> (Child, 
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            // A test run that a script starts with `&` ignores SIGINT, and so would `cmd`.
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            // A test run that a script starts with `&` ignores these two, and so would `cmd`.
+            for signal in [libc::SIGINT, libc::SIGQUIT] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
             Ok(())
         });
     }

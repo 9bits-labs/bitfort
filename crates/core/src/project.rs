@@ -1326,10 +1326,14 @@ impl Project {
     /// Every environment with files on disk, sorted, whatever `config.toml` lists. A plain
     /// file in `environments/` is skipped. A directory whose name is not an environment name
     /// is an error: renaming a directory must not take an environment out of a check that
-    /// walks this list.
+    /// walks this list. With no `environments/` there is none: git keeps no empty folder.
     pub fn environments_on_disk(&self) -> Result<Vec<String>> {
         let dir = self.bitfort_dir().join(ENVIRONMENTS);
-        let entries = std::fs::read_dir(&dir).map_err(|e| Error::file("read", &dir, e))?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(Error::file("read", &dir, e)),
+        };
         let mut names = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| Error::file("read", &dir, e))?;

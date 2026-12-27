@@ -189,15 +189,16 @@ Remove a secret and re-encrypt the vault. `unset` asks you to confirm first.
 Print the key of each secret in the vault. `list` never prints a value.
 
 `--all` shows every environment and which keys each one holds, so you can find a key that is
-missing from one of them. An environment that you are not a member of shows as locked. In a pipe,
+missing from one of them. An environment that you are not a member of shows as locked. An
+environment that has files on disk and is not in `config.toml` shows too, with a message. In a pipe,
 each line holds a key and the environments that have it:
 
 ```
 API_KEY  development,production
 ```
 
-With `--json`, `list --all` prints `environments`, `locked`, `no_files` (listed in `config.toml`
-with no files) and `keys` (each with `key` and `environments`).
+With `--json`, `list --all` prints `environments`, `unlisted` (on disk and not in `config.toml`),
+`locked`, `no_files` (listed in `config.toml` with no files) and `keys` (each with `key` and `environments`).
 
 ### `bitfort import <PATH>`
 
@@ -507,7 +508,9 @@ environments. Only the trust-anchor holder, the identity that ran `init`, can cr
 
 ### `bitfort env list`
 
-List every environment, with its number of members and whether its roster verifies.
+List every environment, with its number of members and whether its roster verifies. An environment
+that has files on disk and is not in `config.toml` is marked. In the `--json` output, its `listed` is
+`false`.
 
 ## Merges
 

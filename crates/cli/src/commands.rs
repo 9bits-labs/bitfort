@@ -1467,18 +1467,37 @@ pub fn list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// What `list --all` and `env list` say of an environment that only the disk names.
+const NOT_IN_CONFIG: &str = "not in config.toml";
+
+/// Every environment that `config` lists, then each one that only has files on disk.
+/// `config.toml` is tracked and unsigned: dropping a name from it must not hide that environment
+/// from whoever looks for what the project holds, nor take its vault out of a scan.
+fn every_environment(project: &bitfort_core::Project, config: &Config) -> Result<Vec<String>> {
+    let mut all = config.environments.clone();
+    let on_disk = project.environments_on_disk()?;
+    all.extend(on_disk.into_iter().filter(|env| !config.has_env(env)));
+    Ok(all)
+}
+
 /// `bitfort list --all`: which environment holds which name, never a value (read path). An
 /// environment that this identity is no member of shows as locked, not as empty. Any other
 /// failure stops the command, as it stops `list`. Piped: `NAME  env,env` for each name.
 pub fn list_all(ui: &Ui, start: Option<&Path>) -> Result<()> {
     let project = discover(start)?;
     let config = project.load_config()?;
+    let all = every_environment(&project, &config)?;
+    let unlisted: Vec<&str> = all
+        .iter()
+        .map(String::as_str)
+        .filter(|env| !config.has_env(env))
+        .collect();
     let key = load_key()?;
     let mut holders: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     let mut locked = Vec::new();
     // Listed in `config.toml` with no file on disk, as `scan` finds one.
     let mut no_files = Vec::new();
-    for env in config.environments.iter().map(String::as_str) {
+    for env in all.iter().map(String::as_str) {
         if !project.environment_exists(env) {
             no_files.push(env);
             continue;
@@ -1503,7 +1522,8 @@ pub fn list_all(ui: &Ui, start: Option<&Path>) -> Result<()> {
             .map(|(name, envs)| json!({ "key": name, "environments": envs }))
             .collect();
         return ui.emit_json(&json!({
-            "environments": config.environments,
+            "environments": all,
+            "unlisted": unlisted,
             "locked": locked,
             "no_files": no_files,
             "keys": keys,
@@ -1514,6 +1534,8 @@ pub fn list_all(ui: &Ui, start: Option<&Path>) -> Result<()> {
         ("it has no files", &no_files),
     ];
     let not_listed = not_listed.iter().filter(|(_, envs)| !envs.is_empty());
+    let not_in_config =
+        (!unlisted.is_empty()).then(|| format!("{NOT_IN_CONFIG}: {}", unlisted.join(", ")));
     if !ui.interactive() {
         for (name, envs) in &holders {
             outln!("{name}  {}", envs.join(","))?;
@@ -1521,16 +1543,18 @@ pub fn list_all(ui: &Ui, start: Option<&Path>) -> Result<()> {
         for (why, envs) in not_listed {
             eprintln!("warning: not listed, {why}: {}", envs.join(", "));
         }
+        if let Some(line) = not_in_config {
+            eprintln!("warning: {line}");
+        }
         return Ok(());
     }
 
     let width = holders.keys().map(String::len).max().unwrap_or(0).max(7) + 3;
     let title = format!("{}{}", ui.bold("SECRETS"), pad("SECRETS", width));
-    let envs = config.environments.join("   ");
-    ui.line(&format!("  {title}{}", ui.dim(&envs)))?;
+    ui.line(&format!("  {title}{}", ui.dim(&all.join("   "))))?;
     for (name, envs) in &holders {
         let mut row = format!("  {name}{}", pad(name, width));
-        for env in &config.environments {
+        for env in &all {
             let (level, word) = if envs.contains(&env.as_str()) {
                 (Level::Ok, "yes")
             } else if locked.contains(&env.as_str()) || no_files.contains(&env.as_str()) {
@@ -1551,6 +1575,9 @@ pub fn list_all(ui: &Ui, start: Option<&Path>) -> Result<()> {
     }
     for (why, envs) in not_listed {
         ui.hint(&format!("not listed, {why}: {}", envs.join(", ")))?;
+    }
+    if let Some(line) = not_in_config {
+        ui.hint(&line)?;
     }
     Ok(())
 }
@@ -1624,12 +1651,9 @@ pub fn scan(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<i32> {
     let project = discover(start)?;
     let config = project.load_config()?;
     let ignore = project.load_scan_ignore()?;
-    // Every environment on disk as well as every one config lists. `config.toml` is tracked and
-    // unsigned, so dropping a name from it must not take that vault out of the scan, nor make
-    // `--env` refuse it. Resolved before anything else, so a wrong `--env` fails even when
-    // nothing is staged.
-    let mut known = project.environments_on_disk()?;
-    known.extend(config.environments.iter().cloned());
+    // `--env` can name one that config does not list too. Resolved before anything else, so a
+    // wrong `--env` fails even when nothing is staged.
+    let mut known = every_environment(&project, &config)?;
     known.sort();
     known.dedup();
     let envs = match env {
@@ -1976,20 +2000,25 @@ pub fn env_add(ui: &Ui, start: Option<&Path>, name: &str) -> Result<()> {
 
 /// `bitfort env list`: show every environment with its verification status (read path).
 /// Terminal: a table with a default marker and colored status. Piped: the stable
-/// `{env}{ (default)}  {status}` line per environment.
+/// `{env}{marker}  {status}` line per environment, the marker for the default one or for one that
+/// `config.toml` does not list.
 pub fn env_list(ui: &Ui, start: Option<&Path>) -> Result<()> {
     const NAME_W: usize = 16;
     const ROSTER_W: usize = 8;
 
     let project = discover(start)?;
     let config = project.load_config()?;
+    let all = every_environment(&project, &config)?;
 
     if ui.json() {
-        let envs: Vec<_> = config
-            .environments
+        let envs: Vec<_> = all
             .iter()
             .map(|env| {
-                let mut o = json!({ "name": env, "default": *env == config.default_env });
+                let mut o = json!({
+                    "name": env,
+                    "default": *env == config.default_env,
+                    "listed": config.has_env(env),
+                });
                 let verified = project.verify_roster(env);
                 merge_roster_json(&mut o, verified.as_ref());
                 if let Ok(v) = &verified {
@@ -2003,11 +2032,13 @@ pub fn env_list(ui: &Ui, start: Option<&Path>) -> Result<()> {
     }
 
     if !ui.interactive() {
-        for env in &config.environments {
+        for env in &all {
             let marker = if *env == config.default_env {
-                " (default)"
+                " (default)".to_string()
+            } else if !config.has_env(env) {
+                format!(" ({NOT_IN_CONFIG})")
             } else {
-                ""
+                String::new()
             };
             let status = match project.verify_roster(env) {
                 Ok(v) => format!("verified, {} member(s)", v.roster.members.len()),
@@ -2027,7 +2058,7 @@ pub fn env_list(ui: &Ui, start: Option<&Path>) -> Result<()> {
         nw = NAME_W,
         rw = ROSTER_W
     )))?;
-    for env in &config.environments {
+    for env in &all {
         let default = *env == config.default_env;
         let name_plain = if default {
             format!("{env} *")
@@ -2039,7 +2070,7 @@ pub fn env_list(ui: &Ui, start: Option<&Path>) -> Result<()> {
         } else {
             env.clone()
         };
-        let (level, roster_col, status) = match project.verify_roster(env) {
+        let (mut level, roster_col, mut status) = match project.verify_roster(env) {
             Ok(v) => (
                 Level::Ok,
                 format!("v{}", v.roster.roster_version),
@@ -2047,6 +2078,12 @@ pub fn env_list(ui: &Ui, start: Option<&Path>) -> Result<()> {
             ),
             Err(e) => (Level::Fail, "-".to_string(), format!("unverified: {e}")),
         };
+        if !config.has_env(env) {
+            status = format!("{NOT_IN_CONFIG} · {status}");
+            if matches!(level, Level::Ok) {
+                level = Level::Warn;
+            }
+        }
         ui.line(&format!(
             "  {name}{} {roster_col}{} {} {status}",
             pad(&name_plain, NAME_W),

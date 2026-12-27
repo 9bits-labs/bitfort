@@ -25,6 +25,9 @@ into that version's GitHub release notes.
 - A command with no `--env` prints a warning when `default_env` in `config.toml` changed since your
   last command in the same clone. The file is not signed, so someone who can push could send your
   `bitfort run` to another environment that you are a member of, with no message.
+- `list --all` and `env list` also show an environment that has files on disk and is not in
+  `config.toml`, and mark it. They left it out with no message. In the JSON output, `list --all` has a
+  new field `unlisted`, and each environment of `env list` has a new field `listed`.
 - A signal that ends `bitfort` while a hidden prompt waits, such as `kill`, puts the terminal back
   first. The terminal kept its echo off, so it did not show what was typed next.
 - The command that `member rm` and `member add --agent` print to remove a member works for a name

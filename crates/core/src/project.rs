@@ -2415,15 +2415,9 @@ impl Project {
         // that names the project says which one is right, so the history is not asked for the first.
         let current_project = ProjectKey::of(config);
         let pinned = pin.is_some_and(AnchorPin::names_the_project);
-        for (((repository, from), head), files) in repositories.iter().zip(&heads).zip(&files) {
+        for (((repository, _), head), files) in repositories.iter().zip(&heads).zip(&files) {
             if let Some(head) = head {
-                self.refuse_another_project(
-                    &current_project,
-                    pinned,
-                    (repository, from),
-                    head,
-                    files,
-                )?;
+                self.refuse_another_project(&current_project, pinned, repository, head, files)?;
             }
         }
         // Past a shallow history's cut a newer roster can hide, so a ceiling that does not refuse
@@ -2481,7 +2475,7 @@ impl Project {
     /// `current` with its project id, and the first project is not asked for.
     ///
     /// A first one with the short form of the anchor is the same project as one with the 128-bit
-    /// form, which `rotate` and `env add` write. Once the history holds the 128-bit form, that one
+    /// form, which `rotate` and `env add` write. Once the history of `head` holds the 128-bit form, that one
     /// counts: the short form is refused, and so is another anchor of the same 64 bits. It counts
     /// only when it is one of [`Self::first_anchors`]. Anyone who can push can commit any other value
     /// here, and it would refuse the real project for good.
@@ -2494,7 +2488,7 @@ impl Project {
         &self,
         current: &ProjectKey,
         pinned: bool,
-        (repository, from): (&Path, &[String]),
+        repository: &Path,
         head: &str,
         files: &[git::Written],
     ) -> Result<()> {
@@ -2502,36 +2496,25 @@ impl Project {
         if pinned && is_full_anchor(&current.anchor) {
             return Ok(());
         }
-        let committed: Vec<&git::Written> = files
-            .iter()
-            .filter(|(_, path, _)| config_name(path))
-            .collect();
-        // A commit that wrote each file, by blob id.
-        let commits: BTreeMap<&String, &String> = committed
-            .iter()
-            .map(|(commit, _, id)| (id, commit))
-            .collect();
-        let ids: Vec<String> = commits.keys().map(|id| id.to_string()).collect();
-        let projects: Vec<(ProjectKey, &String)> = self
-            .histories
-            .blobs(repository, &ids)?
-            .iter()
-            .zip(commits.into_values())
-            .filter_map(|(bytes, commit)| Some((ProjectKey::from_committed(bytes)?, commit)))
-            .collect();
-
-        let widened: Vec<_> = projects
-            .iter()
-            .filter(|(project, _)| project.widens(current))
-            .collect();
-        if !widened.is_empty() {
-            let first = self.first_anchors(repository, from, files, current)?;
-            let counts = widened
+        let projects = self.committed_projects(repository, files)?;
+        if projects.iter().any(|(p, _)| p.widens(current)) {
+            // `files` can come from the default branch and from an open merge too. A branch made
+            // before the 128-bit form was committed keeps the short one until it has that commit.
+            let from = [head.to_string()];
+            let reached = git::history_of(repository, &from)?;
+            let files: Vec<git::Written> = files
+                .iter()
+                .filter(|(commit, _, _)| reached.contains(commit))
+                .cloned()
+                .collect();
+            let first = self.first_anchors(repository, &from, &files, current)?;
+            let counts = self
+                .committed_projects(repository, &files)?
                 .into_iter()
-                .find(|(project, _)| first.contains(&project.anchor));
+                .find(|(p, _)| p.widens(current) && first.contains(&p.anchor));
             if let Some((project, commit)) = counts {
                 return Err(if is_full_anchor(&current.anchor) {
-                    another_project(project, current)
+                    another_project(&project, current)
                 } else {
                     Error::Verification(format!(
                         "config.toml has the short form of the trust anchor, from bitfort 0.4 or \
@@ -2551,10 +2534,10 @@ impl Project {
         // as git spells it.
         let config_path = self.config_path();
         let lexical = relativize_under_root(repository, &config_path)?.into_bytes();
-        let others: BTreeSet<&[u8]> = committed
+        let others: BTreeSet<&[u8]> = files
             .iter()
             .map(|(_, path, _)| path.as_slice())
-            .filter(|path| *path != lexical)
+            .filter(|path| config_name(path) && *path != lexical)
             .collect();
         let mut paths = vec![lexical];
         paths.extend(others.into_iter().map(<[u8]>::to_vec));
@@ -2574,6 +2557,26 @@ impl Project {
             Some(first) => Err(another_project(first, current)),
             None => Ok(()),
         }
+    }
+
+    /// The project that each `config.toml` among `files` names, with a commit that wrote the file.
+    fn committed_projects<'a>(
+        &self,
+        repository: &Path,
+        files: &'a [git::Written],
+    ) -> Result<Vec<(ProjectKey, &'a String)>> {
+        let commits: BTreeMap<&String, &String> = files
+            .iter()
+            .filter(|(_, path, _)| config_name(path))
+            .map(|(commit, _, id)| (id, commit))
+            .collect();
+        let ids: Vec<String> = commits.keys().map(|id| id.to_string()).collect();
+        let blobs = self.histories.blobs(repository, &ids)?;
+        Ok(blobs
+            .iter()
+            .zip(commits.into_values())
+            .filter_map(|(bytes, commit)| Some((ProjectKey::from_committed(bytes)?, commit)))
+            .collect())
     }
 
     /// The 128-bit anchors that share the first 64 bits of `current`'s and that a committed roster

@@ -173,6 +173,25 @@ fn an_anchor_that_no_roster_is_signed_for_does_not_count() {
     run(dir, &["verify", "--strict"]);
 }
 
+/// Regression: a branch made before the move was refused once the default branch held the full anchor.
+#[test]
+fn a_branch_from_before_the_move_keeps_the_short_anchor() {
+    let tmp = project();
+    let dir = tmp.path();
+    git(dir, &["checkout", "-q", "-b", "feature"]);
+    fs::write(dir.join("work"), "x").unwrap();
+    git_commit_all(dir, "work");
+    git(dir, &["checkout", "-q", "main"]);
+    run(dir, &["rotate"]);
+    git_commit_all(dir, "the full anchor");
+    git(dir, &["checkout", "-q", "feature"]);
+    run(dir, &["verify", "--strict"]);
+    run(dir, &["list"]);
+    git(dir, &["merge", "-q", "--no-edit", "main"]);
+    run(dir, &["verify", "--strict"]);
+    assert!(config(dir).contains(&ada().anchor()));
+}
+
 /// The history is that of HEAD, as for the vault.
 #[test]
 fn the_full_anchor_on_another_branch_does_not_count() {

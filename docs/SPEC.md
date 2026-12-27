@@ -830,8 +830,9 @@ the form must agree, so a file cannot claim schema 2 with the short form.
   after `init`. The 128-bit value comes from the public keys of the member who signed roster
   version 1, so `rotate` does not need the anchor holder. Both print the value, because a person has
   to publish it, and no other command changes what the team published.
-- The history of `config.toml` (§5.1) takes the two forms of one anchor for the same project. Once it
-  holds the 128-bit form, a file with the short form is refused (rule 3), whatever the pin, and so
+- The history of `config.toml` (§5.1) takes the two forms of one anchor for the same project. It is
+  that of HEAD, so a branch made before the 128-bit form was committed keeps the short one until it
+  is merged or rebased. Once it holds the 128-bit form, a file with the short form is refused (rule 3), whatever the pin, and so
   is another 128-bit anchor with the same first 64 bits. The 128-bit form counts only when the keys
   it stands for signed a committed roster version 1 of the project, in any environment, and no such
   roster of another anchor with the same 64 bits came before theirs in the commit graph (§4.5). The

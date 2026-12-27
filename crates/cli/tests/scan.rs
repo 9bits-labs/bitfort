@@ -678,6 +678,26 @@ fn hook_install_reports_its_own_older_hook_and_leaves_it() {
     assert_eq!(fs::read_to_string(&hook).unwrap(), older);
 }
 
+/// Regression: fish reads a backslash and a quote as one quote, and ran the rest of a folder name in
+/// the hint. Whoever can push names the folder.
+#[cfg(unix)]
+#[test]
+fn the_hint_for_an_older_hook_leaves_out_a_folder_name_with_a_backslash() {
+    let f = init_git_project();
+    let dir = f.dir.path().join(r"p\';touch pwned;#");
+    fs::create_dir(&dir).unwrap();
+    bf(&dir, &f.id).args(["init", "--yes"]).assert().success();
+    let hook = f.dir.path().join(".git/hooks/pre-commit");
+    assert!(install(&dir, &f.id).status.success());
+    let script = fs::read_to_string(&hook).unwrap();
+    fs::write(&hook, script + "# edited\n").unwrap();
+    let out = install(&dir, &f.id);
+    assert!(!out.status.success());
+    let hint = "pre-commit' && bitfort --dir '<DIR>' hook install";
+    assert!(text(&out).contains(hint), "{}", text(&out));
+    assert!(!text(&out).contains("touch pwned"), "{}", text(&out));
+}
+
 #[test]
 fn hook_install_twice_reports_the_hook_already_there() {
     let f = project_with_secret();

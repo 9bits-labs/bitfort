@@ -351,10 +351,14 @@ pub fn is_template(name: &[u8]) -> bool {
 /// A file name as one shell word, for a command a user pastes or an agent runs: bare when it
 /// is plain, else in single quotes ([`shell_quote`]), so nothing in the name runs. `None` for a
 /// name that no command shown on a terminal can hold: one that is not UTF-8, or that has a
-/// control character or one that changes how the text around it is shown.
+/// control character or one that changes how the text around it is shown. `None` for a backslash
+/// too: fish reads `\'` in single quotes as a quote, where other shells end the quoted part.
 pub fn shell_word(name: &OsStr) -> Option<String> {
     let name = name.to_str()?;
-    if name.chars().any(|c| c.is_control() || changes_layout(c)) {
+    if name
+        .chars()
+        .any(|c| c == '\\' || c.is_control() || changes_layout(c))
+    {
         return None;
     }
     if !name.is_empty()
@@ -375,7 +379,7 @@ pub fn shell_word(name: &OsStr) -> Option<String> {
 /// with `-` still needs a `--` before it.
 pub fn pathspec(path: &Path) -> Option<String> {
     let bytes = path.as_os_str().as_encoded_bytes();
-    let plain = !bytes.starts_with(b":") && !bytes.iter().any(|b| b"*?[\\".contains(b));
+    let plain = !bytes.starts_with(b":") && !bytes.iter().any(|b| b"*?[".contains(b));
     let mut spec = std::ffi::OsString::from(if plain { "" } else { ":(literal)" });
     spec.push(path);
     shell_word(&spec)
@@ -819,12 +823,14 @@ WITH_HASH=abc#notacomment
         let spec = |path: &str| pathspec(Path::new(path));
         assert_eq!(spec(".env").as_deref(), Some(".env"));
         assert_eq!(spec("/a b/c").as_deref(), Some("'/a b/c'"));
-        for pattern in ["a*", "a?", "[ab]", "a\\b", ":a"] {
+        for pattern in ["a*", "a?", "[ab]", ":a"] {
             let literal = format!("':(literal){pattern}'");
             assert_eq!(spec(pattern), Some(literal), "{pattern}");
         }
         assert_eq!(spec("a:b").as_deref(), Some("'a:b'"));
-        assert_eq!(spec("a\nb"), None);
+        for unprintable in ["a\nb", r"a\*"] {
+            assert_eq!(spec(unprintable), None, "{unprintable:?}");
+        }
     }
 
     /// A plain name is bare, any other is quoted so the shell runs nothing in it, and a name
@@ -841,6 +847,8 @@ WITH_HASH=abc#notacomment
         assert_eq!(word("").as_deref(), Some("''"));
         assert_eq!(word(".env.\x1b[31m"), None);
         assert_eq!(word(".env.\u{202e}cod"), None);
+        // Regression: fish reads `\'` in single quotes as a quote, and ran the rest of the name.
+        assert_eq!(word(r"p\';touch pwned;#"), None);
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;

@@ -1971,11 +1971,9 @@ pub fn hook_install(ui: &Ui, start: Option<&Path>) -> Result<()> {
             return Ok(());
         }
         HookInstall::Outdated(path) => {
-            let mut remove = "rm ".to_string();
-            dotenv::shell_quote(&mut remove, &path.to_string_lossy());
             // The project by its absolute path, so the hint works from any directory.
-            remove.push_str(" && bitfort --dir ");
-            dotenv::shell_quote(&mut remove, &project.root().to_string_lossy());
+            let hook = dotenv::shell_word(path.as_os_str());
+            let dir = dotenv::shell_word(project.root().as_os_str());
             return Err(Failure::hinted(
                 format!(
                     "the pre-commit hook at {} was written by an earlier `bitfort hook install`, \
@@ -1983,7 +1981,11 @@ pub fn hook_install(ui: &Ui, start: Option<&Path>) -> Result<()> {
                      then run this again.",
                     path.display()
                 ),
-                format!("{remove} hook install"),
+                format!(
+                    "rm {} && bitfort --dir {} hook install",
+                    hook.as_deref().unwrap_or("'<HOOK>'"),
+                    dir.as_deref().unwrap_or("'<DIR>'")
+                ),
             ));
         }
         HookInstall::Occupied(path) => format!(

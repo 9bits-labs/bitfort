@@ -10,6 +10,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 
 use zeroize::Zeroizing;
 
@@ -106,10 +107,46 @@ fn waiting(fd: RawFd, gap: libc::c_int) -> io::Result<bool> {
     }
 }
 
-/// The terminal with echo off and bracketed paste on. Dropping it puts the terminal back.
+/// The signals that end the process from outside while the prompt waits: `kill`, a closed
+/// terminal, and Ctrl-C or Ctrl-\ sent by another process.
+const ENDING: [libc::c_int; 4] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT];
+
+/// The terminal and its settings that [`put_back_and_end`] restores, while a [`Hidden`] lives.
+static TTY: AtomicI32 = AtomicI32::new(-1);
+static BEFORE: AtomicPtr<libc::termios> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Put the terminal back, then end the process by `signal`, as its default action does. Calls
+/// only functions that a signal handler can call.
+extern "C" fn put_back_and_end(signal: libc::c_int) {
+    let tty = TTY.load(Ordering::SeqCst);
+    let before = BEFORE.load(Ordering::SeqCst);
+    unsafe {
+        // In the background the shell has the terminal back already, and to change it from there
+        // stops the process.
+        if !before.is_null() && libc::tcgetpgrp(tty) == libc::getpgrp() {
+            put_back(tty, before);
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+/// # Safety
+///
+/// `before` points to the settings of the terminal `tty`.
+unsafe fn put_back(tty: RawFd, before: *const libc::termios) {
+    let off = BRACKETED_PASTE_OFF;
+    libc::write(tty, off.as_ptr().cast(), off.len());
+    libc::tcsetattr(tty, libc::TCSANOW, before);
+}
+
+/// The terminal with echo off and bracketed paste on. Dropping it puts the terminal back, and so
+/// does each of the [`ENDING`] signals.
 struct Hidden<'a> {
     tty: &'a File,
-    before: libc::termios,
+    before: Box<libc::termios>,
+    /// The signals handled here, each with the action it had.
+    handled: Vec<(libc::c_int, libc::sigaction)>,
 }
 
 impl<'a> Hidden<'a> {
@@ -119,26 +156,54 @@ impl<'a> Hidden<'a> {
         if unsafe { libc::tcgetattr(fd, before.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let before = unsafe { before.assume_init() };
-        let mut hidden = before;
+        let before = Box::new(unsafe { before.assume_init() });
+        let mut hidden = *before;
         // Without ISIG, Ctrl-C arrives as a byte, so the terminal is restored before the exit.
         hidden.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG);
         hidden.c_cc[libc::VMIN] = 1;
         hidden.c_cc[libc::VTIME] = 0;
+        let mut guard = Self {
+            tty,
+            before,
+            handled: Vec::new(),
+        };
+        guard.handle_ending_signals();
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let guard = Self { tty, before };
         guard.tty.try_clone()?.write_all(BRACKETED_PASTE_ON)?;
         Ok(guard)
+    }
+
+    fn handle_ending_signals(&mut self) {
+        TTY.store(self.tty.as_raw_fd(), Ordering::SeqCst);
+        BEFORE.store(&mut *self.before, Ordering::SeqCst);
+        for signal in ENDING {
+            unsafe {
+                let mut was: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(signal, std::ptr::null(), &mut was);
+                // `nohup` ignores SIGHUP so that the command goes on.
+                if was.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = put_back_and_end as extern "C" fn(libc::c_int) as usize;
+                libc::sigaction(signal, &action, std::ptr::null_mut());
+                self.handled.push((signal, was));
+            }
+        }
     }
 }
 
 impl Drop for Hidden<'_> {
     fn drop(&mut self) {
-        let mut tty = self.tty;
-        let _ = tty.write_all(BRACKETED_PASTE_OFF);
-        unsafe { libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &self.before) };
+        unsafe {
+            put_back(self.tty.as_raw_fd(), &*self.before);
+            for (signal, was) in &self.handled {
+                libc::sigaction(*signal, was, std::ptr::null_mut());
+            }
+        }
+        BEFORE.store(std::ptr::null_mut(), Ordering::SeqCst);
     }
 }
 

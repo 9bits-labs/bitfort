@@ -27,12 +27,15 @@ fn session(cmd: std::process::Command, turns: &[(&str, &[u8])]) -> String {
     seen
 }
 
-/// `bitfort <args>` in a shell that then prints whether the terminal echoes, and `[end]`.
+/// Shell commands that print the exit code before them, whether the terminal echoes, and `[end]`.
+const REPORT: &str = "echo \"exit $?\"; stty -a | tr ' ;' '\\n\\n' | \
+     grep -x -e echo -e -echo; echo '[end]'";
+
+/// `bitfort <args>` in a shell that then runs [`REPORT`].
 fn in_shell(dir: &Path, id: &Identity, args: &str, turns: &[(&str, &[u8])]) -> String {
     let mut sh = with_identity("sh", dir, id);
     sh.arg("-c").arg(format!(
-        "trap : INT; '{}' {args}; echo \"exit $?\"; stty -a | tr ' ;' '\\n\\n' | \
-         grep -x -e echo -e -echo; echo '[end]'",
+        "trap : INT; '{}' {args}; {REPORT}",
         assert_cmd::cargo::cargo_bin("bitfort").display()
     ));
     session(sh, turns)
@@ -125,6 +128,38 @@ fn ctrl_c_puts_the_echo_back() {
     );
     assert!(seen.contains("exit 130"), "{seen}");
     assert!(seen.lines().any(|l| l.trim() == "echo"), "{seen}");
+}
+
+/// Regression: a signal from outside, such as `kill`, ended the process with the echo still off
+/// and bracketed paste still on.
+#[test]
+fn a_signal_puts_the_echo_back() {
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+        let f = init_project();
+        let mut sh = with_identity("sh", f.dir.path(), &f.id);
+        // The inner shell prints the process id that `exec` gives to bitfort.
+        sh.arg("-c").arg(format!(
+            "trap : INT QUIT; sh -c 'echo \"pid $$.\"; exec \"$0\" set K' '{}'; {REPORT}",
+            assert_cmd::cargo::cargo_bin("bitfort").display()
+        ));
+        let (mut child, mut master) = common::spawn_on_controlling_terminal(sh);
+        let seen = read_until(&mut master, "Value for K: ", Duration::from_secs(10));
+        let pid = seen
+            .split_once("pid ")
+            .and_then(|(_, rest)| rest.split_once('.')?.0.parse().ok())
+            .unwrap_or_else(|| panic!("no process id: {seen}"));
+        master.write_all(b"abc").unwrap();
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        let seen = read_until(&mut master, "[end]", Duration::from_secs(10));
+        drop(master);
+        child.wait().unwrap();
+        assert!(seen.contains(&format!("exit {}", 128 + signal)), "{seen}");
+        assert!(seen.lines().any(|l| l.trim() == "echo"), "{seen}");
+        assert!(
+            seen.contains("\x1b[?2004l"),
+            "paste is still marked: {seen:?}"
+        );
+    }
 }
 
 /// The wizard, with Enter at each question. The rollback warning comes only when the commit that

@@ -12,6 +12,8 @@ into that version's GitHub release notes.
   time was lost with no message, and after a `member rm` the vault was encrypted to the removed member
   again. Run the refused command again. `rotate` and `env add` no longer drop an environment that
   another command added to `config.toml` while they ran.
+- A signal that ends `bitfort` while a hidden prompt waits, such as `kill`, puts the terminal back
+  first. The terminal kept its echo off, so it did not show what was typed next.
 
 ## 0.4.0 - 2026-12-26
 

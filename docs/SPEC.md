@@ -382,7 +382,10 @@ is a folder of whatever repository the command runs in; one that holds the progr
   are kept once each, since every chain repeats the ones before it. A record that does not read back
   with its SHA-256 is ignored, one larger than 16 MiB is not written (anyone who can push can commit files at as
   many paths as they like), and where the git directory cannot be written each run walks, as
-  before.
+  before. For the same reason git gets those paths on stdin or in several runs, never as one list of
+  arguments, which a system limits: with some 13,000 copies of the project in one commit, every
+  command failed on macOS, for good. The reads still take time for each path: 2 s for 8,000 and 13 s
+  for 40,000 on an M-series Mac.
   The git directory is the one place a commit or a push cannot write, and whoever can write it can
   already make git run any command through `.git/config`. A first walk of a long history is cut
   into ranges along HEAD's first-parent line, read several at a time; git decides for each commit

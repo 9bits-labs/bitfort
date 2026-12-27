@@ -926,19 +926,8 @@ pub fn ancestry(repo_dir: &Path, tips: &[String]) -> Result<Vec<Parents>> {
 /// against a parent in that range, as `git rev-list --full-history` lists such commits. `true` can
 /// be wrong where the `false` of [`all_in_history`] can.
 pub fn changed_since(repo_dir: &Path, new: &str, old: &str, rel_paths: &[Vec<u8>]) -> Result<bool> {
-    let mut cmd = path_command(repo_dir);
-    cmd.args([
-        "rev-list",
-        "-n",
-        "1",
-        "--full-history",
-        new,
-        "--not",
-        old,
-        "--",
-    ])
-    .args(rel_paths.iter().map(|rel| literal(rel)));
-    Ok(!checked(&mut cmd, "git rev-list")?.is_empty())
+    let args = ["-n", "1", "--full-history", new, "--not", old];
+    Ok(!rev_list_at(repo_dir, &args, rel_paths)?.is_empty())
 }
 
 /// The content of each blob in `ids`, in order. Every id comes from a committed tree, so a
@@ -961,7 +950,7 @@ pub fn read_blobs(repo_dir: &Path, ids: &[String]) -> Result<Vec<Vec<u8>>> {
 }
 
 /// What a commit's tree holds at a path.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Held<I> {
     /// No file: nothing at the path, or a submodule, whose content is another repository's.
     Absent,
@@ -1117,20 +1106,15 @@ pub fn path_history<I: Clone>(
     from: &[String],
     mut identify: impl FnMut(&str, &[u8]) -> Option<I>,
 ) -> Result<Vec<Revision<I>>> {
-    let pathspecs: Vec<std::ffi::OsString> = rel_paths.iter().map(|rel| literal(rel)).collect();
-    let mut cmd = path_command(repo_dir);
-    cmd.args([
-        "rev-list",
+    let mut args = vec![
         "--full-history",
         "--simplify-merges",
         "--topo-order",
         "--parents",
         "--format=%T",
-    ])
-    .args(from)
-    .arg("--")
-    .args(&pathspecs);
-    let listing = checked(&mut cmd, "git rev-list")?;
+    ];
+    args.extend(from.iter().map(String::as_str));
+    let listing = rev_list_at(repo_dir, &args, rel_paths)?;
     let listing = std::str::from_utf8(&listing)
         .map_err(|_| Error::Git("git rev-list wrote something other than commit ids".into()))?;
     // Two lines per commit: `commit <id> <parents>`, then its tree.
@@ -1156,7 +1140,8 @@ pub fn path_history<I: Clone>(
     }
 
     // What each tree holds at each path, a file as its blob id: one `git diff-tree` for every
-    // tree, each compared with the empty tree, which lists what it holds.
+    // tree, each compared with the empty tree, which lists what it holds. It reads the trees from
+    // stdin, so the paths are arguments, in as many runs as they need.
     let mut in_trees: std::collections::HashMap<&str, Vec<Held<String>>> = trees
         .iter()
         .map(|tree| (*tree, rel_paths.iter().map(|_| Held::Absent).collect()))
@@ -1166,52 +1151,63 @@ pub fn path_history<I: Clone>(
         .keys()
         .map(|tree| format!("{empty} {tree}\n"))
         .collect();
-    let mut cmd = path_command(repo_dir);
-    cmd.args([
-        "diff-tree",
-        "--stdin",
-        "-r",
-        "--no-renames",
-        "--no-abbrev",
-        "-z",
-        "--raw",
-        "--",
-    ])
-    .args(&pathspecs);
-    let out = checked_with_input(&mut cmd, input.into_bytes(), "git diff-tree")?;
-    // `-z` output: a header line `<empty> <tree>`, ended by a newline, for every pair, then
-    // `<meta>\0<path>\0` for each record of that pair. The headers of pairs with no record run
-    // straight into the next header, so the header a record belongs to is the last line before
-    // it.
+    let places: std::collections::HashMap<&[u8], usize> = rel_paths
+        .iter()
+        .enumerate()
+        .map(|(at, rel)| (rel.as_slice(), at))
+        .collect();
     let malformed = || Error::Git("git diff-tree wrote a record this build cannot read".into());
-    let mut tokens = out.split(|&b| b == 0);
-    let mut tree_held = None;
-    while let (Some(first), Some(path)) = (tokens.next(), tokens.next()) {
-        let meta = match first.iter().rposition(|&b| b == b'\n') {
-            Some(newline) => {
-                let header = std::str::from_utf8(&first[..newline]).map_err(|_| malformed())?;
-                let tree = header.rsplit(' ').next().unwrap_or_default();
-                tree_held = Some(in_trees.get_mut(tree).ok_or_else(malformed)?);
-                &first[newline + 1..]
-            }
-            None => first,
-        };
-        let held = tree_held.as_mut().ok_or_else(malformed)?;
-        // `:<old mode> <new mode> <old id> <new id> <status>`; a submodule is mode 160000.
-        let meta = std::str::from_utf8(meta).map_err(|_| malformed())?;
-        let [_, mode, _, id, _] = meta.split(' ').collect::<Vec<_>>()[..] else {
-            return Err(malformed());
-        };
-        for (at, rel) in rel_paths.iter().enumerate() {
-            if path == rel.as_slice() {
-                // A file, or a symbolic link, read as the caller reads any file. A submodule
-                // holds another repository's files, so none.
-                if mode != "160000" {
-                    held[at] = Held::Version(id.to_string());
+    for pathspecs in argument_lists(rel_paths) {
+        let mut cmd = git_command(repo_dir);
+        cmd.args([
+            // On macOS git composes the Unicode of its arguments, so a path that a tree holds
+            // decomposed, as a commit made on another system can, matched nothing and its history
+            // was not read.
+            "-c",
+            "core.precomposeunicode=false",
+            "diff-tree",
+            "--stdin",
+            "-r",
+            "--no-renames",
+            "--no-abbrev",
+            "-z",
+            "--raw",
+            "--",
+        ])
+        .args(pathspecs);
+        let out = checked_with_input(&mut cmd, input.clone().into_bytes(), "git diff-tree")?;
+        // `-z` output: a header line `<empty> <tree>`, ended by a newline, for every pair, then
+        // `<meta>\0<path>\0` for each record of that pair. The headers of pairs with no record run
+        // straight into the next header, so the header a record belongs to is the last line before
+        // it.
+        let mut tokens = out.split(|&b| b == 0);
+        let mut tree_held = None;
+        while let (Some(first), Some(path)) = (tokens.next(), tokens.next()) {
+            let meta = match first.iter().rposition(|&b| b == b'\n') {
+                Some(newline) => {
+                    let header = std::str::from_utf8(&first[..newline]).map_err(|_| malformed())?;
+                    let tree = header.rsplit(' ').next().unwrap_or_default();
+                    tree_held = Some(in_trees.get_mut(tree).ok_or_else(malformed)?);
+                    &first[newline + 1..]
                 }
-            } else if path.starts_with(rel) && path.get(rel.len()) == Some(&b'/') {
-                // A file in a folder at the path.
-                held[at] = Held::Other;
+                None => first,
+            };
+            let held = tree_held.as_mut().ok_or_else(malformed)?;
+            // `:<old mode> <new mode> <old id> <new id> <status>`; a submodule is mode 160000.
+            let meta = std::str::from_utf8(meta).map_err(|_| malformed())?;
+            let [_, mode, _, id, _] = meta.split(' ').collect::<Vec<_>>()[..] else {
+                return Err(malformed());
+            };
+            // A file, or a symbolic link, read as the caller reads any file. A submodule holds
+            // another repository's files, so none.
+            if let (Some(&at), true) = (places.get(path), mode != "160000") {
+                held[at] = Held::Version(id.to_string());
+            }
+            // A file in a folder at a path.
+            for (end, _) in path.iter().enumerate().filter(|(_, &byte)| byte == b'/') {
+                if let Some(&at) = places.get(&path[..end]) {
+                    held[at] = Held::Other;
+                }
             }
         }
     }
@@ -1323,22 +1319,72 @@ pub fn each_file<'a>(
     })
 }
 
-/// [`git_command`] for a command given [`literal`] pathspecs of paths as git spells them. On macOS
-/// git composes the Unicode of its arguments (`core.precomposeunicode`), so a path that a tree
-/// holds decomposed, as a commit made on another system can, matched nothing and its history was
-/// not read.
-fn path_command(repo_dir: &Path) -> Command {
-    let mut cmd = git_command(repo_dir);
-    cmd.args(["-c", "core.precomposeunicode=false"]);
-    cmd
-}
-
 /// A pathspec that matches `rel_path`, relative to the root of the work tree, and nothing else:
 /// a path can hold characters a pathspec reads as a pattern, or begin with `:`.
 fn literal(rel_path: &[u8]) -> std::ffi::OsString {
     let mut spec = std::ffi::OsString::from(":(top,literal)");
     spec.push(path_from_bytes(rel_path));
     spec
+}
+
+/// `git rev-list <args>` limited to `rel_paths`. The paths go in on stdin: whoever can push chooses
+/// how many places the project was committed at, and past some 13,000 of them a list of arguments
+/// is more than macOS starts a process with, so every command failed.
+fn rev_list_at(repo_dir: &Path, args: &[&str], rel_paths: &[Vec<u8>]) -> Result<Vec<u8>> {
+    let mut input = b"--\n".to_vec();
+    for rel in rel_paths {
+        for spec in line_pathspecs(rel) {
+            input.extend(spec);
+            input.push(b'\n');
+        }
+    }
+    let mut cmd = git_command(repo_dir);
+    cmd.arg("rev-list").args(args).arg("--stdin");
+    checked_with_input(&mut cmd, input, "git rev-list")
+}
+
+/// The pathspecs for `rel_path` where git reads one from each line: [`literal`], or, for a path
+/// with a newline in it, patterns in which `?` stands for that. Those can match another path too,
+/// and a commit listed for one is a commit that changed nothing here.
+fn line_pathspecs(rel_path: &[u8]) -> Vec<Vec<u8>> {
+    if !rel_path.contains(&b'\n') {
+        return vec![literal(rel_path).into_encoded_bytes()];
+    }
+    let mut spec = b":(top,glob)".to_vec();
+    for &byte in rel_path {
+        match byte {
+            b'\n' => spec.push(b'?'),
+            b'*' | b'?' | b'[' | b'\\' => spec.extend([b'\\', byte]),
+            _ => spec.push(byte),
+        }
+    }
+    // A pattern does not match what is in a folder at the path, as a literal one does.
+    let below = [&spec[..], b"/**"].concat();
+    vec![spec, below]
+}
+
+/// The most bytes of pathspecs in the arguments of one git process. macOS takes 1 MiB for the
+/// arguments and the environment together, and Linux commonly 2 MiB.
+const MAX_ARGUMENTS: usize = 256 << 10;
+
+/// The [`literal`] pathspecs of `rel_paths`, cut into lists that one git process each can take.
+fn argument_lists(rel_paths: &[Vec<u8>]) -> Vec<Vec<std::ffi::OsString>> {
+    let mut lists: Vec<Vec<std::ffi::OsString>> = Vec::new();
+    let mut room = 0;
+    for rel in rel_paths {
+        let spec = literal(rel);
+        // Each argument takes its end byte and a pointer too.
+        let size = spec.len() + 1 + size_of::<usize>();
+        if size > room {
+            lists.push(Vec::new());
+            room = MAX_ARGUMENTS;
+        }
+        room = room.saturating_sub(size);
+        if let Some(list) = lists.last_mut() {
+            list.push(spec);
+        }
+    }
+    lists
 }
 
 /// The id of the empty tree. It depends on the repository's hash function, so git computes it.
@@ -2778,6 +2824,62 @@ mod tests {
         std::fs::write(dir.path().join(".git"), b"gitdir: \xff\n").unwrap();
         let err = in_git_dir(dir.path(), "MERGE_HEAD").unwrap_err();
         assert!(err.to_string().contains("cannot be read"), "{err}");
+    }
+
+    /// Regression: the paths were arguments of one process, and whoever can push chooses how many
+    /// there are: past some 13,000 on macOS and 26,000 on Linux, every command failed.
+    #[test]
+    fn a_history_is_read_at_more_paths_than_one_process_takes_as_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        init_at(dir.path());
+        let first = commit_file(dir.path(), VAULT, "x");
+        let last = commit_file(dir.path(), "decoy/vault.enc", "y");
+        let mut paths: Vec<Vec<u8>> = vec![VAULT.into()];
+        paths.extend((0..20_000).map(|n| format!("{n:0>150}/vault.enc").into_bytes()));
+        paths.push("decoy/vault.enc".into());
+        let history = path_history(dir.path(), &paths, &["HEAD".to_string()], |_, b| {
+            Some(b.to_vec())
+        })
+        .unwrap();
+        let held: Vec<_> = history
+            .iter()
+            .map(|revision| {
+                let [vault, .., decoy] = &revision.held[..] else {
+                    panic!("fewer places than paths");
+                };
+                (revision.commit.as_str(), vault, decoy)
+            })
+            .collect();
+        let version = |content: &str| Held::Version(content.as_bytes().to_vec());
+        assert_eq!(
+            held,
+            [
+                (last.as_str(), &version("x"), &version("y")),
+                (first.as_str(), &version("x"), &Held::Absent),
+            ]
+        );
+        assert!(changed_since(dir.path(), &last, &first, &paths).unwrap());
+        assert!(!changed_since(dir.path(), &last, &first, &paths[..20_001]).unwrap());
+    }
+
+    #[test]
+    fn a_path_with_a_newline_is_listed_as_any_other() {
+        let dir = tempfile::tempdir().unwrap();
+        init_at(dir.path());
+        let odd = "a*[b]\nc/vault.enc";
+        commit_file(dir.path(), odd, "x");
+        commit_file(dir.path(), "aX[b]?c/vault.enc", "other");
+        run_git(dir.path(), &["rm", "-q", odd]);
+        commit_file(dir.path(), &format!("{odd}/below"), "y");
+        let held: Vec<_> =
+            path_history(dir.path(), &[odd.into()], &["HEAD".to_string()], |_, b| {
+                Some(b.to_vec())
+            })
+            .unwrap()
+            .into_iter()
+            .map(|revision| revision.held)
+            .collect();
+        assert_eq!(held, [[Held::Other], [Held::Version(b"x".to_vec())]]);
     }
 
     /// A revision whose tree names the vault but whose blob this repository does not have is

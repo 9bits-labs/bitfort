@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::chain::Chain;
 use crate::error::{Error, Result};
 use crate::git::{self, Parents};
+use crate::identity::short_anchor;
 use crate::roster::Roster;
 
 /// A roster that a `keys.json` or a `chain.json` holds in one repository's history.
@@ -38,13 +39,15 @@ impl<'a> Link<'a> {
 pub(crate) struct Line<'a> {
     current: &'a Roster,
     chain: &'a Chain,
-    anchor: &'a str,
+    /// The short form, so that a project's version 1 competes with one whose `config.toml` holds
+    /// another 128-bit anchor of the same 64 bits.
+    anchor: String,
     /// The digest of each roster from version 1 to `current`.
     digests: Vec<String>,
 }
 
 impl<'a> Line<'a> {
-    pub fn new(current: &'a Roster, chain: &'a Chain, anchor: &'a str) -> Result<Self> {
+    pub fn new(current: &'a Roster, chain: &'a Chain, anchor: &str) -> Result<Self> {
         // A crash can leave `current` in the chain too ([`Chain::verify`]).
         let digests = chain
             .rosters
@@ -56,7 +59,7 @@ impl<'a> Line<'a> {
         Ok(Self {
             current,
             chain,
-            anchor,
+            anchor: short_anchor(anchor),
             digests,
         })
     }
@@ -76,7 +79,7 @@ impl<'a> Line<'a> {
             self.chain.roster_at(before)
         };
         link.roster
-            .verify(previous, self.anchor, 0, &self.current.env)
+            .verify(previous, &self.anchor, 0, &self.current.env)
             .is_ok()
     }
 
@@ -116,7 +119,7 @@ impl<'a> Line<'a> {
             self.chain
                 .verify(
                     self.current,
-                    self.anchor,
+                    &self.anchor,
                     0,
                     &self.current.project_id,
                     &self.current.env,
@@ -166,8 +169,10 @@ impl<'a> Line<'a> {
                     "another roster v{version} came first in this history: commit {their_first} \
                      holds it, and this roster v{current} does not follow it."
                 ),
+                // Not the roster's `env`: nothing has compared it with the folder yet, and whoever
+                // can push chooses it.
                 "If your team did not make this change, take it out with `git revert`, then run \
-                 `bitfort rotate`.",
+                 `bitfort rotate`, with `--env` for an environment that is not the default one.",
             )
         } else {
             (
@@ -201,6 +206,29 @@ fn all_after(ancestry: &[Parents], commits: &BTreeSet<&str>, held: &BTreeSet<&st
         }
     }
     commits.iter().all(|commit| after.contains(commit))
+}
+
+/// The names in `held`, each with the commits that hold it, that no other one came before: with two
+/// lines of history that a merge joined, there can be more than one. `ancestry` gives the commits,
+/// children first, and is asked only when there is something to compare.
+pub(crate) fn none_before(
+    held: BTreeMap<String, BTreeSet<&str>>,
+    ancestry: impl FnOnce() -> Result<Vec<Parents>>,
+) -> Result<BTreeSet<String>> {
+    if held.len() < 2 {
+        return Ok(held.into_keys().collect());
+    }
+    let ancestry = ancestry()?;
+    Ok(held
+        .iter()
+        // Its own first commit is not after itself, so a name does not rule itself out.
+        .filter(|(_, commits)| {
+            !held
+                .values()
+                .any(|before| all_after(&ancestry, commits, before))
+        })
+        .map(|(name, _)| name.clone())
+        .collect())
 }
 
 /// Whether the roster with `digest` is one of `among`, or follows one through the rosters in
@@ -301,6 +329,45 @@ mod tests {
         Line::new(current, &f.chain, &f.anchor)
             .unwrap()
             .refuse_competitors(&links.iter().collect::<Vec<_>>(), merging, || Ok(ancestry))
+    }
+
+    #[test]
+    fn a_name_counts_when_no_other_came_before_it() {
+        let ancestry: Vec<Parents> = [
+            ("merge", vec!["later", "side"]),
+            ("later", vec!["first"]),
+            ("side", vec!["root"]),
+            ("first", vec!["root"]),
+            ("root", vec![]),
+        ]
+        .map(|(id, parents)| {
+            let parents = parents.into_iter().map(str::to_string).collect();
+            (id.to_string(), parents)
+        })
+        .to_vec();
+        let judge = |held: &[(&str, &[&'static str])]| {
+            let held = held
+                .iter()
+                .map(|(name, commits)| (name.to_string(), commits.iter().copied().collect()))
+                .collect();
+            let first = none_before(held, || Ok(ancestry.clone())).unwrap();
+            first.into_iter().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(judge(&[("x", &["first"]), ("y", &["later"])]), "x");
+        assert_eq!(judge(&[("x", &["later"]), ("y", &["first"])]), "y");
+        // The first of its commits decides, not one that holds it again.
+        assert_eq!(judge(&[("x", &["first", "merge"]), ("y", &["later"])]), "x");
+        // Neither line of a merge came first, nor either of two in one commit.
+        assert_eq!(judge(&[("x", &["first"]), ("y", &["side"])]), "x y");
+        assert_eq!(judge(&[("x", &["first"]), ("y", &["first"])]), "x y");
+        assert_eq!(
+            judge(&[("x", &["first"]), ("y", &["side"]), ("z", &["merge"])]),
+            "x y"
+        );
+        // One alone is not compared.
+        let one = BTreeMap::from([("x".to_string(), BTreeSet::from(["first"]))]);
+        let first = none_before(one, || panic!("the history is not asked for")).unwrap();
+        assert_eq!(first, BTreeSet::from(["x".to_string()]));
     }
 
     #[test]

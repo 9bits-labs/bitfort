@@ -318,9 +318,9 @@ fn tampers() -> Vec<Tamper> {
             hits: Roster,
             apply: |dir, _| {
                 let project = project(dir);
-                let current = project.load_roster(ENV).unwrap();
+                let current = project.verify_roster(ENV).unwrap();
                 let mallory = Identity::generate().unwrap();
-                let mut next = current.amend().unwrap();
+                let mut next = current.roster.amend().unwrap();
                 next.members
                     .push(member(&mallory, "mallory", Role::Maintainer));
                 next.sign(&mallory, "mallory").unwrap();
@@ -384,6 +384,27 @@ fn tampers() -> Vec<Tamper> {
                 let project = project(dir);
                 let mut config = project.load_config().unwrap();
                 config.trust_anchor_fingerprint = Identity::generate().unwrap().anchor();
+                project.save_config(&config).unwrap();
+            },
+        },
+        Tamper {
+            name: "config.toml anchor changed after its first 64 bits",
+            hits: Roster,
+            apply: |dir, _| {
+                let project = project(dir);
+                let mut config = project.load_config().unwrap();
+                config.trust_anchor_fingerprint = same_64_bits(&config.trust_anchor_fingerprint);
+                project.save_config(&config).unwrap();
+            },
+        },
+        Tamper {
+            name: "config.toml anchor cut to its short form",
+            hits: Roster,
+            apply: |dir, _| {
+                let project = project(dir);
+                let mut config = project.load_config().unwrap();
+                config.schema_version = 1;
+                config.trust_anchor_fingerprint = short_form(&config.trust_anchor_fingerprint);
                 project.save_config(&config).unwrap();
             },
         },

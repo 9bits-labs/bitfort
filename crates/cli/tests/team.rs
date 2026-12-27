@@ -3,11 +3,50 @@
 //! isolation cases. Driven through the real binary with `assert_cmd`.
 
 use crate::common::{
-    self, bf, copy_tree, git, git_command, git_commit_all, init_git_project, init_project,
+    self, bf, copy_tree, git, git_command, git_commit_all, git_try, init_git_project, init_project,
     invite_for,
 };
 use bitfort_core::{clock, Identity, Invite, Member, Project, Role};
 use predicates::prelude::*;
+
+/// Regression: `rotate` wrote back the `config.toml` it had read at its start, so an environment
+/// that another command added while it waited for the key was dropped with no message.
+#[test]
+fn rotate_keeps_an_environment_added_while_it_waits_for_the_key() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let f = init_project();
+    let dir = f.dir.path();
+    let key = dir.join("key");
+    common::mkfifo(&key);
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut rotate = common::raw_bf(dir, &f.id)
+        .arg("rotate")
+        .env_remove("BITFORT_IDENTITY")
+        .env_remove("BITFORT_SIGN_IDENTITY")
+        .env("BITFORT_IDENTITY_FILE", &key)
+        .spawn()
+        .unwrap();
+    // Returns once `rotate` has the other end open.
+    let mut pipe = std::fs::OpenOptions::new().write(true).open(&key).unwrap();
+    bf(dir, &f.id)
+        .args(["env", "add", "production"])
+        .assert()
+        .success();
+    let (enc, sign) = (f.id.enc_secret(), f.id.sign_secret());
+    write!(
+        pipe,
+        "BITFORT_IDENTITY={}\nBITFORT_SIGN_IDENTITY={}\n",
+        enc.as_str(),
+        sign.as_str()
+    )
+    .unwrap();
+    drop(pipe);
+    assert!(rotate.wait().unwrap().success());
+    let config = common::project(dir).load_config().unwrap();
+    assert_eq!(config.environments, ["development", "production"]);
+    assert!(config.rotated_at.is_some());
+}
 
 #[test]
 fn env_add_creates_a_verified_isolated_environment() {
@@ -679,6 +718,36 @@ fn member_add_rejects_a_malformed_invite_before_writing_anything() {
         .is_empty());
 }
 
+/// Regression: `config.toml` is unsigned, and the roster of an environment dropped from it was not
+/// verified before the new one was written.
+#[test]
+fn env_add_verifies_an_environment_that_config_does_not_list() {
+    let f = init_project();
+    let dir = f.dir.path();
+    let add = |env: &str| bf(dir, &f.id).args(["env", "add", env]).assert();
+    add("production").success();
+    let unlist = |env: &str| {
+        common::project(dir)
+            .update_config(|config| {
+                config.environments.retain(|listed| listed != env);
+                Ok(())
+            })
+            .unwrap()
+    };
+    unlist("production");
+    add("staging").success();
+
+    let keys = dir.join(".bitfort/environments/production/keys.json");
+    let roster = std::fs::read_to_string(&keys).unwrap();
+    let tampered = roster.replace("\"added_by\": \"", "\"added_by\": \"x");
+    assert_ne!(tampered, roster);
+    std::fs::write(&keys, tampered).unwrap();
+    add("qa")
+        .failure()
+        .stderr(predicate::str::contains("'production'"));
+    assert!(!dir.join(".bitfort/environments/qa").exists());
+}
+
 #[test]
 fn env_add_refuses_to_clobber_an_existing_environment() {
     // Regression: `env add` trusted the `config.toml` list alone. A merge that dropped an
@@ -878,4 +947,124 @@ fn member_list_refuses_a_roster_edited_without_a_signature() {
             .stdout("")
             .stderr(predicate::str::contains("refusing to list members"));
     }
+}
+
+/// Regression: with a damaged `MERGE_HEAD`, the other side of an open merge was not read, and a
+/// roster from before the removal that it holds was accepted.
+#[test]
+fn an_open_merge_whose_other_side_is_unknown_is_refused() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let bob = Identity::generate().unwrap();
+    let run = |args: &[&str]| bf(dir, &f.id).args(args).assert();
+    run(&["--yes", "member", "add", &invite_for(&bob, "bob")]).success();
+    run(&["set", "K=v"]).success();
+    std::fs::write(dir.join("notes"), "a").unwrap();
+    git_commit_all(dir, "start");
+    git(dir, &["branch", "-M", "main"]);
+    git(dir, &["checkout", "-q", "-b", "other"]);
+    run(&["--yes", "member", "rm", "bob"]).success();
+    std::fs::write(dir.join("notes"), "b").unwrap();
+    git_commit_all(dir, "remove bob");
+    git(dir, &["checkout", "-q", "main"]);
+    std::fs::write(dir.join("notes"), "c").unwrap();
+    git_commit_all(dir, "notes");
+    assert!(!git_try(dir, &["merge", "other"]));
+    git(dir, &["checkout", "HEAD", "--", ".bitfort"]);
+    run(&["get", "K"])
+        .failure()
+        .stderr(predicate::str::contains("downgrade"));
+
+    std::fs::write(dir.join(".git/MERGE_HEAD"), "").unwrap();
+    run(&["get", "K"])
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("git reset --merge"));
+    git(dir, &["reset", "-q", "--merge"]);
+    run(&["get", "K"]).success().stdout("v\n");
+}
+
+/// Regression: whoever can push could change `default_env`, and a command with no `--env` then used
+/// the other environment with no message.
+#[test]
+fn a_changed_default_environment_is_told_once() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let run = |args: &[&str]| bf(dir, &f.id).args(args).assert().success();
+    run(&["env", "add", "production"]);
+    run(&["--env", "production", "set", "K=prod"]);
+    run(&["set", "K=dev"]);
+    let use_default = |name: &str| {
+        let project = common::project(dir);
+        project
+            .update_config(|config| {
+                config.default_env = name.into();
+                Ok(())
+            })
+            .unwrap();
+        git_commit_all(dir, name);
+    };
+    let warned = predicate::str::contains("from 'development' to 'production'");
+    run(&["get", "K"]).stdout("dev\n");
+
+    use_default("production");
+    run(&["--env", "development", "get", "K"])
+        .stdout("dev\n")
+        .stderr(warned.clone().not());
+    run(&["get", "K"]).stdout("prod\n").stderr(warned.clone());
+    run(&["get", "K"])
+        .stdout("prod\n")
+        .stderr(warned.clone().not());
+
+    // Regression: the printed command shows the change from any folder, and it showed nothing in
+    // another one than the project's.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let below = dir.join("src");
+    std::fs::create_dir(&below).unwrap();
+    for (at, name) in [
+        (dir, "development"),
+        (&below, "production"),
+        (elsewhere.path(), "development"),
+    ] {
+        use_default(name);
+        let out = bf(at, &f.id)
+            .args(["--dir", dir.to_str().unwrap(), "get", "K"])
+            .output()
+            .unwrap();
+        let log = common::run_printed(&String::from_utf8(out.stderr).unwrap(), " log ", at);
+        assert!(log.contains(&format!("+default_env = \"{name}\"")), "{log}");
+    }
+
+    // Regression: each new worktree of the clone started with nothing to compare with.
+    use_default("production");
+    let trees = tempfile::tempdir().unwrap();
+    let tree = trees.path().join("tree");
+    git(
+        dir,
+        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+    );
+    let get = |at: &std::path::Path| bf(at, &f.id).args(["get", "K"]).assert().success();
+    get(&tree).stderr(warned.clone());
+    // Each one has its own value, so work in turn on two branches is not told as a change.
+    get(dir).stderr(warned.clone());
+    git(&tree, &["checkout", "-q", "HEAD~1"]);
+    let back = predicate::str::contains("from 'production' to 'development'");
+    get(&tree).stdout("dev\n").stderr(back.clone());
+    for _ in 0..2 {
+        get(dir)
+            .stdout("prod\n")
+            .stderr(warned.clone().or(back.clone()).not());
+        get(&tree)
+            .stdout("dev\n")
+            .stderr(warned.clone().or(back.clone()).not());
+    }
+
+    // A clone that never ran a command has nothing to compare with.
+    let clone = common::clone(dir, &[]);
+    bf(clone.path(), &f.id)
+        .args(["get", "K"])
+        .assert()
+        .success()
+        .stdout("prod\n")
+        .stderr(warned.not());
 }

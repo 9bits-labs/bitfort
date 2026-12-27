@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::common::*;
 use assert_cmd::Command;
-use bitfort_core::{fingerprint_of, keystore};
+use bitfort_core::keystore;
 use predicates::prelude::*;
 
 /// A `bitfort` command in `dir` with no identity in its environment, so it goes to the keyring.
@@ -69,6 +69,6 @@ fn init_stores_the_identity_and_later_commands_load_it() {
         .stdout(predicate::str::contains(
             "using your existing local identity",
         ))
-        .stdout(predicate::str::contains(fingerprint_of(&member.enc_pubkey)))
+        .stdout(predicate::str::contains(member.fingerprint()))
         .stdout(predicate::str::contains(member.sign_pubkey.as_str()));
 }

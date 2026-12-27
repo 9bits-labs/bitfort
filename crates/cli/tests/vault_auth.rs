@@ -99,6 +99,100 @@ fn every_read_path_refuses_a_forged_vault() {
     }
 }
 
+/// Regression: the commands that a refusal or `status` prints had no `--env`, so for another
+/// environment than the default one they acted on the default one: `rotate` signed that vault, and
+/// `unset` removed a variable of the same name there.
+#[test]
+fn a_printed_command_acts_on_the_environment_it_is_about() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    const PRODUCTION: &str = "production";
+    let run = |args: &[&str]| bf(dir, &f.id).args(args).assert();
+    let production = |args: &[&str]| {
+        bf(dir, &f.id)
+            .args(["--env", PRODUCTION])
+            .args(args)
+            .assert()
+    };
+    let names =
+        |command: &str| predicate::str::contains(format!("bitfort --env production {command}"));
+    run(&["env", "add", PRODUCTION])
+        .success()
+        .stdout(names("member add <invite>"));
+    production(&["set", "K=old"]).success();
+    git_commit_all(dir, "old");
+    let older = fs::read(vault_path(dir, PRODUCTION)).unwrap();
+    production(&["--yes", "set", "K=new"]).success();
+    git_commit_all(dir, "new");
+    production(&["status"])
+        .success()
+        .stdout(names("run -- <cmd>"));
+    production(&["rotate"]).success().stdout(names("set`"));
+    production(&["run"])
+        .failure()
+        .stderr(names("run -- npm run dev"));
+
+    // Refused as a replay, also where the command checks every environment.
+    fs::write(vault_path(dir, PRODUCTION), &older).unwrap();
+    production(&["get", "K"]).failure().stderr(names("rotate"));
+    run(&["list", "--all"]).failure().stderr(names("rotate"));
+    production(&["status"]).success().stdout(names("rotate"));
+
+    // A variable that no command writes.
+    let roster = project(dir).load_roster(PRODUCTION).unwrap();
+    write_vault(
+        dir,
+        PRODUCTION,
+        &roster,
+        &f.id,
+        &[("LD_PRELOAD", "/tmp/a.so")],
+    );
+    production(&["status"])
+        .success()
+        .stdout(names("unset LD_PRELOAD"));
+    production(&["export"])
+        .failure()
+        .stderr(names("unset LD_PRELOAD"));
+    production(&["run", "--", "true"])
+        .failure()
+        .stderr(names("unset LD_PRELOAD"));
+
+    // From a folder with no project the command needs the folder too, and it works as printed.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let root = dir.canonicalize().unwrap();
+    let refused = bf(elsewhere.path(), &f.id)
+        .args(["--env", PRODUCTION, "--dir"])
+        .arg(dir)
+        .args(["run", "--", "true"])
+        .assert()
+        .failure();
+    let shown = String::from_utf8(refused.get_output().stderr.clone()).unwrap();
+    let command = shown
+        .lines()
+        .last()
+        .unwrap()
+        .split_once("bitfort ")
+        .unwrap()
+        .1;
+    let root = format!("'{}'", root.display());
+    assert_eq!(
+        command,
+        format!("--env production --dir {root} unset LD_PRELOAD")
+    );
+    let args = command.split(' ').map(|word| word.trim_matches('\''));
+    bf(elsewhere.path(), &f.id)
+        .args(args)
+        .arg("--yes")
+        .assert()
+        .success();
+    production(&["run", "--", "true"]).success();
+
+    // The default environment needs no `--env`.
+    run(&["status"])
+        .success()
+        .stdout(predicate::str::contains("`bitfort run -- <cmd>`"));
+}
+
 #[test]
 fn a_write_path_refuses_a_forged_vault() {
     // `set` decrypts before it re-encrypts, so the forged payload must be refused there too
@@ -1961,4 +2055,222 @@ fn a_gitattributes_rule_that_converts_the_signed_files_is_refused() {
     }
     fs::remove_file(dir.join(".gitattributes")).unwrap();
     bf(dir, &f.id).args(["get", "API_KEY"]).assert().success();
+}
+
+/// Regression: one branch moved the project folder and set a secret, the other rotated one. Git
+/// stopped at the old path only, so `get` gave the value from before the rotation, and `resolve`
+/// found nothing to resolve.
+#[test]
+fn a_merge_that_stopped_on_the_vault_in_the_old_folder_is_refused() {
+    a_vault_stops_in_the_old_folder("merge", "moved", "main", "--theirs");
+}
+
+/// Regression: the message told the person to move the folder on the branch that had moved it, and
+/// said that `git rm` gives up the changes of the other branch, which were their own.
+#[test]
+fn a_merge_of_a_branch_that_moved_the_folder_names_the_right_way_out() {
+    a_vault_stops_in_the_old_folder("merge", "main", "moved", "--ours");
+}
+
+/// Regression: the steps ended in another rebase, which replays the older commit of the vault first
+/// and stops in the same place again.
+#[test]
+fn a_rebase_that_stopped_on_the_vault_in_the_old_folder_names_a_merge() {
+    a_vault_stops_in_the_old_folder("rebase", "main", "moved", "--ours");
+}
+
+/// `git <join> <other>` on `current`, where `moved` moved the folder and `main` rotated `K`. Then
+/// the steps that the message gives, up to `resolve`, which finds the rotation on the side `rotated`.
+fn a_vault_stops_in_the_old_folder(join: &str, current: &str, other: &str, rotated: &str) {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let set = |at: &std::path::Path, secret: &str| {
+        bf(at, &f.id)
+            .args(["--yes", "set", secret])
+            .assert()
+            .success();
+    };
+    git(dir, &["branch", "-M", "main"]);
+    set(dir, "K=leaked");
+    git_commit_all(dir, "leaked");
+    let sub = dir.join("sub");
+    let move_folder = || {
+        std::fs::create_dir_all(&sub).unwrap();
+        git(dir, &["mv", ".bitfort", "sub/.bitfort"]);
+    };
+    git(dir, &["checkout", "-q", "-b", "moved"]);
+    move_folder();
+    set(&sub, "OTHER=v");
+    git_commit_all(dir, "move the project");
+    git(dir, &["checkout", "-q", "main"]);
+    set(dir, "K=rotated");
+    git_commit_all(dir, "rotate K");
+
+    git(dir, &["checkout", "-q", current]);
+    assert!(!git_try(dir, &[join, other]));
+    for args in [&["get", "K"][..], &["set", "NEW=v"], &["resolve"]] {
+        bf(&sub, &f.id)
+            .args(args)
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(
+                predicate::str::contains("\".bitfort/environments/development/vault.enc\"")
+                    .and(predicate::str::contains(format!("git {join} --abort")))
+                    .and(predicate::str::contains("`git merge`, not with a rebase"))
+                    .and(predicate::str::contains(
+                        "on the branch that did not move it",
+                    ))
+                    .and(predicate::str::contains(
+                        "the changes made at the old path are then lost",
+                    )),
+            );
+    }
+    bf(&sub, &f.id)
+        .arg("verify")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unresolved merge"));
+    // Regression: `status` named `resolve` alone, which refuses this state.
+    bf(&sub, &f.id)
+        .arg("status")
+        .assert()
+        .stdout(predicate::str::contains(
+            "on the branch that did not move it",
+        ));
+
+    // Regression: `git rm` had the path from the root of the work tree, and failed in the new folder.
+    for at in [&sub, dir] {
+        let out = bf(at, &f.id)
+            .args(["--dir", sub.to_str().unwrap(), "get", "K"])
+            .output()
+            .unwrap();
+        run_printed(&String::from_utf8(out.stderr).unwrap(), " rm ", at);
+        let one_side = bf(&sub, &f.id).args(["get", "K"]).output().unwrap();
+        assert_eq!(one_side.stdout, b"leaked\n", "{one_side:?}");
+        git(dir, &[join, "--abort"]);
+        assert!(!git_try(dir, &[join, other]));
+    }
+
+    // The way out that the message gives.
+    git(dir, &[join, "--abort"]);
+    git(dir, &["checkout", "-q", "main"]);
+    move_folder();
+    git_commit_all(dir, "move the project here too");
+    git(dir, &["checkout", "-q", current]);
+    assert!(!git_try(dir, &["merge", other]));
+    bf(&sub, &f.id)
+        .args(["resolve", rotated])
+        .assert()
+        .success();
+    for (key, value) in [("K", "rotated\n"), ("OTHER", "v\n")] {
+        bf(&sub, &f.id)
+            .args(["get", key])
+            .assert()
+            .success()
+            .stdout(value);
+    }
+}
+
+/// Regression: git read the path in the printed `git checkout` as a pattern, so for a project in `a*`
+/// the command also put an older vault back in `ab`.
+#[test]
+fn the_printed_git_checkout_restores_the_vault_of_one_project() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let [starred, other] = ["a*", "ab"].map(|folder| dir.join(folder));
+    for at in [&starred, &other] {
+        std::fs::create_dir(at).unwrap();
+        for args in [&["init", "--yes"][..], &["set", "K=first"]] {
+            bf(at, &f.id).args(args).assert().success();
+        }
+    }
+    git_commit_all(dir, "first");
+    let older = std::fs::read(vault_path(&starred, ENV)).unwrap();
+    let set = |at: &std::path::Path| {
+        bf(at, &f.id)
+            .args(["--yes", "set", "K=second"])
+            .assert()
+            .success();
+    };
+    set(&starred);
+    git_commit_all(dir, "second");
+    set(&other);
+    std::fs::write(vault_path(&starred, ENV), older).unwrap();
+
+    let out = bf(&starred, &f.id).args(["get", "K"]).output().unwrap();
+    run_printed(&String::from_utf8(out.stderr).unwrap(), " checkout ", dir);
+    for at in [&starred, &other] {
+        bf(at, &f.id)
+            .args(["get", "K"])
+            .assert()
+            .success()
+            .stdout("second\n");
+    }
+}
+
+/// Regression: git read the old path in the printed `git rm` as a pattern, so with a folder named
+/// `a*` it also removed the vault in the new one, or as an option. Whoever can push names the folder.
+#[test]
+fn the_printed_git_rm_takes_the_old_folder_as_it_is_named() {
+    for old in ["a*", "[ab]", "-old"] {
+        let f = init_git_project();
+        let dir = f.dir.path();
+        let set = |folder: &str, secret: &str| {
+            bf(&dir.join(folder), &f.id)
+                .args(["--yes", "set", secret])
+                .assert()
+                .success();
+        };
+        let move_to = |from: &str, to: &str| {
+            std::fs::create_dir(dir.join(to)).unwrap();
+            git(dir, &["mv", "--", from, &format!("{to}/.bitfort")]);
+        };
+        git(dir, &["branch", "-M", "main"]);
+        move_to(".bitfort", old);
+        set(old, "K=v");
+        git_commit_all(dir, "the old folder");
+        git(dir, &["checkout", "-q", "-b", "moved"]);
+        move_to(&format!("{old}/.bitfort"), "a");
+        set("a", "OTHER=v");
+        git_commit_all(dir, "move the project");
+        git(dir, &["checkout", "-q", "main"]);
+        set(old, "K=changed");
+        git_commit_all(dir, "change K");
+        git(dir, &["checkout", "-q", "moved"]);
+        assert!(!git_try(dir, &["merge", "main"]));
+
+        let at = dir.join("a");
+        let out = bf(&at, &f.id).args(["get", "OTHER"]).output().unwrap();
+        run_printed(&String::from_utf8(out.stderr).unwrap(), " rm ", &at);
+        bf(&at, &f.id)
+            .args(["get", "OTHER"])
+            .assert()
+            .success()
+            .stdout("v\n");
+    }
+}
+
+/// A repository can hold two projects. A conflict in the vault of one does not stop the other.
+#[test]
+fn a_conflict_in_the_vault_of_another_project_is_not_a_moved_one() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let other = dir.join("other");
+    std::fs::create_dir(&other).unwrap();
+    for args in [&["init", "--yes"][..], &["set", "K=v"]] {
+        bf(&other, &f.id).args(args).assert().success();
+    }
+    make_vault_conflict(&f, "K=ours", |f| {
+        bf(f.dir.path(), &f.id)
+            .args(["set", "K=theirs"])
+            .assert()
+            .success();
+    });
+    bf(dir, &f.id).args(["get", "K"]).assert().failure();
+    bf(&other, &f.id)
+        .args(["get", "K"])
+        .assert()
+        .success()
+        .stdout("v\n");
 }

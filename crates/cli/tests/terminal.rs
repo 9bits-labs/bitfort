@@ -229,6 +229,51 @@ fn list_all_names_an_environment_with_no_files() {
         .stderr(predicate::str::contains("it has no files: ghost"));
 }
 
+/// Regression: `config.toml` is unsigned, and an environment dropped from it was left out of both
+/// lists with no message.
+#[test]
+fn an_environment_that_config_does_not_list_is_shown_and_marked() {
+    let f = init_project();
+    let run = |args: &[&str]| bf(f.dir.path(), &f.id).args(args).assert().success();
+    run(&["env", "add", "production"]);
+    run(&["--env", "production", "set", "K=p"]);
+    bitfort_core::Project::discover(f.dir.path())
+        .unwrap()
+        .update_config(|config| {
+            config.environments.retain(|env| env != "production");
+            Ok(())
+        })
+        .unwrap();
+
+    run(&["list", "--all"])
+        .stdout("K  production\n")
+        .stderr(predicate::str::contains("not in config.toml: production"));
+    run(&["env", "list"]).stdout(predicate::str::contains(
+        "production (not in config.toml)  verified, 1 member(s)",
+    ));
+    let list = json_ok(run(&["--json", "list", "--all"]));
+    assert_eq!(list["environments"][1], "production");
+    assert_eq!(list["unlisted"], serde_json::json!(["production"]));
+    let envs = json_ok(run(&["--json", "env", "list"]));
+    assert_eq!(envs["environments"][0]["listed"], true);
+    assert_eq!(envs["environments"][1]["name"], "production");
+    assert_eq!(envs["environments"][1]["listed"], false);
+    for args in [&["list", "--all"][..], &["env", "list"]] {
+        let mut cmd = raw_bf(f.dir.path(), &f.id);
+        cmd.args(args);
+        let (code, seen) = on_terminal(cmd);
+        assert_eq!(code, 0, "{seen}");
+        assert!(
+            seen.contains("production") && seen.contains("not in config.toml"),
+            "{args:?}: {seen}"
+        );
+    }
+
+    // With no folder of environments at all, the lists still answer.
+    std::fs::remove_dir_all(f.dir.path().join(".bitfort/environments")).unwrap();
+    run(&["list", "--all"]).stderr(predicate::str::contains("it has no files: development"));
+}
+
 /// Regression: `keys.json` is parsed, and its environment name compared, before any signature is
 /// checked. An escape sequence in it could draw a row that says "verified".
 #[test]

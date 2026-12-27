@@ -75,7 +75,8 @@ fn settings() -> insta::Settings {
     );
     s.add_filter(r"bfinvite1:[A-Za-z0-9_=-]+", "[invite]");
     s.add_filter(r"\b[0-9a-f]{64}\b", "[digest]");
-    s.add_filter(r"\b[0-9a-f]{32}\b", "[project id]");
+    // Not after a colon: an anchor and a key fingerprint have as many digits as a project id.
+    s.add_filter(r"(^|[^:\w])[0-9a-f]{32}\b", "${1}[project id]");
     s.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "[time]");
     s.add_filter(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC", "[minute]");
     s.add_filter("\r\n", "\n");

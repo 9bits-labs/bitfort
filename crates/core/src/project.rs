@@ -16,8 +16,8 @@ use crate::dotenv;
 use crate::error::{Error, Result};
 use crate::git;
 use crate::history::VaultListing;
-use crate::identity::{DecryptionKey, Identity};
-use crate::lineage::{follows_one_of, Line, Link};
+use crate::identity::{is_full_anchor, short_anchor, DecryptionKey, Identity};
+use crate::lineage::{follows_one_of, none_before, Line, Link};
 use crate::roster::Roster;
 use crate::vault::{NamedRoster, Vault, VaultFile};
 
@@ -129,17 +129,43 @@ pub struct Verified {
     /// Whether [`ENV_ANCHOR`] pins the project from outside the repository. It matched, or there
     /// would be no `Verified`.
     pub anchor_pinned: bool,
+    /// The 128-bit trust anchor, from the keys that signed roster version 1. `config.toml` can
+    /// still hold its short form.
+    pub anchor: String,
     /// The vault's path relative to the git root, for reading its history (see
     /// [`Project::history_rel`]). `None` outside a repository.
     pub(crate) own_vault: Option<String>,
     /// The blob ids of our side and their side of the vault, while git has a merge open on it
     /// with both.
     vault_sides: Option<[String; 2]>,
+    /// Another path the vault was committed at that git has unmerged, while a merge is open: one
+    /// side moved the project folder and git did not see a rename. Known only where the history
+    /// is full.
+    unmerged_elsewhere: Option<Vec<u8>>,
     /// Where git can witness the vault's history: the repository that holds the project first,
     /// then each that holds it as a submodule, each where its history is full. None where there
     /// is no such repository or it has no commits.
     pub(crate) vault_histories: Vec<VaultHistory>,
+    /// The environment's files as they were before the first of them was read.
+    on_disk: EnvFiles,
 }
+
+impl Verified {
+    /// Refuse while git has the vault unmerged at another path: the file at this one holds the
+    /// changes of one side only, and the unmerged entry holds those of the other.
+    fn refuse_a_moved_side(&self, env: &str) -> Result<()> {
+        match &self.unmerged_elsewhere {
+            Some(path) => Err(Error::MovedInMerge {
+                env: env.to_string(),
+                path: git::path_from_bytes(path).to_path_buf(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The SHA-256 of `chain.json`, `keys.json` and `vault.enc`, each `None` where it cannot be read.
+type EnvFiles = [Option<String>; 3];
 
 /// A repository whose history witnesses the vault's: the commit its HEAD named when the roster
 /// was verified, which the history is read from, and every path in it that the vault can have
@@ -651,6 +677,29 @@ fn signed_name(path: &[u8]) -> Option<(String, &'static str)> {
     Some((env, file))
 }
 
+/// Whether a roster is one of the project and the environment that `current` names.
+fn of_env(current: &Roster) -> impl Fn(&Roster) -> bool + '_ {
+    |roster| roster.project_id == current.project_id && roster.env == current.env
+}
+
+/// The refusal of a `config.toml` that names `current`, where the history names `first`.
+fn another_project(first: &ProjectKey, current: &ProjectKey) -> Error {
+    // Unsigned fields, so any character can be in them.
+    let shown = |field: &str| dotenv::escaped(field.as_bytes());
+    Error::Verification(format!(
+        "config.toml names another project than the first one committed in this history: that one \
+         has trust anchor {} and project id {}, and this one has trust anchor {} and project id \
+         {}. Someone who can push can replace the whole `.bitfort` with their own, so every \
+         command refuses. If your team did not start the project again, take the change out with \
+         `git revert`. If a maintainer confirms the new values outside the repository, set \
+         {ENV_ANCHOR} to `<trust anchor>/<project id>` with those values.",
+        shown(&first.anchor),
+        shown(&first.project_id),
+        shown(&current.anchor),
+        shown(&current.project_id),
+    ))
+}
+
 /// Where one version of a signed file was committed in a repository.
 #[derive(Default)]
 struct Places<'a> {
@@ -740,6 +789,17 @@ fn config_name(path: &[u8]) -> bool {
     };
     bitfort.eq_ignore_ascii_case(DIR_NAME.as_bytes())
         && std::str::from_utf8(file).is_ok_and(|file| fold_name(file) == CONFIG_FILE)
+}
+
+/// [`dotenv::shell_word`] of `word` for a git command in a message, or a placeholder where no
+/// command can hold it. Whoever can push names the folders in a path, and a person pastes this.
+fn printed(word: &str) -> String {
+    dotenv::shell_word(word.as_ref()).unwrap_or_else(|| "'<PATH>'".into())
+}
+
+/// [`printed`] of the pathspec that names `path`, from the top of the work tree, and nothing else.
+fn printed_from_top(path: &str) -> String {
+    printed(&format!(":(top,literal){path}"))
 }
 
 /// The names `dir` lists, none when it cannot be read.
@@ -1212,19 +1272,20 @@ impl Project {
 
     /// The chain with `superseded` recorded as a predecessor, or `None` when it is already
     /// the tail - which is what re-running an interrupted amendment finds.
-    fn amended_chain(&self, env: &str, superseded: &Roster) -> Result<Option<Chain>> {
-        let mut chain = self.load_chain(env)?;
+    fn amended_chain(superseded: &Verified) -> Result<Option<Chain>> {
+        let mut chain = superseded.chain.clone();
         let tail = chain.rosters.last().map(|r| r.digest()).transpose()?;
-        if tail == Some(superseded.digest()?) {
+        if tail == Some(superseded.roster.digest()?) {
             return Ok(None);
         }
-        chain.append(superseded.clone())?;
+        chain.append(superseded.roster.clone())?;
         Ok(Some(chain))
     }
 
     /// Persist a roster amendment together with the vault re-encrypted to it: `chain.json`,
     /// `keys.json` and `vault.enc` in one staged write. `vault` must have been decrypted
     /// against `superseded` and `identity` must be a member of `next`, which signs it.
+    /// Refused where the files changed since `superseded` was verified.
     ///
     /// All three files are written to staging paths and fsynced before any of them is
     /// published, so everything that can fail - the encryption, the serialization, a full
@@ -1249,7 +1310,7 @@ impl Project {
     pub fn commit_amendment(
         &self,
         env: &str,
-        superseded: &Roster,
+        superseded: &Verified,
         next: &Roster,
         vault: &Vault,
         identity: &Identity,
@@ -1258,7 +1319,7 @@ impl Project {
         let armored = vault_bytes(vault, next, identity)?;
 
         let mut staged = Vec::with_capacity(3);
-        if let Some(chain) = self.amended_chain(env, superseded)? {
+        if let Some(chain) = Self::amended_chain(superseded)? {
             staged.push(Staged::write(
                 &self.chain_path(env),
                 pretty_json(&chain)?.as_bytes(),
@@ -1278,6 +1339,8 @@ impl Project {
             next_seq(),
             true,
         )?);
+
+        self.refuse_a_changed_env(env, superseded)?;
 
         // The directory is fsynced whatever the loop does: a rename that already landed has to
         // be durable even if a later one fails, or a partial publish could move back toward the
@@ -1300,10 +1363,14 @@ impl Project {
     /// Every environment with files on disk, sorted, whatever `config.toml` lists. A plain
     /// file in `environments/` is skipped. A directory whose name is not an environment name
     /// is an error: renaming a directory must not take an environment out of a check that
-    /// walks this list.
+    /// walks this list. With no `environments/` there is none: git keeps no empty folder.
     pub fn environments_on_disk(&self) -> Result<Vec<String>> {
         let dir = self.bitfort_dir().join(ENVIRONMENTS);
-        let entries = std::fs::read_dir(&dir).map_err(|e| Error::file("read", &dir, e))?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(Error::file("read", &dir, e)),
+        };
         let mut names = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| Error::file("read", &dir, e))?;
@@ -1335,6 +1402,16 @@ impl Project {
         Config::from_toml(&text)
     }
 
+    /// Apply `edit` to `config.toml` as it is now. A command that writes back the one it read at
+    /// its start drops what another command wrote in between, such as a new environment. Returns
+    /// what `edit` returns.
+    pub fn update_config<T>(&self, edit: impl FnOnce(&mut Config) -> Result<T>) -> Result<T> {
+        let mut config = self.load_config()?;
+        let result = edit(&mut config)?;
+        self.save_config(&config)?;
+        Ok(result)
+    }
+
     /// Write `config.toml` atomically, so a crash mid-write can't leave a truncated config
     /// that would make the project unopenable.
     pub fn save_config(&self, config: &Config) -> Result<()> {
@@ -1352,6 +1429,45 @@ impl Project {
             });
         }
         Ok(env.to_string())
+    }
+
+    /// The `default_env` that the last command in this work tree saw, or in any one of the clone
+    /// where this one has no record, if `config` has another one now and a command uses it
+    /// (`uses_default`). The one `config` has is then kept in its place, so a change is told once.
+    ///
+    /// `config.toml` is unsigned: whoever can push can send a command with no `--env` to another
+    /// environment that the user is a member of. The git directory is the one place a push cannot
+    /// write. Where there is none, or it cannot be read or written, nothing is told: a new clone
+    /// has nothing to compare with.
+    pub fn default_env_before(&self, config: &Config, uses_default: bool) -> Option<String> {
+        /// The value that any work tree saw last. The others are named by their git directory,
+        /// below the common one: empty for the main work tree, else `worktrees/<name>`.
+        const LAST: &str = "last";
+        let (own, common) = git::git_dirs_on_disk(&self.git_root().ok()??)?;
+        let tree = own.strip_prefix(&common).unwrap_or(&own).to_string_lossy();
+        let dir = common.join("bitfort");
+        let file = dir.join("default-env");
+        // By project id: a repository can hold several projects.
+        let mut kept: BTreeMap<String, BTreeMap<String, String>> = std::fs::read(&file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let seen = kept.entry(config.project_id.clone()).or_default();
+        let before = seen.get(&*tree).or_else(|| seen.get(LAST)).cloned();
+        let changed = before.as_ref().is_some_and(|b| *b != config.default_env);
+        let is_kept = [&*tree, LAST]
+            .iter()
+            .all(|name| seen.get(*name) == Some(&config.default_env));
+        if is_kept || (changed && !uses_default) {
+            return None;
+        }
+        for name in [&*tree, LAST] {
+            seen.insert(name.to_string(), config.default_env.clone());
+        }
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = replace_file(&file, pretty_json(&kept).ok()?.as_bytes());
+        }
+        before.filter(|_| changed)
     }
 
     /// Load and parse an environment's roster.
@@ -1402,6 +1518,7 @@ impl Project {
         key: &impl AsRef<DecryptionKey>,
         verified: &Verified,
     ) -> Result<Vault> {
+        verified.refuse_a_moved_side(env)?;
         let path = self.vault_path(env);
         // Name the file: a bare `No such file or directory` from `set`/`rotate`/`import`
         // gives the user nothing to act on.
@@ -1596,11 +1713,13 @@ impl Project {
         }
         if let Some(other) = tracked_as(root, "icase,literal", &lexical)? {
             if git::ignores_case(root)? {
+                let rename = format!("git mv -- {} {}", printed(&other), printed(&lexical));
                 let other = crate::dotenv::escaped(other.as_bytes());
                 return Err(Error::Verification(format!(
                     "git tracks the '{env}' vault as {other}, not as {lexical}. History is \
                      read at the exact name, so a vault recorded under another one escapes \
-                     rollback protection. Rename it back with `git mv {other} {lexical}`."
+                     rollback protection. Rename it back in the top folder of the work tree \
+                     with `{rename}`."
                 )));
             }
         }
@@ -1641,7 +1760,8 @@ impl Project {
         }
         from.extend_from_slice(in_progress);
         let files = self.committed_signed_files(&[(root.to_path_buf(), from.clone())])?;
-        let rosters = self.committed_rosters(root, &files[0], env, &verified.roster)?;
+        let rosters =
+            self.committed_rosters(root, &files[0], Some(env), of_env(&verified.roster))?;
         let config = self.load_config()?;
         Line::new(
             &verified.roster,
@@ -1682,6 +1802,7 @@ impl Project {
         let (Some(root), Some(rel)) = (self.git_root()?, verified.own_vault.clone()) else {
             return Ok(VaultConflict::NoRepository);
         };
+        verified.refuse_a_moved_side(env)?;
         let [base, ours, theirs] = git::unmerged_stages(&root, &rel)?;
 
         // Two versions is the only shape that can be merged. Everything else is reported as
@@ -1787,10 +1908,10 @@ impl Project {
             .any(|side| git::without_crlf(side) == armored))
     }
 
-    /// Sign `vault` as `identity`, encrypt it to every recipient in `roster`, and write
-    /// `vault.enc`. The caller must have verified the roster first (see
-    /// [`Self::verify_roster`]), and `identity` must be one of its members. See
-    /// [`vault_bytes`] for the rule this refuses on the way out.
+    /// Sign `vault` as `identity`, encrypt it to every recipient in the `verified` roster, and
+    /// write `vault.enc`. `identity` must be one of its members. See [`vault_bytes`] for the rule
+    /// this refuses on the way out. Refused too where the environment's files changed since the
+    /// roster was verified.
     ///
     /// This writes the vault alone. A membership change writes it with the roster it was
     /// encrypted to, through [`Self::commit_amendment`].
@@ -1798,12 +1919,52 @@ impl Project {
         &self,
         env: &str,
         vault: &Vault,
-        roster: &Roster,
+        verified: &Verified,
         identity: &Identity,
     ) -> Result<()> {
         self.create_env_dir(env)?;
-        let armored = vault_bytes(vault, roster, identity)?;
+        let armored = vault_bytes(vault, &verified.roster, identity)?;
+        self.refuse_a_changed_env(env, verified)?;
         write_atomic(&self.vault_path(env), armored.as_bytes())
+    }
+
+    /// Write the files of a new environment: `roster`, its first one, and an empty vault that
+    /// `identity` signs. Refused where the environment has files by now.
+    pub fn create_environment(
+        &self,
+        env: &str,
+        roster: &Roster,
+        identity: &Identity,
+    ) -> Result<()> {
+        let armored = vault_bytes(&Vault::new(env), roster, identity)?;
+        if self.environment_exists(env) {
+            return Err(Error::ChangedOnDisk {
+                env: env.to_string(),
+            });
+        }
+        self.save_roster(env, roster)?;
+        write_atomic(&self.vault_path(env), armored.as_bytes())
+    }
+
+    fn env_files(&self, env: &str) -> EnvFiles {
+        [
+            self.chain_path(env),
+            self.roster_path(env),
+            self.vault_path(env),
+        ]
+        .map(|path| crate::history::digest_of(&path))
+    }
+
+    /// Refuse when the environment's files are not those that `verified` was read from. A command
+    /// that waits for an answer leaves time for another one to finish: its secret would be lost,
+    /// or, after a removal, the vault would be encrypted to the removed member again.
+    fn refuse_a_changed_env(&self, env: &str, verified: &Verified) -> Result<()> {
+        if self.env_files(env) == verified.on_disk {
+            return Ok(());
+        }
+        Err(Error::ChangedOnDisk {
+            env: env.to_string(),
+        })
     }
 
     /// The canonicalized git work-tree root containing this project, or `None` when it is not
@@ -1815,7 +1976,7 @@ impl Project {
     /// # Errors
     ///
     /// A `.git` that git will not read, as [`git::repo_root`] reports it.
-    fn git_root(&self) -> Result<Option<PathBuf>> {
+    pub fn git_root(&self) -> Result<Option<PathBuf>> {
         Ok(self
             .located()?
             .map(|(root, _)| root.canonicalize().unwrap_or(root)))
@@ -2083,21 +2244,23 @@ impl Project {
             .collect()
     }
 
-    /// The rosters of `env`, of the same project as `current`, that `files`, from
-    /// [`Self::committed_signed_files`], hold in `repository`.
+    /// The rosters of `env`, or of every environment, that `files`, from
+    /// [`Self::committed_signed_files`], hold in `repository`, and that `wanted` accepts.
     fn committed_rosters<'a>(
         &self,
         repository: &Path,
         files: &'a [git::Written],
-        env: &str,
-        current: &Roster,
+        env: Option<&str>,
+        wanted: impl Fn(&Roster) -> bool,
     ) -> Result<CommittedRosters<'a>> {
-        let folded_env = fold_name(env);
+        let folded_env = env.map(fold_name);
         // The files named `file`, by blob id, so each is read once.
         let committed = |file: &str| {
             let mut found: BTreeMap<&str, Places> = BTreeMap::new();
             for (commit, path, id) in files {
-                if signed_name(path).is_some_and(|(env, name)| env == folded_env && name == file) {
+                if signed_name(path).is_some_and(|(env, name)| {
+                    folded_env.as_ref().is_none_or(|folded| env == *folded) && name == file
+                }) {
                     let places = found.entry(id).or_default();
                     places.paths.insert(path);
                     places.commits.insert(commit);
@@ -2106,13 +2269,12 @@ impl Project {
             let ids: Vec<String> = found.keys().map(|id| id.to_string()).collect();
             (ids, found.into_values())
         };
-        let of_this_env = |r: &Roster| r.project_id == current.project_id && r.env == current.env;
 
         let mut keys = Vec::new();
         let mut vaults = BTreeSet::new();
         let (ids, places) = committed(ROSTER_FILE);
         for (places, bytes) in places.zip(self.histories.blobs(repository, &ids)?) {
-            let Some(roster) = Roster::from_json(&bytes).ok().filter(of_this_env) else {
+            let Some(roster) = Roster::from_json(&bytes).ok().filter(&wanted) else {
                 continue;
             };
             // `signed_name` found the folders above the file, so its path has a `/`.
@@ -2136,7 +2298,7 @@ impl Project {
         let chained = read
             .rosters
             .into_iter()
-            .filter(|(_, roster)| of_this_env(roster))
+            .filter(|(_, roster)| wanted(roster))
             .map(|(key, roster)| Link::new(roster, commits.remove(&key).unwrap_or_default()))
             .collect::<Result<_>>()?;
         Ok(CommittedRosters {
@@ -2229,7 +2391,9 @@ impl Project {
         let committed = repositories
             .iter()
             .zip(&files)
-            .map(|((repository, _), files)| self.committed_rosters(repository, files, env, current))
+            .map(|((repository, _), files)| {
+                self.committed_rosters(repository, files, Some(env), of_env(current))
+            })
             .collect::<Result<Vec<_>>>()?;
 
         let line = Line::new(current, chain, &config.trust_anchor_fingerprint)?;
@@ -2272,18 +2436,12 @@ impl Project {
         }
         // Decided before a cut history is reported, as the ceiling is, so a shallow submodule put
         // in place of the project folder cannot hide what the repository around it shows. A pin
-        // that names the project says which one is right, so the history is not asked.
-        if !pin.is_some_and(AnchorPin::names_the_project) {
-            let current_project = ProjectKey::of(config);
-            for (((repository, _), head), files) in repositories.iter().zip(&heads).zip(&files) {
-                if let Some(head) = head {
-                    let committed: Vec<(&[u8], &String)> = files
-                        .iter()
-                        .filter(|(_, path, _)| config_name(path))
-                        .map(|(_, path, id)| (path.as_slice(), id))
-                        .collect();
-                    self.refuse_another_project(&current_project, repository, head, &committed)?;
-                }
+        // that names the project says which one is right, so the history is not asked for the first.
+        let current_project = ProjectKey::of(config);
+        let pinned = pin.is_some_and(AnchorPin::names_the_project);
+        for (((repository, _), head), files) in repositories.iter().zip(&heads).zip(&files) {
+            if let Some(head) = head {
+                self.refuse_another_project(&current_project, pinned, repository, head, files)?;
             }
         }
         // Past a shallow history's cut a newer roster can hide, so a ceiling that does not refuse
@@ -2335,9 +2493,16 @@ impl Project {
     /// two lines of history that each began a project were merged, git cannot tell which of them
     /// came first, so both are first and one of them refuses.
     ///
-    /// `committed` are the path and blob id of every `config.toml` in that history, those of other
+    /// `files` are those of [`Self::committed_signed_files`]. They hold the `config.toml` of other
     /// projects in the repository too: the folder may have been moved from any of these paths.
-    /// Where no other project was ever committed this asks git nothing.
+    /// Where no other project was ever committed this asks git nothing. With `pinned`, a pin names
+    /// `current` with its project id, and the first project is not asked for.
+    ///
+    /// A first one with the short form of the anchor is the same project as one with the 128-bit
+    /// form, which `rotate` and `env add` write. Once the history of `head` holds the 128-bit form, that one
+    /// counts: the short form is refused, and so is another anchor of the same 64 bits. It counts
+    /// only when it is one of [`Self::first_anchors`]. Anyone who can push can commit any other value
+    /// here, and it would refuse the real project for good.
     ///
     /// The vaults that a replacement committed still count as newer ones after it is taken out
     /// ([`Self::vault_replaced_by`]), so the real vault is refused until `rotate`. Which project a
@@ -2346,19 +2511,46 @@ impl Project {
     fn refuse_another_project(
         &self,
         current: &ProjectKey,
+        pinned: bool,
         repository: &Path,
         head: &str,
-        committed: &[(&[u8], &String)],
+        files: &[git::Written],
     ) -> Result<()> {
-        let ids: BTreeSet<&String> = committed.iter().map(|(_, id)| *id).collect();
-        let ids: Vec<String> = ids.into_iter().cloned().collect();
-        let only_current = self
-            .histories
-            .blobs(repository, &ids)?
-            .iter()
-            .filter_map(|bytes| ProjectKey::from_committed(bytes))
-            .all(|project| project == *current);
-        if only_current {
+        // Such a pin decides, except that it does not let the short form come back.
+        if pinned && is_full_anchor(&current.anchor) {
+            return Ok(());
+        }
+        let projects = self.committed_projects(repository, files)?;
+        if projects.iter().any(|(p, _)| p.widens(current)) {
+            // `files` can come from the default branch and from an open merge too. A branch made
+            // before the 128-bit form was committed keeps the short one until it has that commit.
+            let from = [head.to_string()];
+            let reached = git::history_of(repository, &from)?;
+            let files: Vec<git::Written> = files
+                .iter()
+                .filter(|(commit, _, _)| reached.contains(commit))
+                .cloned()
+                .collect();
+            let first = self.first_anchors(repository, &from, &files, current)?;
+            let counts = self
+                .committed_projects(repository, &files)?
+                .into_iter()
+                .find(|(p, _)| p.widens(current) && first.contains(&p.anchor));
+            if let Some((project, commit)) = counts {
+                return Err(if is_full_anchor(&current.anchor) {
+                    another_project(&project, current)
+                } else {
+                    Error::Verification(format!(
+                        "config.toml has the short form of the trust anchor, from bitfort 0.4 or \
+                         older, and this history holds the 128-bit form. Take the lines \
+                         `schema_version` and `trust_anchor_fingerprint` of config.toml from \
+                         commit {}.",
+                        git::short(commit)
+                    ))
+                });
+            }
+        }
+        if pinned || projects.iter().all(|(p, _)| p.agrees_with(current)) {
             return Ok(());
         }
 
@@ -2366,9 +2558,10 @@ impl Project {
         // as git spells it.
         let config_path = self.config_path();
         let lexical = relativize_under_root(repository, &config_path)?.into_bytes();
-        let others: BTreeSet<&[u8]> = committed
+        let others: BTreeSet<&[u8]> = files
             .iter()
-            .map(|(path, _)| *path)
+            .map(|(_, path, _)| path.as_slice())
+            .filter(|path| config_name(path))
             .filter(|path| *path != lexical)
             .collect();
         let mut paths = vec![lexical];
@@ -2385,24 +2578,55 @@ impl Project {
         let firsts = self
             .histories
             .first_projects(repository, head, paths, own)?;
-        if let Some(first) = firsts.iter().find(|first| *first != current) {
-            // Unsigned fields, so any character can be in them.
-            let shown = |field: &str| dotenv::escaped(field.as_bytes());
-            return Err(Error::Verification(format!(
-                "config.toml names another project than the first one committed in this \
-                 history: that one has trust anchor {} and project id {}, and this one has \
-                 trust anchor {} and project id {}. Someone who can push can replace the \
-                 whole `.bitfort` with their own, so every command refuses. If your team did \
-                 not start the project again, take the change out with `git revert`. If a \
-                 maintainer confirms the new values outside the repository, set {ENV_ANCHOR} \
-                 to `<trust anchor>/<project id>` with those values.",
-                shown(&first.anchor),
-                shown(&first.project_id),
-                shown(&current.anchor),
-                shown(&current.project_id),
-            )));
+        match firsts.iter().find(|first| !first.agrees_with(current)) {
+            Some(first) => Err(another_project(first, current)),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The project that each `config.toml` among `files` names, with a commit that wrote the file.
+    fn committed_projects<'a>(
+        &self,
+        repository: &Path,
+        files: &'a [git::Written],
+    ) -> Result<Vec<(ProjectKey, &'a String)>> {
+        let commits: BTreeMap<&String, &String> = files
+            .iter()
+            .filter(|(_, path, _)| config_name(path))
+            .map(|(commit, _, id)| (id, commit))
+            .collect();
+        let ids: Vec<String> = commits.keys().map(|id| id.to_string()).collect();
+        let blobs = self.histories.blobs(repository, &ids)?;
+        Ok(blobs
+            .iter()
+            .zip(commits.into_values())
+            .filter_map(|(bytes, commit)| Some((ProjectKey::from_committed(bytes)?, commit)))
+            .collect())
+    }
+
+    /// The 128-bit anchors that share the first 64 bits of `current`'s and that a committed roster
+    /// version 1 of the project verifies against, in any environment, less each one that another
+    /// of them came before. Its owner signed such a roster at `init`, so whoever finds a key pair with
+    /// the same 64 bits comes later. The history is that of `from`, of which `files` are the
+    /// [`Self::committed_signed_files`].
+    fn first_anchors(
+        &self,
+        repository: &Path,
+        from: &[String],
+        files: &[git::Written],
+        current: &ProjectKey,
+    ) -> Result<BTreeSet<String>> {
+        let short = short_anchor(&current.anchor);
+        let rosters = self.committed_rosters(repository, files, None, |roster| {
+            roster.project_id == current.project_id
+        })?;
+        let mut held: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+        for link in rosters.all() {
+            for anchor in link.roster.signed_anchors(&short) {
+                held.entry(anchor).or_default().extend(&link.commits);
+            }
+        }
+        none_before(held, || git::ancestry(repository, from))
     }
 
     /// Every index entry below a `.bitfort` folder, in any ASCII case and under any folder of
@@ -2495,10 +2719,9 @@ impl Project {
         // the work-tree root.
         let repair = |tracked: &str, exact: &str| {
             format!(
-                "Run `git rm --cached -r -- \":(top,literal){}\"` and then `git add -- \
-                 \":(top,literal){}\"`.",
-                dotenv::escaped(tracked.as_bytes()),
-                dotenv::escaped(exact.as_bytes())
+                "Run `git rm --cached -r -- {}` and then `git add -- {}`.",
+                printed_from_top(tracked),
+                printed_from_top(exact)
             )
         };
         // The project folder's path from the work-tree root, and a path below it from there.
@@ -2663,7 +2886,8 @@ impl Project {
             } else if unmerged(VAULT_FILE) {
                 // A commit made now would record the one side git kept. The change is staged
                 // because git reads a deleted `.gitattributes` from the index.
-                "Remove the rule, then stage that change and run `bitfort resolve`."
+                "Remove the rule, then stage that change and run `bitfort resolve`, with `--env` for \
+                 an environment that is not the default one."
             } else {
                 "Remove the rule, then commit."
             };
@@ -2723,12 +2947,7 @@ impl Project {
             let named: Vec<&str> = marks.iter().map(|(_, name)| *name).collect();
             let undo: Vec<String> = marks
                 .iter()
-                .map(|(_, name)| {
-                    format!(
-                        "`git update-index --no-{name} -- {}`",
-                        dotenv::quoted_path(Path::new(path))
-                    )
-                })
+                .map(|(_, name)| format!("`git update-index --no-{name} -- {}`", printed(path)))
                 .collect();
             return Err(Error::Verification(format!(
                 "git stores {} in another form than the file on disk, and the file is marked {}, \
@@ -2759,7 +2978,7 @@ impl Project {
         let keep_disk = "`git add --renormalize .bitfort` and a commit keep the file on disk";
         let keep_stored = format!(
             "`git checkout -- {}` restores the stored copy",
-            dotenv::quoted_path(Path::new(path))
+            printed_from_top(path)
         );
         let repair = match (reads(&on_disk), reads(&blob)) {
             (Some(true), Some(false)) => {
@@ -2899,6 +3118,7 @@ impl Project {
             Some(entry.id.clone())
         };
         let vault_sides = side(2).zip(side(3)).map(<[String; 2]>::from);
+        let on_disk = self.env_files(env);
         let roster = self.load_roster(env)?;
         let chain = self.load_chain(env)?;
 
@@ -2932,21 +3152,48 @@ impl Project {
                 &outers,
             )
         })?;
-        chain.verify(
-            &roster,
-            &config.trust_anchor_fingerprint,
-            guard.ceiling(),
-            &config.project_id,
-            env,
-        )?;
+        // A repository can hold another project with a conflict of its own, so only the paths of
+        // this one count.
+        let unmerged_elsewhere = vault_histories
+            .iter()
+            .find(|history| Some(&history.repo) == root.as_ref())
+            .and_then(|history| {
+                let own = own_vault.as_deref().map(str::as_bytes);
+                index.iter().find(|entry| {
+                    entry.stage != 0
+                        && Some(entry.path.as_slice()) != own
+                        && history.paths.contains(&entry.path)
+                })
+            })
+            .map(|entry| entry.path.clone());
+        // A 128-bit pin is compared in full, whatever form `config.toml` has.
+        let anchor = pin
+            .as_ref()
+            .map_or(config.trust_anchor_fingerprint.as_str(), AnchorPin::anchor);
+        chain.verify(&roster, anchor, guard.ceiling(), &config.project_id, env)?;
+        // The signature was checked above, so only the short form asks for the keys again.
+        let anchor = if is_full_anchor(anchor) {
+            anchor.to_string()
+        } else {
+            chain
+                .roster_at(1)
+                .unwrap_or(&roster)
+                .signed_anchors(anchor)
+                .into_iter()
+                .next()
+                .ok_or_else(|| Error::Verification("version 1 has no trust anchor".into()))?
+        };
         Ok(Verified {
             roster,
             chain,
             guard,
             anchor_pinned: pin.is_some(),
+            anchor,
             own_vault,
             vault_sides,
+            unmerged_elsewhere,
             vault_histories,
+            on_disk,
         })
     }
 }
@@ -3307,9 +3554,8 @@ mod tests {
             vec![member(&id, "alice", Role::Maintainer)],
         );
         roster.sign(&id, "alice").unwrap();
-        project.save_roster("development", &roster).unwrap();
         project
-            .save_vault("development", &Vault::new("development"), &roster, &id)
+            .create_environment("development", &roster, &id)
             .unwrap();
         (project, id)
     }
@@ -3352,12 +3598,12 @@ mod tests {
         signer: &Identity,
         signer_name: &str,
         edit: impl FnOnce(&mut Vec<Member>),
-    ) -> (Roster, Roster) {
+    ) -> Roster {
         let current = project.load_roster("development").unwrap();
         let mut next = current.amend().unwrap();
         edit(&mut next.members);
         next.sign(signer, signer_name).unwrap();
-        (current, next)
+        next
     }
 
     /// Supersede the on-disk roster without touching the vault, which is what leaves the two
@@ -3369,7 +3615,8 @@ mod tests {
         signer_name: &str,
         edit: impl FnOnce(&mut Vec<Member>),
     ) -> Roster {
-        let (current, next) = amended(project, signer, signer_name, edit);
+        let current = project.load_roster("development").unwrap();
+        let next = amended(project, signer, signer_name, edit);
         let mut chain = project.load_chain("development").unwrap();
         chain.append(current).unwrap();
         project.save_chain("development", &chain).unwrap();
@@ -3386,13 +3633,13 @@ mod tests {
         signer_name: &str,
         edit: impl FnOnce(&mut Vec<Member>),
     ) -> Roster {
-        let (current, next) = amended(project, signer, signer_name, edit);
+        let next = amended(project, signer, signer_name, edit);
         let verified = project.verify_roster("development").unwrap();
         let vault = project
             .load_vault("development", signer, &verified)
             .unwrap();
         project
-            .commit_amendment("development", &current, &next, &vault, signer)
+            .commit_amendment("development", &verified, &next, &vault, signer)
             .unwrap();
         next
     }
@@ -3428,12 +3675,47 @@ mod tests {
         let mut vault = project.load_vault("development", &id, &verified).unwrap();
         vault.set("API_KEY", "sk-123").unwrap();
         project
-            .save_vault("development", &vault, &verified.roster, &id)
+            .save_vault("development", &vault, &verified, &id)
             .unwrap();
 
         let reloaded = project.load_vault("development", &id, &verified).unwrap();
         assert_eq!(reloaded.vars().get("API_KEY").unwrap(), "sk-123");
         assert_eq!(reloaded.provenance().unwrap().signer, "alice");
+    }
+
+    #[test]
+    fn a_write_is_refused_when_another_command_wrote_first() {
+        let (_dir, project, alice) = init_project();
+        let bob = Identity::generate().unwrap();
+        let read = || {
+            let verified = project.verify_roster("development").unwrap();
+            let vault = project
+                .load_vault("development", &alice, &verified)
+                .unwrap();
+            (verified, vault)
+        };
+        let set = |(verified, mut vault): (Verified, Vault), key| {
+            vault.set(key, "v").unwrap();
+            project.save_vault("development", &vault, &verified, &alice)
+        };
+        let add_bob = |(verified, vault): (Verified, Vault)| {
+            let next = amendment_adding(&project, &alice, &bob);
+            project.commit_amendment("development", &verified, &next, &vault, &alice)
+        };
+        let refused = |result| assert!(matches!(result, Err(Error::ChangedOnDisk { .. })));
+
+        let (before, also_before) = (read(), read());
+        set(read(), "FIRST").unwrap();
+        refused(set(before, "SECOND"));
+        refused(add_bob(also_before));
+
+        let before = read();
+        add_bob(read()).unwrap();
+        refused(set(before, "SECOND"));
+
+        let (verified, vault) = read();
+        assert_eq!(verified.roster.roster_version, 2);
+        assert_eq!(vault.vars().keys().collect::<Vec<_>>(), ["FIRST"]);
     }
 
     #[test]
@@ -3503,14 +3785,14 @@ mod tests {
         // included, since it has to read the vault to re-sign it.
         let (_dir, project, alice) = init_project();
         let bob = Identity::generate().unwrap();
-        let v2 = amend_roster(&project, &alice, "alice", |m| {
+        amend_roster(&project, &alice, "alice", |m| {
             m.push(member(&bob, "bob", Role::Member))
         });
         let verified = project.verify_roster("development").unwrap();
         let mut vault = project.load_vault("development", &bob, &verified).unwrap();
         vault.set("API_KEY", "bob-wrote-this").unwrap();
         project
-            .save_vault("development", &vault, &v2, &bob)
+            .save_vault("development", &vault, &verified, &bob)
             .unwrap();
 
         // The roster advances without the vault, which is exactly the crash state.
@@ -3525,7 +3807,7 @@ mod tests {
         // Re-signing it against the current roster is the repair, and bob is not a recipient
         // of the result.
         project
-            .save_vault("development", &stale, &verified.roster, &alice)
+            .save_vault("development", &stale, &verified, &alice)
             .unwrap();
         assert!(project.load_vault("development", &bob, &verified).is_err());
     }
@@ -3967,7 +4249,7 @@ mod tests {
         let root = dir.path();
         git_init(root);
         git_commit_all(root, "v1");
-        let (_, v2) = amended(&project, &alice, "alice", |_| {});
+        let v2 = amended(&project, &alice, "alice", |_| {});
         let elsewhere = root.join("copy/.BITFORT/ENVIRONMENTS/development");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(elsewhere.join("KEYS.json"), pretty_json(&v2).unwrap()).unwrap();
@@ -4624,6 +4906,116 @@ mod tests {
         }
     }
 
+    /// Run every git command in backticks in `err`, as a person pastes them at `top`, and check that
+    /// the shell ran nothing from the name of the project folder, which holds `$(touch pwned)`.
+    /// Returns the commands.
+    #[cfg(unix)]
+    fn paste_commands(err: &Error, top: &Path) -> Vec<String> {
+        let message = err.to_string();
+        let commands: Vec<String> = message
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|part| part.starts_with("git "))
+            .map(str::to_string)
+            .collect();
+        assert!(!commands.is_empty(), "{message}");
+        for command in &commands {
+            std::process::Command::new("sh")
+                .args(["-c", command])
+                .current_dir(top)
+                .output()
+                .unwrap();
+            assert!(!top.join("pwned").exists(), "{command}");
+        }
+        commands
+    }
+
+    /// Regression: these messages put a path in double quotes, or in none, so a pasted command ran
+    /// what the name of a folder holds. Whoever can push names the folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_printed_git_command_runs_nothing_from_a_folder_name() {
+        const FOLDER: &str = "App$(touch pwned)";
+        let project_in = |repo: &Path| {
+            let app = repo.join(FOLDER);
+            std::fs::create_dir(&app).unwrap();
+            let (project, _) = init_project_at(&app);
+            git_init(repo);
+            git_commit_all(repo, "v1");
+            project
+        };
+
+        // A signed file that git tracks under a second path.
+        let repo = tempfile::tempdir().unwrap();
+        let project = project_in(repo.path());
+        let other = project.env_dir("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::hard_link(project.roster_path("development"), other.join(ROSTER_FILE)).unwrap();
+        git_commit_all(repo.path(), "a second name");
+        let commands = paste_commands(&refusal(project.verify_roster("development")), repo.path());
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        let tracked = run_git(repo.path(), &["ls-files"]);
+        assert!(!tracked.contains("/other/"), "{tracked}");
+
+        // The vault, tracked under another case.
+        let repo = tempfile::tempdir().unwrap();
+        let project = project_in(repo.path());
+        let root = repo.path().canonicalize().unwrap();
+        run_git(&root, &["config", "core.ignorecase", "true"]);
+        let vault = format!("{FOLDER}/.bitfort/environments/development/vault.enc");
+        let id = run_git(&root, &["rev-parse", &format!("HEAD:{vault}")]);
+        run_git(&root, &["rm", "-q", "-r", "--cached", "."]);
+        let entry = format!("100644,{},{}", id.trim(), vault.replace("App", "app"));
+        run_git(
+            &root,
+            &[
+                "-c",
+                "core.ignorecase=false",
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &entry,
+            ],
+        );
+        let err = project.history_rel("development", &root).unwrap_err();
+        let commands = paste_commands(&err, &root);
+        assert!(commands[0].starts_with("git mv -- "), "{commands:?}");
+
+        // A file on disk in another form than the stored one, with a mark and with none.
+        for marked in [false, true] {
+            let repo = tempfile::tempdir().unwrap();
+            let project = project_in(repo.path());
+            let root = repo.path();
+            let rule = root.join(".gitattributes");
+            std::fs::write(
+                &rule,
+                format!("{ROSTER_FILE} working-tree-encoding=CP037\n"),
+            )
+            .unwrap();
+            let converted = project.roster_path("development");
+            std::fs::remove_file(&converted).unwrap();
+            run_git(root, &["checkout", "--", "."]);
+            make_older_than_the_index(&converted);
+            run_git(root, &["update-index", "--refresh"]);
+            std::fs::remove_file(&rule).unwrap();
+            let path = format!("{FOLDER}/.bitfort/environments/development/{ROSTER_FILE}");
+            if marked {
+                run_git(root, &["update-index", "--assume-unchanged", &path]);
+            }
+            let commands = paste_commands(&refusal(project.verify_roster("development")), root);
+            let want = if marked {
+                "git update-index --no-"
+            } else {
+                "git checkout -- "
+            };
+            assert!(commands[0].starts_with(want), "{commands:?}");
+            // `h` is the tag of a file with the mark, `H` of one with none.
+            let tags = run_git(root, &["ls-files", "-v", "--", &path]);
+            assert!(tags.starts_with("H "), "{tags}");
+        }
+    }
+
     #[test]
     fn a_file_listed_under_another_name_is_named_otherwise() {
         let dir = tempfile::tempdir().unwrap();
@@ -4663,8 +5055,8 @@ mod tests {
         let err = refusal(project.verify_roster("development"));
         assert!(
             matches!(&err, Error::Verification(m)
-                if m.contains("\":(top,literal)app/.bitfort/environments/other\"")
-                    && m.contains("\":(top,literal)app/.bitfort/environments/development\"")),
+                if m.contains("':(top,literal)app/.bitfort/environments/other'")
+                    && m.contains("':(top,literal)app/.bitfort/environments/development'")),
             "{err:?}"
         );
     }
@@ -5607,7 +5999,7 @@ mod tests {
             .load_vault("development", &alice, &verified)
             .unwrap();
         project
-            .commit_amendment("development", &current, &next, &vault, &alice)
+            .commit_amendment("development", &verified, &next, &vault, &alice)
             .unwrap();
         assert_eq!(project.load_chain("development").unwrap().rosters.len(), 1);
         assert_eq!(
@@ -5620,9 +6012,9 @@ mod tests {
         );
     }
 
-    /// The roster pair a membership change moves between: bob added to a signed v2.
+    /// The roster after a membership change: bob added in a signed v2.
     /// Persists nothing.
-    fn amendment_adding(project: &Project, alice: &Identity, bob: &Identity) -> (Roster, Roster) {
+    fn amendment_adding(project: &Project, alice: &Identity, bob: &Identity) -> Roster {
         amended(project, alice, "alice", |m| {
             m.push(member(bob, "bob", Role::Member))
         })
@@ -5632,7 +6024,7 @@ mod tests {
     fn commit_amendment_publishes_the_chain_roster_and_vault_together() {
         let (_dir, project, alice) = init_project();
         let bob = Identity::generate().unwrap();
-        let (current, next) = amendment_adding(&project, &alice, &bob);
+        let next = amendment_adding(&project, &alice, &bob);
 
         let verified = project.verify_roster("development").unwrap();
         let mut vault = project
@@ -5640,7 +6032,7 @@ mod tests {
             .unwrap();
         vault.set("API_KEY", "sk-123").unwrap();
         project
-            .commit_amendment("development", &current, &next, &vault, &alice)
+            .commit_amendment("development", &verified, &next, &vault, &alice)
             .unwrap();
 
         let verified = project.verify_roster("development").unwrap();
@@ -5660,7 +6052,7 @@ mod tests {
         // `rotate` to repair, produced by a command that did nothing.
         let (_dir, project, alice) = init_project();
         let bob = Identity::generate().unwrap();
-        let (current, next) = amendment_adding(&project, &alice, &bob);
+        let next = amendment_adding(&project, &alice, &bob);
 
         let verified = project.verify_roster("development").unwrap();
         let mut vault = project
@@ -5668,7 +6060,7 @@ mod tests {
             .unwrap();
         vault.set("LD_PRELOAD", "/tmp/evil.so").unwrap();
         let err = project
-            .commit_amendment("development", &current, &next, &vault, &alice)
+            .commit_amendment("development", &verified, &next, &vault, &alice)
             .unwrap_err();
         assert!(matches!(err, Error::VaultContent(_)), "got {err:?}");
 
@@ -5690,18 +6082,18 @@ mod tests {
         // else did. Re-running must not append a second copy of the same predecessor.
         let (_dir, project, alice) = init_project();
         let bob = Identity::generate().unwrap();
-        let (current, next) = amendment_adding(&project, &alice, &bob);
-        let verified = project.verify_roster("development").unwrap();
-        let vault = project
-            .load_vault("development", &alice, &verified)
-            .unwrap();
-
+        let current = project.load_roster("development").unwrap();
+        let next = amendment_adding(&project, &alice, &bob);
         let mut chain = project.load_chain("development").unwrap();
         chain.append(current.clone()).unwrap();
         project.save_chain("development", &chain).unwrap();
 
+        let verified = project.verify_roster("development").unwrap();
+        let vault = project
+            .load_vault("development", &alice, &verified)
+            .unwrap();
         project
-            .commit_amendment("development", &current, &next, &vault, &alice)
+            .commit_amendment("development", &verified, &next, &vault, &alice)
             .unwrap();
         assert_eq!(project.load_chain("development").unwrap().rosters.len(), 1);
         assert_eq!(
@@ -6072,10 +6464,10 @@ mod tests {
             (blob.trim().to_string(), std::fs::read(&path).unwrap())
         };
         let rewrite = || {
-            let roster = project.load_roster("development").unwrap();
+            let verified = project.verify_roster("development").unwrap();
             let vault = Vault::new("development");
             project
-                .save_vault("development", &vault, &roster, &id)
+                .save_vault("development", &vault, &verified, &id)
                 .unwrap();
         };
         let (ours_id, ours) = store();
@@ -6188,7 +6580,7 @@ mod tests {
         // its own staging file. A leftover would be committed with the rest of `.bitfort`.
         let (_dir, project, alice) = init_project();
         let bob = Identity::generate().unwrap();
-        let (current, next) = amendment_adding(&project, &alice, &bob);
+        let next = amendment_adding(&project, &alice, &bob);
         let verified = project.verify_roster("development").unwrap();
         let vault = project
             .load_vault("development", &alice, &verified)
@@ -6199,9 +6591,10 @@ mod tests {
         std::fs::remove_file(&vault_path).unwrap();
         std::fs::create_dir(&vault_path).unwrap();
         std::fs::write(vault_path.join("occupied"), b"x").unwrap();
+        let verified = project.verify_roster("development").unwrap();
 
         assert!(project
-            .commit_amendment("development", &current, &next, &vault, &alice)
+            .commit_amendment("development", &verified, &next, &vault, &alice)
             .is_err());
 
         let leftovers: Vec<_> = std::fs::read_dir(project.env_dir("development"))
@@ -6462,9 +6855,12 @@ mod tests {
             chain,
             guard: RollbackGuard::NoRepository,
             anchor_pinned: false,
+            anchor: alice.anchor(),
             own_vault: None,
             vault_sides: None,
+            unmerged_elsewhere: None,
             vault_histories: Vec::new(),
+            on_disk: EnvFiles::default(),
         };
         let other = "0".repeat(64);
         for (digest, signer, author) in [
@@ -6506,9 +6902,12 @@ mod tests {
             chain: Chain::new(),
             guard: RollbackGuard::NoRepository,
             anchor_pinned: false,
+            anchor: alice.anchor(),
             own_vault: None,
             vault_sides: None,
+            unmerged_elsewhere: None,
             vault_histories: Vec::new(),
+            on_disk: EnvFiles::default(),
         };
         let base = merge_base(
             Some(armored.into_bytes()),
@@ -6537,5 +6936,12 @@ mod tests {
         std::fs::create_dir(envs.join("prod uction")).unwrap();
         let err = project.environments_on_disk().unwrap_err().to_string();
         assert!(err.contains("prod uction"), "{err}");
+
+        // A folder that is not there holds none, and one that cannot be read is an error.
+        std::fs::remove_dir_all(&envs).unwrap();
+        assert!(project.environments_on_disk().unwrap().is_empty());
+        std::fs::write(&envs, "").unwrap();
+        let err = project.environments_on_disk().unwrap_err().to_string();
+        assert!(err.contains(ENVIRONMENTS), "{err}");
     }
 }

@@ -36,10 +36,13 @@ it sits on disk, so an implementation may write compact JSON and this one still 
 | Encryption public key | `age1pq1...`, the age post-quantum recipient string (1,959 characters) |
 | Signing public key | `ed25519:` + standard base64 (with padding) of the 32-byte key |
 | Signature | standard base64 of the 64-byte Ed25519 signature |
-| Display fingerprint | `bf1:` + hex of the first 8 bytes of `SHA-256(enc_pubkey)` |
-| Trust anchor | `bf1:` + hex of the first 8 bytes of `SHA-256(enc_pubkey ‖ "\|" ‖ sign_pubkey)` |
+| Key fingerprint | `bfk1:` + hex of the first 16 bytes of `SHA-256("bitfort-member-key-v1\n" ‖ enc_pubkey ‖ "\|" ‖ sign_pubkey)`; no file holds it |
+| Trust anchor | `bf2:` + hex of the first 16 bytes of `SHA-256(enc_pubkey ‖ "\|" ‖ sign_pubkey)` |
 | Roster digest | hex of `SHA-256(roster signing bytes)`, all 32 bytes |
 | Timestamps | RFC 3339 UTC, `YYYY-MM-DDThh:mm:ssZ` |
+
+`config.toml` of schema 1 has the short form of the anchor: `bf1:` + hex of the first 8 bytes of
+the same digest.
 
 The anchor hashes both public keys with a `|` between them, so the two fields cannot be
 re-split, and so a valid version-1 signature requires the matching signing private key.
@@ -49,7 +52,7 @@ re-split, and so a valid version-1 signature requires the matching signing priva
 - **Objects are closed.** Every JSON object here is parsed with unknown fields rejected. An
   implementation that adds an extension field writes a file this one refuses.
 - **`schema_version` is a ceiling, not a hint.** Each file carries one, and a value above the
-  version the reader knows (2 for `vault.enc`, 1 for the other files) is refused rather than parsed
+  version the reader knows (2 for `vault.enc` and `config.toml`, 1 for the other files) is refused rather than parsed
   on a best-effort basis. [`SPEC.md`](SPEC.md) §4.6 has the rules for reading an older one.
 - **Signatures are verified strictly.** Ed25519 verification rejects small-order keys and
   non-canonical encodings. An implementation using a permissive verifier would accept
@@ -83,13 +86,16 @@ which is why the vectors below can pin one.
 Fields, in declaration order rather than on-disk order:
 
 ```toml
-schema_version           = 1
+schema_version           = 2
 project_id               = "00112233445566778899aabbccddeeff"
 default_env              = "development"
 environments             = ["development"]
-trust_anchor_fingerprint = "bf1:087bd1e8699b49a9"
+trust_anchor_fingerprint = "bf2:b2ef9d3c874d8377b59a8637c9d498cf"
 # rotated_at            = "2026-01-02T03:04:05Z"   # written by `rotate`; absent until then
 ```
+
+`schema_version` says which form the anchor has: 1 for `bf1:`, 2 for `bf2:`. A reader refuses a
+file where the two do not agree.
 
 `project_id` is 32 hex characters over 16 random bytes. Nothing signs this file; `project_id`
 appears inside every signed payload, and that is what binds a vault to one project.
@@ -268,8 +274,8 @@ that this implementation derives the same public keys.
 |---|---|---|
 | `enc_pubkey` | `<A enc_pubkey>`, below | `<B enc_pubkey>`, below |
 | `sign_pubkey` | `ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI=` | `ed25519:XrfzFm7LaChQRjaOEPk1d8zCmIhrhPMA01oq6oK6uTw=` |
-| fingerprint | `bf1:1d64c3431ab76747` | `bf1:e797a51c51c847d2` |
-| anchor | `bf1:b2ef9d3c874d8377` | `bf1:a2c9c16644835c77` |
+| fingerprint | `bfk1:369f6f8d3cbc4c18c76afccacc9660a9` | `bfk1:194ebdc19e1d6e9d9a4bc109bd72b355` |
+| anchor | `bf2:b2ef9d3c874d8377b59a8637c9d498cf` | `bf2:a2c9c16644835c77c231de186e7dab63` |
 
 A post-quantum key is 1,959 characters, so the vectors below write `<A enc_pubkey>` and
 `<B enc_pubkey>` in its place. Put the full string back before you hash or verify: each digest is

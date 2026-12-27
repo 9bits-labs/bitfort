@@ -4,6 +4,59 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## 0.5.0 - 2026-12-27
+
+- **Every member of a team and every CI job must upgrade together, and the trust anchor changes.**
+  It has 128 bits instead of 64: `bf2:` and 32 hex digits, or 12 words. This version reads a project
+  with the 64-bit anchor. `bitfort rotate` and `bitfort env add` save the 128-bit one and print it,
+  and 0.4.0 and older then cannot open the project. Publish the new anchor and set `BITFORT_ANCHOR`
+  to it in CI: a pin with the old anchor is refused after the change, and a pin with the new one
+  works before it too. Once the Git history holds the 128-bit anchor, a `config.toml` with the
+  64-bit one is refused. With 64 bits, someone who could push and found a key pair with the same
+  anchor, in about 2^64 attempts, could replace the whole `.bitfort` folder and pass the check of the
+  anchor and of the pin.
+- The key fingerprint that `keygen` and `member list` print, also with `--json`, covers both public
+  keys of a member and has 128 bits: `bfk1:` and 32 hex digits. The old one covered only the encryption
+  key, so a person who compared it did not see that the signing key in an invite was replaced. On a
+  terminal, `keygen` calls it `fingerprint` instead of `enc key`. No file holds it, and no command
+  checks it. A script that compares the old value must change.
+- A command that writes a vault refuses when the files of the environment changed after it read them,
+  and writes nothing. While `set KEY` waited for a value, or `resolve` for an answer, another terminal
+  could change the vault. The waiting command then wrote what it had read before: a secret set in that
+  time was lost with no message, and after a `member rm` the vault was encrypted to the removed member
+  again. Run the refused command again. `rotate` and `env add` no longer drop an environment that
+  another command added to `config.toml` while they ran.
+- When one branch moved the project folder and the other changed the vault, Git can stop the merge at
+  the old path and leave the vault of the first branch at the new one. `get` and `run` then gave the
+  values from before the other branch changed them, and `resolve` found nothing to do. Every command
+  that opens the vault now refuses until the conflict is settled, and prints the steps.
+- While a merge is open, every command that reads the roster refuses when the `MERGE_HEAD` file of Git
+  is damaged and names no commit. The other side of the merge was not read before, so a roster that it
+  replaced was accepted. The same applies when the Git directory cannot be read.
+- A commit with copies of the project in very many folders no longer stops every command. From about
+  13,000 folders on macOS and 26,000 on Linux, reading the history failed with "git did not run", also
+  after a later commit removed them.
+- A command with no `--env` prints a warning when `default_env` in `config.toml` changed since your
+  last command in the same clone. The file is not signed, so someone who can push could send your
+  `bitfort run` to another environment that you are a member of, with no message.
+- `list --all` and `env list` also show an environment that has files on disk and is not in
+  `config.toml`, and mark it. They left it out with no message. In the JSON output, `list --all` has a
+  new field `unlisted`, and each environment of `env list` has a new field `listed`. `env add` now
+  verifies such an environment too before it writes.
+- A signal that ends `bitfort` while a hidden prompt waits, such as `kill`, puts the terminal back
+  first. The terminal kept its echo off, so it did not show what was typed next.
+- The command that `member rm` and `member add --agent` print to remove a member works for a name
+  with spaces, with characters that the shell acts on, or with `-` at its start.
+- A command that a message prints names the environment that the message is about, with `--env`, and the
+  project with `--dir` where the current folder does not find it. `bitfort --env production get` could
+  tell you to run `bitfort rotate`, which signed the vault of the default environment, and `run` could
+  tell you to run `bitfort unset` there.
+- A `git` command that a message prints acts on the named path only. A folder name with characters
+  that the shell or Git acts on could make a pasted command run something else or change a file of
+  another project in the repository. This is so in 0.4.0 and older: read such a command before you
+  paste it there. For a name with a backslash or an invisible character, a printed command, also a
+  `bitfort` one, now shows a placeholder such as `<PATH>`.
+
 ## 0.4.0 - 2026-12-26
 
 - **Every member of a team and every CI job must upgrade to 0.4.0 together.** The format of

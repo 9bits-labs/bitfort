@@ -100,6 +100,22 @@ export BITFORT_ANCHOR=<trust anchor>/<project id>
 someone replaced the folder, or the pin is for another project or out of date. `BITFORT_ANCHOR is
 set but empty` in CI usually means that the variable the workflow reads does not exist.
 
+## The anchor has the short form
+
+`config.toml has the short form of the trust anchor` means that the file holds the 64-bit anchor of
+bitfort 0.4 or older, and the Git history holds the 128-bit one. Someone put an older `config.toml`
+back, or a merge kept the older side. Take the lines `schema_version` and
+`trust_anchor_fingerprint` from the commit that the message names:
+
+```bash
+git show <commit>:.bitfort/config.toml
+```
+
+`BITFORT_ANCHOR pins ..., the short form of a trust anchor` means that the project has the 128-bit
+anchor, and the pin is the 64-bit one. Get the new anchor from a maintainer, outside the repository,
+and set the pin to it. Do not copy it from the checkout that the pin has to check. See
+[Upgrade from 0.4 to 0.5](/docs/ci#upgrade-from-04-to-05).
+
 ## The vault is refused after a member change
 
 A message about a vault written for an earlier roster version means a roster change was written but
@@ -270,7 +286,8 @@ Rename it with letters, digits and underscores, not starting with a digit.
 `NODE_OPTIONS`, `PYTHONPATH`, `PERL5LIB`, `LD_*`, `DYLD_*`, `GIT_*` and `BITFORT_*`.
 
 `bitfort list` and `bitfort status` still show such a name if a vault already holds one, so you
-can find it. Then remove it:
+can find it. Then remove it with the command that the message prints. It has `--env` when the variable
+is not in the default environment:
 
 ```bash
 bitfort unset NODE_OPTIONS
@@ -301,6 +318,13 @@ A prompt appears only when both standard input and standard output are terminals
 a pipe, the piped bytes would answer every question in turn. Pass `-y` on `unset`, `member rm`
 and an overwriting `set` when you run them from a script.
 
+## The files of an environment changed while a command ran
+
+A command that writes a vault reads it first. If another command, or Git, changes the files of that
+environment before the write, `bitfort` refuses and writes nothing. This occurs when a command waits
+for your answer in one terminal and you run another command in a second one. Run the refused command
+again. It then reads the changed files.
+
 ## Ctrl-C reaches the child twice
 
 On Unix `run` puts the child in its own process group and hands it the terminal, so a terminal
@@ -323,6 +347,25 @@ If `resolve` says that a side was written for an older roster, do not settle it 
 
 If the message says that the vault has an open merge and the file holds only one side of it, Git
 left no conflict markers. The repair is the same command.
+
+## A merge stopped on the vault in the old folder
+
+One branch moved the folder that holds `.bitfort`, and the other branch changed the vault. Git then
+stops on the vault at the old path. The vault in the new folder does not hold the changes that were
+made at the old path, so each command that opens it refuses. To keep the changes of both branches:
+
+1. Stop the merge with `git merge --abort`, or a rebase with `git rebase --abort`.
+2. Check out the branch that did not move the folder, move it in the same way with `git mv`, and
+   commit. This can be your own branch.
+3. Check out your branch and run `git merge`, also when you began with a rebase: a rebase can stop
+   at the old path again. Git now stops on the vault in the new folder.
+4. Run `bitfort resolve`, then `git add` on the vault, and commit.
+5. Run `bitfort list`. Git has no common version of the vault here, so a secret that one branch
+   removed can be back. Remove it again with `bitfort unset`.
+
+To keep only the vault in the new folder, run the `git rm` command that the message prints. The
+values that were changed at the old path are then lost, also when they are your own, so set them again
+with `bitfort set`.
 
 ## A Git attributes rule stops the merge
 

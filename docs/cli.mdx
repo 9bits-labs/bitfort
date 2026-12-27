@@ -31,7 +31,7 @@ You can use these with every command.
 
 | Flag | Meaning |
 |---|---|
-| `--env <ENV>` | The environment to act on. The default is `default_env` in `config.toml`. |
+| `--env <ENV>` | The environment to act on. The default is `default_env` in `config.toml`. When that name changed since your last command in this clone, a command with no `--env` prints a warning. Each Git worktree has its own last name. |
 | `--dir <DIR>` | Look for `.bitfort/` from this directory instead of the current one. |
 | `--json` | Print JSON instead of text. `status`, `list`, `verify`, `anchor`, `member list`, `env list`, `identity new`, `member add --agent` and `scan` support it. Other commands still print text. With `--json`, no command asks a question: a confirmation needs `--yes`, and `init` uses its defaults. `export`, `identity new` and `member add --agent` still refuse to print to a terminal. Errors go to standard error as `{"error": .., "try": ..}`, except argument errors. |
 | `-y`, `--yes` | Skip the confirmation in `unset`, in `member rm`, in a `set` that replaces a value, and on the key file that `import --from dotenvx` decrypts with. With no terminal to answer, these commands need this flag. |
@@ -74,6 +74,10 @@ Create your identity if you do not have one, and print your invite. Send the inv
 maintainer. If you already have an identity, `keygen` keeps it and prints its invite again.
 
 `--name <NAME>` puts a display name in the invite, which the maintainer can change.
+
+`keygen` also prints your key fingerprint: `bfk1:` and 32 hex digits that stand for both of your
+public keys. A maintainer who added you can compare it with the one that `member list` prints for you.
+A different one means that the invite changed on its way.
 
 An invite has about 2,750 characters. `--invite` prints the invite and nothing else on standard
 output, so you can send it through a pipe and copy all of it:
@@ -189,15 +193,16 @@ Remove a secret and re-encrypt the vault. `unset` asks you to confirm first.
 Print the key of each secret in the vault. `list` never prints a value.
 
 `--all` shows every environment and which keys each one holds, so you can find a key that is
-missing from one of them. An environment that you are not a member of shows as locked. In a pipe,
+missing from one of them. An environment that you are not a member of shows as locked. An
+environment that has files on disk and is not in `config.toml` shows too, with a message. In a pipe,
 each line holds a key and the environments that have it:
 
 ```
 API_KEY  development,production
 ```
 
-With `--json`, `list --all` prints `environments`, `locked`, `no_files` (listed in `config.toml`
-with no files) and `keys` (each with `key` and `environments`).
+With `--json`, `list --all` prints `environments`, `unlisted` (on disk and not in `config.toml`),
+`locked`, `no_files` (listed in `config.toml` with no files) and `keys` (each with `key` and `environments`).
 
 ### `bitfort import <PATH>`
 
@@ -394,10 +399,15 @@ someone replaced the file, or the file is older than your membership, and `verif
 
 ### `bitfort anchor`
 
-Print the trust anchor as hex and as six words. Publish it outside the repository, so a new
-member can compare it with what `verify` prints.
+Print the trust anchor as hex and as 12 words, in two rows of six. Publish it outside the
+repository, so a new member can compare it with what `verify` prints. The words are not secret, and
+they are not a wallet seed phrase.
 
 `--share` prints a short text block to paste into a README or a message.
+
+A project that bitfort 0.4 or older started has an anchor of 64 bits: `bf1:` and 16 hex digits, or
+six words. `bitfort rotate` and `bitfort env add` replace it with the 128-bit one, which starts with
+`bf2:`, and print it. See [Upgrade from 0.4 to 0.5](/docs/ci#upgrade-from-04-to-05).
 
 #### Pin the trust anchor
 
@@ -407,16 +417,19 @@ prints whether the pin is set, and `verify --json` has it as `anchor_pinned`. `-
 need a pin.
 
 ```bash
-export BITFORT_ANCHOR=bf1:0123456789abcdef
+export BITFORT_ANCHOR=bf2:0123456789abcdef0123456789abcdef
 ```
 
 One identity has the same anchor in every project it starts. To pin one project, add `/` and the
-`project_id` from `config.toml`: `bf1:0123456789abcdef/0123456789abcdef0123456789abcdef`. Use this
-form when you can.
+`project_id` from `config.toml`:
+`bf2:0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdef`. Use this form when you can.
 
 The form with the project id also accepts a project that your team started again: when it matches the
 new project, the check against the first committed anchor accepts the change. A pin with the anchor
 alone does not accept it.
+
+A pin with a 64-bit anchor, `bf1:`, is refused once the project has the 128-bit one. A pin with the
+128-bit anchor works before that too.
 
 An empty value is an error, so a CI variable that does not exist cannot turn the check off. The
 value is not a secret, and `run` leaves it in the environment of the command. See
@@ -477,7 +490,9 @@ then store the new value with `bitfort set`.
 
 ### `bitfort member list`
 
-Print the members on the roster, after the roster verifies. If the roster does not verify,
+Print the members on the roster and the key fingerprint of each one, after the roster verifies. The
+fingerprint stands for both public keys of the member. It is not the trust anchor, also for the member
+who ran `init`. If the roster does not verify,
 `member list` stops with an error and lists nobody. Anyone can edit `keys.json` without a key,
 and only the signatures show who wrote it.
 
@@ -498,16 +513,23 @@ in the format of 0.4, which 0.3 cannot open, so upgrade every member and every C
 the history holds the new format, every command refuses a vault in the old one, `rotate` too. When
 only members who have left wrote the new format, `rotate` signs the vault and prints a warning.
 
+In a project with a 64-bit trust anchor, from bitfort 0.4 or older, `rotate` also saves the 128-bit
+one in `config.toml` and prints it. Publish it, and set `BITFORT_ANCHOR` to it in CI. See
+[Upgrade from 0.4 to 0.5](/docs/ci#upgrade-from-04-to-05).
+
 ## Environments
 
 ### `bitfort env add <NAME>`
 
 Create an environment with its own roster and vault, under the same trust anchor as the other
-environments. Only the trust-anchor holder, the identity that ran `init`, can create one.
+environments. Only the trust-anchor holder, the identity that ran `init`, can create one. In a
+project with a 64-bit trust anchor, `env add` saves the 128-bit one, as `rotate` does.
 
 ### `bitfort env list`
 
-List every environment, with its number of members and whether its roster verifies.
+List every environment, with its number of members and whether its roster verifies. An environment
+that has files on disk and is not in `config.toml` is marked. In the `--json` output, its `listed` is
+`false`.
 
 ## Merges
 

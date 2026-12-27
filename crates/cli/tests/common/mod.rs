@@ -463,8 +463,10 @@ pub fn spawn_on_controlling_terminal(mut cmd: std::process::Command) -> (Child, 
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            // A test run that a script starts with `&` ignores SIGINT, and so would `cmd`.
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            // A test run that a script starts with `&` ignores these two, and so would `cmd`.
+            for signal in [libc::SIGINT, libc::SIGQUIT] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
             Ok(())
         });
     }
@@ -578,3 +580,31 @@ pub const NOT_INSTALL_PINS: &str = "TAG=\"$1\"\n\
                                     TAG:v9.9.9\n\
                                     set TAG=v9.9.9\n\
                                     TAGS=v9.9.9\n";
+
+/// The 64-bit form of `anchor`, as bitfort 0.4 and older wrote it.
+pub fn short_form(anchor: &str) -> String {
+    format!("bf1:{}", &anchor["bf2:".len()..][..16])
+}
+
+/// `anchor` with other digits after its first 64 bits, which are those that the older form holds.
+pub fn same_64_bits(anchor: &str) -> String {
+    format!("{}{}", &anchor[.."bf2:".len() + 16], "0".repeat(16))
+}
+
+/// Run the command in backticks that `message` prints and that holds `part`, as a person pastes it
+/// in `dir`. Returns what it printed.
+pub fn run_printed(message: &str, part: &str, dir: &Path) -> String {
+    let printed = message
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .find(|command| command.starts_with("git") && command.contains(part))
+        .unwrap_or_else(|| panic!("no command with {part} in: {message}"));
+    let out = std::process::Command::new("sh")
+        .args(["-c", printed])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{printed}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}

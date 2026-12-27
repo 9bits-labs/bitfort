@@ -4,8 +4,9 @@ source: crates/cli/tests/snapshots.rs
 $ bitfort anchor
 --- stdout
 Trust anchor
-    anchor      bf1:b2ef9d3c874d8377
-    words       real language execute attend subway romance
+    anchor      bf2:b2ef9d3c874d8377b59a8637c9d498cf
+    words       real language execute attend subway rookie
+                stool express daughter exchange change own
 
 > publish this out-of-band (README/Slack) so teammates verify it on a fresh clone
 --- stderr

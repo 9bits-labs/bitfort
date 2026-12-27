@@ -26,7 +26,9 @@ pub mod wordlist;
 pub use chain::Chain;
 pub use config::Config;
 pub use error::{Error, Result};
-pub use identity::{anchor_of, fingerprint_of, DecryptionKey, Identity};
+pub use identity::{
+    anchor_of, anchors_agree, fingerprint_of, is_full_anchor, DecryptionKey, Identity,
+};
 pub use invite::Invite;
 pub use project::Project;
 pub use roster::{Member, Role, Roster, Signature};

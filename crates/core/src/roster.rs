@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
-use crate::identity::{anchor_of, Identity, B64, SIGN_PUBKEY_PREFIX};
+use crate::identity::{
+    anchor_of, anchors_agree, fingerprint_of, short_anchor, Identity, B64, SIGN_PUBKEY_PREFIX,
+};
 
 /// Current `keys.json` schema (mirrors `config`/`vault`; checked on every load).
 pub const SCHEMA_VERSION: u32 = 1;
@@ -37,6 +39,18 @@ pub struct Member {
     pub role: Role,
     pub added_by: String,
     pub added_at: String,
+}
+
+impl Member {
+    /// The trust anchor that this member's keys give ([`anchor_of`]).
+    pub(crate) fn anchor(&self) -> String {
+        anchor_of(&self.enc_pubkey, &self.sign_pubkey)
+    }
+
+    /// The key fingerprint, for display ([`fingerprint_of`]).
+    pub fn fingerprint(&self) -> String {
+        fingerprint_of(&self.enc_pubkey, &self.sign_pubkey)
+    }
 }
 
 /// The longest display name a member may carry. A name is a label inside a signed payload,
@@ -323,11 +337,23 @@ impl Roster {
             .any(|s| keys.contains(&s.sign_pubkey) && s.verifies(&bytes)))
     }
 
+    /// The 128-bit anchors that this roster verifies against as a version 1 and whose short form is
+    /// `short`. None for a later version.
+    pub(crate) fn signed_anchors(&self, short: &str) -> Vec<String> {
+        self.maintainers()
+            .map(Member::anchor)
+            .filter(|anchor| {
+                short_anchor(anchor) == short && self.verify(None, anchor, 0, &self.env).is_ok()
+            })
+            .collect()
+    }
+
     /// Verify this roster.
     ///
     /// - `previous`: the immediately-preceding valid roster (`None` when verifying
     ///   version 1). Must be exactly `roster_version - 1`.
-    /// - `anchor_fingerprint`: the pinned trust anchor (docs/SPEC.md §5.1).
+    /// - `anchor_fingerprint`: the pinned trust anchor (docs/SPEC.md §5.1), of which the short
+    ///   form is compared on its 64 bits.
     /// - `highest_known_version`: the anti-rollback ceiling, the greatest `roster_version`
     ///   committed for this environment (0 if unknown); a lower current version is a rejected
     ///   downgrade.
@@ -393,7 +419,7 @@ impl Roster {
             }
             let anchored: HashSet<&str> = self
                 .maintainers()
-                .filter(|m| anchor_of(&m.enc_pubkey, &m.sign_pubkey) == anchor_fingerprint)
+                .filter(|m| anchors_agree(&m.anchor(), anchor_fingerprint))
                 .map(|m| m.sign_pubkey.as_str())
                 .collect();
             if anchored.is_empty() {
@@ -627,6 +653,29 @@ mod tests {
         );
         r.sign(alice, "alice").unwrap();
         (r, alice.anchor())
+    }
+
+    #[test]
+    fn signed_anchors_are_those_of_the_maintainers_who_signed_version_1() {
+        let [alice, bob] = std::array::from_fn(|_| Identity::generate().unwrap());
+        let mut roster = Roster::new_v1(
+            "proj-1",
+            "development",
+            vec![
+                member(&alice, "alice", Role::Maintainer),
+                member(&bob, "bob", Role::Maintainer),
+            ],
+        );
+        roster.sign(&alice, "alice").unwrap();
+        let short = |id: &Identity| short_anchor(&id.anchor());
+        assert_eq!(roster.signed_anchors(&short(&alice)), [alice.anchor()]);
+        // bob did not sign, and nobody has the third one.
+        for other in [&short(&bob), "bf1:0000000000000000"] {
+            assert!(roster.signed_anchors(other).is_empty(), "{other}");
+        }
+        let mut later = roster.amend().unwrap();
+        later.sign(&alice, "alice").unwrap();
+        assert!(later.signed_anchors(&short(&alice)).is_empty());
     }
 
     #[test]

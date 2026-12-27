@@ -3730,7 +3730,7 @@ impl VaultState {
                 bitfort("rotate")
             )),
             Self::Conflicted { moved: true, .. } => Some(format!(
-                "a merge stopped on the vault in the folder that the project had before it moved - undo the merge, move the folder on the other branch too, then merge again and run `{}`",
+                "a merge stopped on the vault in the folder that the project had before it moved - undo the merge, move the folder in the same way on the branch that did not move it, then merge again and run `{}`",
                 bitfort("resolve")
             )),
             Self::Conflicted { .. } => Some(format!(
@@ -4195,9 +4195,9 @@ fn moved_in_merge(
     };
     Failure::hinted(
         format!(
-            "{err}.\nUndo the merge, move the folder on the other branch too and commit that, then \
-             merge again and run `{}`. To give up the changes of the other branch, run \
-             `git rm` on the path above instead.",
+            "{err}.\nUndo the merge, move the folder in the same way on the branch that did not move it \
+             and commit that, then merge again and run `{}`. To keep only the vault in the new \
+             folder, run `git rm` on the path above instead: the changes made there are then lost.",
             suggested(project, env, "resolve")
         ),
         undo,

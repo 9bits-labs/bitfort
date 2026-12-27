@@ -2062,6 +2062,19 @@ fn a_gitattributes_rule_that_converts_the_signed_files_is_refused() {
 /// found nothing to resolve.
 #[test]
 fn a_merge_that_stopped_on_the_vault_in_the_old_folder_is_refused() {
+    a_merge_stops_in_the_old_folder("moved", "main", "--theirs");
+}
+
+/// Regression: the message told the person to move the folder on the branch that had moved it, and
+/// said that `git rm` gives up the changes of the other branch, which were their own.
+#[test]
+fn a_merge_of_a_branch_that_moved_the_folder_names_the_right_way_out() {
+    a_merge_stops_in_the_old_folder("main", "moved", "--ours");
+}
+
+/// Merge `other` into `current`, where `moved` moved the folder and `main` rotated `K`, which is on
+/// the side `rotated`.
+fn a_merge_stops_in_the_old_folder(current: &str, other: &str, rotated: &str) {
     let f = init_git_project();
     let dir = f.dir.path();
     let set = |at: &std::path::Path, secret: &str| {
@@ -2086,8 +2099,8 @@ fn a_merge_that_stopped_on_the_vault_in_the_old_folder_is_refused() {
     set(dir, "K=rotated");
     git_commit_all(dir, "rotate K");
 
-    git(dir, &["checkout", "-q", "moved"]);
-    assert!(!git_try(dir, &["merge", "main"]));
+    git(dir, &["checkout", "-q", current]);
+    assert!(!git_try(dir, &["merge", other]));
     for args in [&["get", "K"][..], &["set", "NEW=v"], &["resolve"]] {
         bf(&sub, &f.id)
             .args(args)
@@ -2096,7 +2109,13 @@ fn a_merge_that_stopped_on_the_vault_in_the_old_folder_is_refused() {
             .stdout("")
             .stderr(
                 predicate::str::contains("\".bitfort/environments/development/vault.enc\"")
-                    .and(predicate::str::contains("git merge --abort")),
+                    .and(predicate::str::contains("git merge --abort"))
+                    .and(predicate::str::contains(
+                        "on the branch that did not move it",
+                    ))
+                    .and(predicate::str::contains(
+                        "the changes made there are then lost",
+                    )),
             );
     }
     bf(&sub, &f.id)
@@ -2109,7 +2128,7 @@ fn a_merge_that_stopped_on_the_vault_in_the_old_folder_is_refused() {
         .arg("status")
         .assert()
         .stdout(predicate::str::contains(
-            "move the folder on the other branch too",
+            "on the branch that did not move it",
         ));
 
     // The way out that the message gives.
@@ -2117,10 +2136,10 @@ fn a_merge_that_stopped_on_the_vault_in_the_old_folder_is_refused() {
     git(dir, &["checkout", "-q", "main"]);
     move_folder();
     git_commit_all(dir, "move the project here too");
-    git(dir, &["checkout", "-q", "moved"]);
-    assert!(!git_try(dir, &["merge", "main"]));
+    git(dir, &["checkout", "-q", current]);
+    assert!(!git_try(dir, &["merge", other]));
     bf(&sub, &f.id)
-        .args(["resolve", "--theirs"])
+        .args(["resolve", rotated])
         .assert()
         .success();
     for (key, value) in [("K", "rotated\n"), ("OTHER", "v\n")] {

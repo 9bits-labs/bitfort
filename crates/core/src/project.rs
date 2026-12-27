@@ -139,7 +139,12 @@ pub struct Verified {
     /// then each that holds it as a submodule, each where its history is full. None where there
     /// is no such repository or it has no commits.
     pub(crate) vault_histories: Vec<VaultHistory>,
+    /// The environment's files as they were before the first of them was read.
+    on_disk: EnvFiles,
 }
+
+/// The SHA-256 of `chain.json`, `keys.json` and `vault.enc`, each `None` where it cannot be read.
+type EnvFiles = [Option<String>; 3];
 
 /// A repository whose history witnesses the vault's: the commit its HEAD named when the roster
 /// was verified, which the history is read from, and every path in it that the vault can have
@@ -1212,19 +1217,20 @@ impl Project {
 
     /// The chain with `superseded` recorded as a predecessor, or `None` when it is already
     /// the tail - which is what re-running an interrupted amendment finds.
-    fn amended_chain(&self, env: &str, superseded: &Roster) -> Result<Option<Chain>> {
-        let mut chain = self.load_chain(env)?;
+    fn amended_chain(superseded: &Verified) -> Result<Option<Chain>> {
+        let mut chain = superseded.chain.clone();
         let tail = chain.rosters.last().map(|r| r.digest()).transpose()?;
-        if tail == Some(superseded.digest()?) {
+        if tail == Some(superseded.roster.digest()?) {
             return Ok(None);
         }
-        chain.append(superseded.clone())?;
+        chain.append(superseded.roster.clone())?;
         Ok(Some(chain))
     }
 
     /// Persist a roster amendment together with the vault re-encrypted to it: `chain.json`,
     /// `keys.json` and `vault.enc` in one staged write. `vault` must have been decrypted
     /// against `superseded` and `identity` must be a member of `next`, which signs it.
+    /// Refused where the files changed since `superseded` was verified.
     ///
     /// All three files are written to staging paths and fsynced before any of them is
     /// published, so everything that can fail - the encryption, the serialization, a full
@@ -1249,7 +1255,7 @@ impl Project {
     pub fn commit_amendment(
         &self,
         env: &str,
-        superseded: &Roster,
+        superseded: &Verified,
         next: &Roster,
         vault: &Vault,
         identity: &Identity,
@@ -1258,7 +1264,7 @@ impl Project {
         let armored = vault_bytes(vault, next, identity)?;
 
         let mut staged = Vec::with_capacity(3);
-        if let Some(chain) = self.amended_chain(env, superseded)? {
+        if let Some(chain) = Self::amended_chain(superseded)? {
             staged.push(Staged::write(
                 &self.chain_path(env),
                 pretty_json(&chain)?.as_bytes(),
@@ -1278,6 +1284,8 @@ impl Project {
             next_seq(),
             true,
         )?);
+
+        self.refuse_a_changed_env(env, superseded)?;
 
         // The directory is fsynced whatever the loop does: a rename that already landed has to
         // be durable even if a later one fails, or a partial publish could move back toward the
@@ -1333,6 +1341,14 @@ impl Project {
         let path = self.config_path();
         let text = read_small_text(&path).map_err(|e| Error::file("read", &path, e))?;
         Config::from_toml(&text)
+    }
+
+    /// Apply `edit` to `config.toml` as it is now. A command that writes back the one it read at
+    /// its start drops what another command wrote in between, such as a new environment.
+    pub fn update_config(&self, edit: impl FnOnce(&mut Config) -> Result<()>) -> Result<()> {
+        let mut config = self.load_config()?;
+        edit(&mut config)?;
+        self.save_config(&config)
     }
 
     /// Write `config.toml` atomically, so a crash mid-write can't leave a truncated config
@@ -1787,10 +1803,10 @@ impl Project {
             .any(|side| git::without_crlf(side) == armored))
     }
 
-    /// Sign `vault` as `identity`, encrypt it to every recipient in `roster`, and write
-    /// `vault.enc`. The caller must have verified the roster first (see
-    /// [`Self::verify_roster`]), and `identity` must be one of its members. See
-    /// [`vault_bytes`] for the rule this refuses on the way out.
+    /// Sign `vault` as `identity`, encrypt it to every recipient in the `verified` roster, and
+    /// write `vault.enc`. `identity` must be one of its members. See [`vault_bytes`] for the rule
+    /// this refuses on the way out. Refused too where the environment's files changed since the
+    /// roster was verified.
     ///
     /// This writes the vault alone. A membership change writes it with the roster it was
     /// encrypted to, through [`Self::commit_amendment`].
@@ -1798,12 +1814,52 @@ impl Project {
         &self,
         env: &str,
         vault: &Vault,
-        roster: &Roster,
+        verified: &Verified,
         identity: &Identity,
     ) -> Result<()> {
         self.create_env_dir(env)?;
-        let armored = vault_bytes(vault, roster, identity)?;
+        let armored = vault_bytes(vault, &verified.roster, identity)?;
+        self.refuse_a_changed_env(env, verified)?;
         write_atomic(&self.vault_path(env), armored.as_bytes())
+    }
+
+    /// Write the files of a new environment: `roster`, its first one, and an empty vault that
+    /// `identity` signs. Refused where the environment has files by now.
+    pub fn create_environment(
+        &self,
+        env: &str,
+        roster: &Roster,
+        identity: &Identity,
+    ) -> Result<()> {
+        let armored = vault_bytes(&Vault::new(env), roster, identity)?;
+        if self.environment_exists(env) {
+            return Err(Error::ChangedOnDisk {
+                env: env.to_string(),
+            });
+        }
+        self.save_roster(env, roster)?;
+        write_atomic(&self.vault_path(env), armored.as_bytes())
+    }
+
+    fn env_files(&self, env: &str) -> EnvFiles {
+        [
+            self.chain_path(env),
+            self.roster_path(env),
+            self.vault_path(env),
+        ]
+        .map(|path| crate::history::digest_of(&path))
+    }
+
+    /// Refuse when the environment's files are not those that `verified` was read from. A command
+    /// that waits for an answer leaves time for another one to finish: its secret would be lost,
+    /// or, after a removal, the vault would be encrypted to the removed member again.
+    fn refuse_a_changed_env(&self, env: &str, verified: &Verified) -> Result<()> {
+        if self.env_files(env) == verified.on_disk {
+            return Ok(());
+        }
+        Err(Error::ChangedOnDisk {
+            env: env.to_string(),
+        })
     }
 
     /// The canonicalized git work-tree root containing this project, or `None` when it is not
@@ -2899,6 +2955,7 @@ impl Project {
             Some(entry.id.clone())
         };
         let vault_sides = side(2).zip(side(3)).map(<[String; 2]>::from);
+        let on_disk = self.env_files(env);
         let roster = self.load_roster(env)?;
         let chain = self.load_chain(env)?;
 
@@ -2947,6 +3004,7 @@ impl Project {
             own_vault,
             vault_sides,
             vault_histories,
+            on_disk,
         })
     }
 }
@@ -3307,9 +3365,8 @@ mod tests {
             vec![member(&id, "alice", Role::Maintainer)],
         );
         roster.sign(&id, "alice").unwrap();
-        project.save_roster("development", &roster).unwrap();
         project
-            .save_vault("development", &Vault::new("development"), &roster, &id)
+            .create_environment("development", &roster, &id)
             .unwrap();
         (project, id)
     }
@@ -3352,12 +3409,12 @@ mod tests {
         signer: &Identity,
         signer_name: &str,
         edit: impl FnOnce(&mut Vec<Member>),
-    ) -> (Roster, Roster) {
+    ) -> Roster {
         let current = project.load_roster("development").unwrap();
         let mut next = current.amend().unwrap();
         edit(&mut next.members);
         next.sign(signer, signer_name).unwrap();
-        (current, next)
+        next
     }
 
     /// Supersede the on-disk roster without touching the vault, which is what leaves the two
@@ -3369,7 +3426,8 @@ mod tests {
         signer_name: &str,
         edit: impl FnOnce(&mut Vec<Member>),
     ) -> Roster {
-        let (current, next) = amended(project, signer, signer_name, edit);
+        let current = project.load_roster("development").unwrap();
+        let next = amended(project, signer, signer_name, edit);
         let mut chain = project.load_chain("development").unwrap();
         chain.append(current).unwrap();
         project.save_chain("development", &chain).unwrap();
@@ -3386,13 +3444,13 @@ mod tests {
         signer_name: &str,
         edit: impl FnOnce(&mut Vec<Member>),
     ) -> Roster {
-        let (current, next) = amended(project, signer, signer_name, edit);
+        let next = amended(project, signer, signer_name, edit);
         let verified = project.verify_roster("development").unwrap();
         let vault = project
             .load_vault("development", signer, &verified)
             .unwrap();
         project
-            .commit_amendment("development", &current, &next, &vault, signer)
+            .commit_amendment("development", &verified, &next, &vault, signer)
             .unwrap();
         next
     }
@@ -3428,12 +3486,47 @@ mod tests {
         let mut vault = project.load_vault("development", &id, &verified).unwrap();
         vault.set("API_KEY", "sk-123").unwrap();
         project
-            .save_vault("development", &vault, &verified.roster, &id)
+            .save_vault("development", &vault, &verified, &id)
             .unwrap();
 
         let reloaded = project.load_vault("development", &id, &verified).unwrap();
         assert_eq!(reloaded.vars().get("API_KEY").unwrap(), "sk-123");
         assert_eq!(reloaded.provenance().unwrap().signer, "alice");
+    }
+
+    #[test]
+    fn a_write_is_refused_when_another_command_wrote_first() {
+        let (_dir, project, alice) = init_project();
+        let bob = Identity::generate().unwrap();
+        let read = || {
+            let verified = project.verify_roster("development").unwrap();
+            let vault = project
+                .load_vault("development", &alice, &verified)
+                .unwrap();
+            (verified, vault)
+        };
+        let set = |(verified, mut vault): (Verified, Vault), key| {
+            vault.set(key, "v").unwrap();
+            project.save_vault("development", &vault, &verified, &alice)
+        };
+        let add_bob = |(verified, vault): (Verified, Vault)| {
+            let next = amendment_adding(&project, &alice, &bob);
+            project.commit_amendment("development", &verified, &next, &vault, &alice)
+        };
+        let refused = |result| assert!(matches!(result, Err(Error::ChangedOnDisk { .. })));
+
+        let (before, also_before) = (read(), read());
+        set(read(), "FIRST").unwrap();
+        refused(set(before, "SECOND"));
+        refused(add_bob(also_before));
+
+        let before = read();
+        add_bob(read()).unwrap();
+        refused(set(before, "SECOND"));
+
+        let (verified, vault) = read();
+        assert_eq!(verified.roster.roster_version, 2);
+        assert_eq!(vault.vars().keys().collect::<Vec<_>>(), ["FIRST"]);
     }
 
     #[test]
@@ -3503,14 +3596,14 @@ mod tests {
         // included, since it has to read the vault to re-sign it.
         let (_dir, project, alice) = init_project();
         let bob = Identity::generate().unwrap();
-        let v2 = amend_roster(&project, &alice, "alice", |m| {
+        amend_roster(&project, &alice, "alice", |m| {
             m.push(member(&bob, "bob", Role::Member))
         });
         let verified = project.verify_roster("development").unwrap();
         let mut vault = project.load_vault("development", &bob, &verified).unwrap();
         vault.set("API_KEY", "bob-wrote-this").unwrap();
         project
-            .save_vault("development", &vault, &v2, &bob)
+            .save_vault("development", &vault, &verified, &bob)
             .unwrap();
 
         // The roster advances without the vault, which is exactly the crash state.
@@ -3525,7 +3618,7 @@ mod tests {
         // Re-signing it against the current roster is the repair, and bob is not a recipient
         // of the result.
         project
-            .save_vault("development", &stale, &verified.roster, &alice)
+            .save_vault("development", &stale, &verified, &alice)
             .unwrap();
         assert!(project.load_vault("development", &bob, &verified).is_err());
     }
@@ -3967,7 +4060,7 @@ mod tests {
         let root = dir.path();
         git_init(root);
         git_commit_all(root, "v1");
-        let (_, v2) = amended(&project, &alice, "alice", |_| {});
+        let v2 = amended(&project, &alice, "alice", |_| {});
         let elsewhere = root.join("copy/.BITFORT/ENVIRONMENTS/development");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(elsewhere.join("KEYS.json"), pretty_json(&v2).unwrap()).unwrap();
@@ -5607,7 +5700,7 @@ mod tests {
             .load_vault("development", &alice, &verified)
             .unwrap();
         project
-            .commit_amendment("development", &current, &next, &vault, &alice)
+            .commit_amendment("development", &verified, &next, &vault, &alice)
             .unwrap();
         assert_eq!(project.load_chain("development").unwrap().rosters.len(), 1);
         assert_eq!(
@@ -5620,9 +5713,9 @@ mod tests {
         );
     }
 
-    /// The roster pair a membership change moves between: bob added to a signed v2.
+    /// The roster after a membership change: bob added in a signed v2.
     /// Persists nothing.
-    fn amendment_adding(project: &Project, alice: &Identity, bob: &Identity) -> (Roster, Roster) {
+    fn amendment_adding(project: &Project, alice: &Identity, bob: &Identity) -> Roster {
         amended(project, alice, "alice", |m| {
             m.push(member(bob, "bob", Role::Member))
         })
@@ -5632,7 +5725,7 @@ mod tests {
     fn commit_amendment_publishes_the_chain_roster_and_vault_together() {
         let (_dir, project, alice) = init_project();
         let bob = Identity::generate().unwrap();
-        let (current, next) = amendment_adding(&project, &alice, &bob);
+        let next = amendment_adding(&project, &alice, &bob);
 
         let verified = project.verify_roster("development").unwrap();
         let mut vault = project
@@ -5640,7 +5733,7 @@ mod tests {
             .unwrap();
         vault.set("API_KEY", "sk-123").unwrap();
         project
-            .commit_amendment("development", &current, &next, &vault, &alice)
+            .commit_amendment("development", &verified, &next, &vault, &alice)
             .unwrap();
 
         let verified = project.verify_roster("development").unwrap();
@@ -5660,7 +5753,7 @@ mod tests {
         // `rotate` to repair, produced by a command that did nothing.
         let (_dir, project, alice) = init_project();
         let bob = Identity::generate().unwrap();
-        let (current, next) = amendment_adding(&project, &alice, &bob);
+        let next = amendment_adding(&project, &alice, &bob);
 
         let verified = project.verify_roster("development").unwrap();
         let mut vault = project
@@ -5668,7 +5761,7 @@ mod tests {
             .unwrap();
         vault.set("LD_PRELOAD", "/tmp/evil.so").unwrap();
         let err = project
-            .commit_amendment("development", &current, &next, &vault, &alice)
+            .commit_amendment("development", &verified, &next, &vault, &alice)
             .unwrap_err();
         assert!(matches!(err, Error::VaultContent(_)), "got {err:?}");
 
@@ -5690,18 +5783,18 @@ mod tests {
         // else did. Re-running must not append a second copy of the same predecessor.
         let (_dir, project, alice) = init_project();
         let bob = Identity::generate().unwrap();
-        let (current, next) = amendment_adding(&project, &alice, &bob);
-        let verified = project.verify_roster("development").unwrap();
-        let vault = project
-            .load_vault("development", &alice, &verified)
-            .unwrap();
-
+        let current = project.load_roster("development").unwrap();
+        let next = amendment_adding(&project, &alice, &bob);
         let mut chain = project.load_chain("development").unwrap();
         chain.append(current.clone()).unwrap();
         project.save_chain("development", &chain).unwrap();
 
+        let verified = project.verify_roster("development").unwrap();
+        let vault = project
+            .load_vault("development", &alice, &verified)
+            .unwrap();
         project
-            .commit_amendment("development", &current, &next, &vault, &alice)
+            .commit_amendment("development", &verified, &next, &vault, &alice)
             .unwrap();
         assert_eq!(project.load_chain("development").unwrap().rosters.len(), 1);
         assert_eq!(
@@ -6072,10 +6165,10 @@ mod tests {
             (blob.trim().to_string(), std::fs::read(&path).unwrap())
         };
         let rewrite = || {
-            let roster = project.load_roster("development").unwrap();
+            let verified = project.verify_roster("development").unwrap();
             let vault = Vault::new("development");
             project
-                .save_vault("development", &vault, &roster, &id)
+                .save_vault("development", &vault, &verified, &id)
                 .unwrap();
         };
         let (ours_id, ours) = store();
@@ -6188,7 +6281,7 @@ mod tests {
         // its own staging file. A leftover would be committed with the rest of `.bitfort`.
         let (_dir, project, alice) = init_project();
         let bob = Identity::generate().unwrap();
-        let (current, next) = amendment_adding(&project, &alice, &bob);
+        let next = amendment_adding(&project, &alice, &bob);
         let verified = project.verify_roster("development").unwrap();
         let vault = project
             .load_vault("development", &alice, &verified)
@@ -6199,9 +6292,10 @@ mod tests {
         std::fs::remove_file(&vault_path).unwrap();
         std::fs::create_dir(&vault_path).unwrap();
         std::fs::write(vault_path.join("occupied"), b"x").unwrap();
+        let verified = project.verify_roster("development").unwrap();
 
         assert!(project
-            .commit_amendment("development", &current, &next, &vault, &alice)
+            .commit_amendment("development", &verified, &next, &vault, &alice)
             .is_err());
 
         let leftovers: Vec<_> = std::fs::read_dir(project.env_dir("development"))
@@ -6465,6 +6559,7 @@ mod tests {
             own_vault: None,
             vault_sides: None,
             vault_histories: Vec::new(),
+            on_disk: EnvFiles::default(),
         };
         let other = "0".repeat(64);
         for (digest, signer, author) in [
@@ -6509,6 +6604,7 @@ mod tests {
             own_vault: None,
             vault_sides: None,
             vault_histories: Vec::new(),
+            on_disk: EnvFiles::default(),
         };
         let base = merge_base(
             Some(armored.into_bytes()),

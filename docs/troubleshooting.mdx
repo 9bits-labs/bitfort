@@ -301,6 +301,13 @@ A prompt appears only when both standard input and standard output are terminals
 a pipe, the piped bytes would answer every question in turn. Pass `-y` on `unset`, `member rm`
 and an overwriting `set` when you run them from a script.
 
+## The files of an environment changed while a command ran
+
+A command that writes a vault reads it first. If another command, or Git, changes the files of that
+environment before the write, `bitfort` refuses and writes nothing. This occurs when a command waits
+for your answer in one terminal and you run another command in a second one. Run the refused command
+again. It then reads the changed files.
+
 ## Ctrl-C reaches the child twice
 
 On Unix `run` puts the child in its own process group and hands it the terminal, so a terminal

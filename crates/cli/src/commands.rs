@@ -117,8 +117,7 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
         }],
     );
     roster.sign(&identity, &name)?;
-    project.save_roster(&env, &roster)?;
-    project.save_vault(&env, &Vault::new(&env), &roster, &identity)?;
+    project.create_environment(&env, &roster, &identity)?;
     // Before the commit offer, so a file this run created goes into that commit.
     let agent_files = if agents_md {
         project.write_agent_instructions()
@@ -650,7 +649,7 @@ fn store_import(
     }
     warn_oversized(&vault);
 
-    project.save_vault(env, &vault, &verified.roster, &identity)?;
+    project.save_vault(env, &vault, verified, &identity)?;
 
     ui.done(
         "imported",
@@ -1176,7 +1175,7 @@ pub fn set(
     vault.set(&key, value)?;
     warn_oversized(&vault);
 
-    project.save_vault(env, &vault, &verified.roster, &identity)?;
+    project.save_vault(env, &vault, &verified, &identity)?;
 
     let (label, verb) = if existed {
         ("updated", "Updated")
@@ -1412,7 +1411,7 @@ pub fn unset(ui: &Ui, start: Option<&Path>, env: Option<&str>, key: &str, yes: b
         return Ok(());
     }
     vault.unset(key);
-    project.save_vault(env, &vault, &verified.roster, &identity)?;
+    project.save_vault(env, &vault, &verified, &identity)?;
 
     let what = format!("{key} from '{env}'");
     ui.done("removed", &what, &format!("Removed {what}."))
@@ -1900,7 +1899,7 @@ pub fn hook_install(ui: &Ui, start: Option<&Path>) -> Result<()> {
 /// create one.
 pub fn env_add(ui: &Ui, start: Option<&Path>, name: &str) -> Result<()> {
     let project = discover(start)?;
-    let mut config = project.load_config()?;
+    let config = project.load_config()?;
     // Validate before any file I/O; `add_env` re-checks as the authoritative core guard.
     config.check_env_addable(name)?;
     // The config list is not the truth. A merge that drops an `environments` entry leaves the
@@ -1961,10 +1960,8 @@ pub fn env_add(ui: &Ui, start: Option<&Path>, name: &str) -> Result<()> {
     // Write the env's files first, then record it in config: an orphan env dir is inert
     // (resolve_env rejects anything not in config), but a config entry with no files would
     // break every command that touches the env.
-    project.save_roster(name, &roster)?;
-    project.save_vault(name, &Vault::new(name), &roster, &identity)?;
-    config.add_env(name)?;
-    project.save_config(&config)?;
+    project.create_environment(name, &roster, &identity)?;
+    project.update_config(|config| config.add_env(name))?;
 
     ui.done(
         "created",
@@ -2518,7 +2515,6 @@ pub fn member_list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<(
 pub fn rotate(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     let opened = open(start, env)?;
     let (project, env) = (&opened.project, opened.env.as_str());
-    let mut config = opened.config.clone();
 
     let verified = opened.verified("rotate")?;
     let identity = load_identity()?;
@@ -2531,9 +2527,11 @@ pub fn rotate(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     // roster, superseding any prior ciphertext. It also re-signs the payload at the current
     // `roster_version`, which is what re-syncs a vault left behind by an interrupted
     // membership change.
-    project.save_vault(env, &vault, &verified.roster, &identity)?;
-    config.rotated_at = Some(clock::now_rfc3339());
-    project.save_config(&config)?;
+    project.save_vault(env, &vault, &verified, &identity)?;
+    project.update_config(|config| {
+        config.rotated_at = Some(clock::now_rfc3339());
+        Ok(())
+    })?;
 
     let members = verified.roster.members.len();
     ui.done(
@@ -2674,7 +2672,7 @@ pub fn resolve(ui: &Ui, start: Option<&Path>, env: Option<&str>, side: Option<Si
     vault.date_after(ours);
     vault.date_after(theirs);
     warn_oversized(&vault);
-    project.save_vault(env, &vault, &verified.roster, &identity)?;
+    project.save_vault(env, &vault, &verified, &identity)?;
 
     let (secrets, conflicts) = (vault.vars().len(), outcome.conflicts.len());
     ui.done(
@@ -4544,7 +4542,7 @@ fn reencrypt_to_new_roster(
     // it is re-signed for `next` on the way back out. Every membership command re-encrypts,
     // so every one of them treats a vault that is not `current`'s the same way.
     let vault = open_vault(project, env, identity, current, Use::Rewrite)?;
-    project.commit_amendment(env, &current.roster, next, &vault, identity)?;
+    project.commit_amendment(env, current, next, &vault, identity)?;
     Ok(())
 }
 

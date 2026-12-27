@@ -9,6 +9,45 @@ use crate::common::{
 use bitfort_core::{clock, Identity, Invite, Member, Project, Role};
 use predicates::prelude::*;
 
+/// Regression: `rotate` wrote back the `config.toml` it had read at its start, so an environment
+/// that another command added while it waited for the key was dropped with no message.
+#[test]
+fn rotate_keeps_an_environment_added_while_it_waits_for_the_key() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let f = init_project();
+    let dir = f.dir.path();
+    let key = dir.join("key");
+    common::mkfifo(&key);
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut rotate = common::raw_bf(dir, &f.id)
+        .arg("rotate")
+        .env_remove("BITFORT_IDENTITY")
+        .env_remove("BITFORT_SIGN_IDENTITY")
+        .env("BITFORT_IDENTITY_FILE", &key)
+        .spawn()
+        .unwrap();
+    // Returns once `rotate` has the other end open.
+    let mut pipe = std::fs::OpenOptions::new().write(true).open(&key).unwrap();
+    bf(dir, &f.id)
+        .args(["env", "add", "production"])
+        .assert()
+        .success();
+    let (enc, sign) = (f.id.enc_secret(), f.id.sign_secret());
+    write!(
+        pipe,
+        "BITFORT_IDENTITY={}\nBITFORT_SIGN_IDENTITY={}\n",
+        enc.as_str(),
+        sign.as_str()
+    )
+    .unwrap();
+    drop(pipe);
+    assert!(rotate.wait().unwrap().success());
+    let config = common::project(dir).load_config().unwrap();
+    assert_eq!(config.environments, ["development", "production"]);
+    assert!(config.rotated_at.is_some());
+}
+
 #[test]
 fn env_add_creates_a_verified_isolated_environment() {
     let f = init_project();

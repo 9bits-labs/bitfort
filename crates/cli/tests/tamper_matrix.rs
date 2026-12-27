@@ -318,9 +318,9 @@ fn tampers() -> Vec<Tamper> {
             hits: Roster,
             apply: |dir, _| {
                 let project = project(dir);
-                let current = project.load_roster(ENV).unwrap();
+                let current = project.verify_roster(ENV).unwrap();
                 let mallory = Identity::generate().unwrap();
-                let mut next = current.amend().unwrap();
+                let mut next = current.roster.amend().unwrap();
                 next.members
                     .push(member(&mallory, "mallory", Role::Maintainer));
                 next.sign(&mallory, "mallory").unwrap();

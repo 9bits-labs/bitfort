@@ -72,6 +72,13 @@ pub enum Error {
     #[error("the '{env}' vault has an open merge, and the file holds only one side of it")]
     OpenMerge { env: String },
 
+    /// The environment's files changed between the read and the write of one command.
+    #[error(
+        "the files of '{env}' changed while this command ran, so it wrote nothing\nAnother command, \
+         or git, wrote them after this one read them. Run this command again."
+    )]
+    ChangedOnDisk { env: String },
+
     /// A merge, squash, rebase or cherry-pick that git has open brings in another roster that
     /// follows the same one as this roster, and this one did not come first. Kept apart from
     /// [`Error::Verification`] because the way out is to undo that command first. A competitor that

@@ -4,6 +4,15 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## Unreleased
+
+- A command that writes a vault refuses when the files of the environment changed after it read them,
+  and writes nothing. While `set KEY` waited for a value, or `resolve` for an answer, another terminal
+  could change the vault. The waiting command then wrote what it had read before: a secret set in that
+  time was lost with no message, and after a `member rm` the vault was encrypted to the removed member
+  again. Run the refused command again. `rotate` and `env add` no longer drop an environment that
+  another command added to `config.toml` while they ran.
+
 ## 0.4.0 - 2026-12-26
 
 - **Every member of a team and every CI job must upgrade to 0.4.0 together.** The format of

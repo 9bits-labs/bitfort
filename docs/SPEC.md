@@ -880,7 +880,16 @@ update. BitFort signs the roster.
 paths and fsynced before any of them is renamed into place, so everything that can fail - the
 encryption, the serialization, a full disk - fails with every file still holding its old bytes.
 What remains is three renames, published in that order, and the order is the same for an addition
-and for a removal:
+and for a removal.
+
+**A write is refused when the files changed after the read.** `verify` hashes the three files before
+it reads them, and every command that writes a vault compares them again after the encryption, right
+before the first rename. A command that waits for an answer (`set KEY`, `resolve`, `member rm`)
+leaves time for another one to finish. Without the check its secret is lost with no message, or a
+vault encrypted to a removed member replaces the one without them. There is no lock: two writes that
+pass the check in the same instant can still lose one of the two.
+
+After the check, a crash between the renames leaves one of two states:
 
 - A crash after the chain leaves a redundant tail holding the roster still in `keys.json`, which
   chain verification ignores.

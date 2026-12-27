@@ -229,6 +229,63 @@ fn resolve_asks_for_each_key_that_both_sides_changed() {
     assert_eq!(std::fs::read(&vault).unwrap(), before);
 }
 
+/// Regression: a command that waited at a question wrote what it had read before it. A secret that
+/// another terminal set in that time was lost, and after a `member rm` the vault was encrypted to
+/// the removed member again.
+#[test]
+fn a_change_made_while_a_question_waits_is_kept() {
+    let conflicted = || {
+        let f = common::init_git_project();
+        common::make_vault_conflict(&f, "K=main-value", |f| {
+            bf(f.dir.path(), &f.id)
+                .args(["set", "K=feature-value"])
+                .assert()
+                .success();
+        });
+        f
+    };
+    let resolve_first: &[&[&str]] = &[&["resolve", "--ours"], &["set", "LATER=v"]];
+    for (f, args, question, answer, meanwhile) in [
+        (
+            conflicted(),
+            "resolve",
+            "K (changed on both sides)?",
+            &b"o\r"[..],
+            resolve_first,
+        ),
+        (
+            common::init_git_project(),
+            "set NEW",
+            "Value for NEW: ",
+            b"typed\r",
+            &[&["set", "LATER=v"]],
+        ),
+    ] {
+        let dir = f.dir.path();
+        let mut cmd = raw_bf(dir, &f.id);
+        cmd.args(args.split(' '));
+        let (mut child, mut master) = common::spawn_on_controlling_terminal(cmd);
+        let shown = read_until(&mut master, question, Duration::from_secs(10));
+        assert!(shown.contains(question), "{shown}");
+        for other in meanwhile {
+            bf(dir, &f.id).args(*other).assert().success();
+        }
+        let vault = common::vault_path(dir, "development");
+        let before = std::fs::read(&vault).unwrap();
+        master.write_all(answer).unwrap();
+        let seen = read_until(
+            &mut master,
+            "Run this command again",
+            Duration::from_secs(10),
+        );
+        assert!(seen.contains("wrote nothing"), "{args}: {seen}");
+        drop(master);
+        assert!(!child.wait().unwrap().success());
+        assert_eq!(std::fs::read(&vault).unwrap(), before, "{args}");
+        assert_eq!(value(dir, &f.id, "LATER").as_deref(), Some("v\n"));
+    }
+}
+
 /// Regression: the hint left out `--env`, so the command it gave stored a production value in the
 /// default environment, for the members of that one to read.
 #[test]

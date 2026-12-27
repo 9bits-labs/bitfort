@@ -10,6 +10,12 @@ fail-fast = { max-fail = 1, terminate = "immediate" }
 status-level = "fail"
 final-status-level = "fail"
 
+# Before the first group: with a mutant in the check of an environment name, `init` asks for the
+# name again forever. If the first tests all run `init`, no test is left to fail.
+[[profile.mutants.overrides]]
+filter = 'test(=config::tests::env_name_validation_rejects_path_tricks)'
+priority = 100
+
 # The order decides how long a caught mutant takes, and changes no result: a mutant that no test
 # catches runs every test. First, fast tests that caught the most mutants per second in the CI runs
 # of December 2026. A test that is renamed or removed leaves the list with no error, and new code
@@ -46,7 +52,7 @@ test(=e2e::a_command_run_again_reads_the_kept_history)
 | test(=history::tests::a_walk_cut_into_ranges_finds_what_one_walk_finds)
 | test(=identity::agent_json_carries_the_key_and_its_environment)
 '''
-priority = 100
+priority = 99
 
 # One slow test that catches what few others do.
 [[profile.mutants.overrides]]

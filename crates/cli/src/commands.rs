@@ -2021,8 +2021,7 @@ pub fn env_add(ui: &Ui, start: Option<&Path>, name: &str) -> Result<()> {
     // Every existing roster verifies before anything is written, as on every other write path
     // (docs/SPEC.md §5.5). The holder's display name is read from them, and a write into a
     // tampered project would otherwise pass without a word.
-    let verified = config
-        .environments
+    let verified = every_environment(&project, &config)?
         .iter()
         .map(|env| verify_or_refuse(&project, env, &format!("create '{name}'")))
         .collect::<Result<Vec<_>>>()?;

@@ -41,7 +41,8 @@ into that version's GitHub release notes.
   `bitfort run` to another environment that you are a member of, with no message.
 - `list --all` and `env list` also show an environment that has files on disk and is not in
   `config.toml`, and mark it. They left it out with no message. In the JSON output, `list --all` has a
-  new field `unlisted`, and each environment of `env list` has a new field `listed`.
+  new field `unlisted`, and each environment of `env list` has a new field `listed`. `env add` now
+  verifies such an environment too before it writes.
 - A signal that ends `bitfort` while a hidden prompt waits, such as `kill`, puts the terminal back
   first. The terminal kept its echo off, so it did not show what was typed next.
 - The command that `member rm` and `member add --agent` print to remove a member works for a name

@@ -718,6 +718,36 @@ fn member_add_rejects_a_malformed_invite_before_writing_anything() {
         .is_empty());
 }
 
+/// Regression: `config.toml` is unsigned, and the roster of an environment dropped from it was not
+/// verified before the new one was written.
+#[test]
+fn env_add_verifies_an_environment_that_config_does_not_list() {
+    let f = init_project();
+    let dir = f.dir.path();
+    let add = |env: &str| bf(dir, &f.id).args(["env", "add", env]).assert();
+    add("production").success();
+    let unlist = |env: &str| {
+        common::project(dir)
+            .update_config(|config| {
+                config.environments.retain(|listed| listed != env);
+                Ok(())
+            })
+            .unwrap()
+    };
+    unlist("production");
+    add("staging").success();
+
+    let keys = dir.join(".bitfort/environments/production/keys.json");
+    let roster = std::fs::read_to_string(&keys).unwrap();
+    let tampered = roster.replace("\"added_by\": \"", "\"added_by\": \"x");
+    assert_ne!(tampered, roster);
+    std::fs::write(&keys, tampered).unwrap();
+    add("qa")
+        .failure()
+        .stderr(predicate::str::contains("'production'"));
+    assert!(!dir.join(".bitfort/environments/qa").exists());
+}
+
 #[test]
 fn env_add_refuses_to_clobber_an_existing_environment() {
     // Regression: `env add` trusted the `config.toml` list alone. A merge that dropped an

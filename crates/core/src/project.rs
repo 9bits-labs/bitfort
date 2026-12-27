@@ -6213,6 +6213,12 @@ mod tests {
     }
 
     #[test]
+    fn each_staging_number_is_used_once() {
+        // The test below needs two writes at the same moment to see a number used twice.
+        assert_ne!(next_seq(), next_seq());
+    }
+
+    #[test]
     fn write_atomic_concurrent_same_path_writes_do_not_collide() {
         let dir = tempfile::tempdir().unwrap();
         let path = std::sync::Arc::new(dir.path().join("payload"));

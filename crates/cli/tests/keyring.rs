@@ -8,13 +8,11 @@
 //! runner nobody answers the dialog. `scripts/check-keyring.sh` runs it, and says where that is
 //! safe.
 
-mod common;
-
 use std::path::Path;
 
+use crate::common::*;
 use assert_cmd::Command;
 use bitfort_core::{fingerprint_of, keystore};
-use common::*;
 use predicates::prelude::*;
 
 /// A `bitfort` command in `dir` with no identity in its environment, so it goes to the keyring.

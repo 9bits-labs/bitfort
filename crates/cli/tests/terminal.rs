@@ -1,15 +1,13 @@
 //! What a person at a terminal is told: the next step, the nearest name, and the look of an error
 //! when only one of the two output streams is a terminal.
 
-mod common;
-
 use std::process::Stdio;
 
-use bitfort_core::Identity;
-use common::{
+use crate::common::{
     bf, git_commit_all, init_git_project, init_project, invite_for, json_ok, on_terminal, open_pty,
     raw_bf, read_until,
 };
+use bitfort_core::Identity;
 use predicates::prelude::*;
 
 /// Regression: `status` said "all set" to someone who cannot open the vault.

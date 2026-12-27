@@ -3,12 +3,10 @@
 //! show these flows: a clone that has not pulled a change yet, a merge of the vaults two clones
 //! wrote, and a member removal that reaches the other clone only through git.
 
-mod common;
-
 use std::path::{Path, PathBuf};
 
+use crate::common::{bf, git, git_commit_all, git_try, head, invite_for, on_terminal, raw_bf};
 use bitfort_core::Identity;
-use common::{bf, git, git_commit_all, git_try, head, invite_for, on_terminal, raw_bf};
 use predicates::prelude::*;
 use tempfile::TempDir;
 

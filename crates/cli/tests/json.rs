@@ -3,12 +3,10 @@
 //! so the shape scripts and MCP hosts depend on is pinned. Human chrome (color, glyphs,
 //! tables) is off under `--json`, so payloads never carry escape codes.
 
-mod common;
-
 use std::fs;
 
+use crate::common::*;
 use bitfort_core::Identity;
-use common::*;
 use serde_json::{json, Value};
 
 #[test]

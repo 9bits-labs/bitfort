@@ -4,13 +4,11 @@
 //! removal they sign one of their own, and commit it over the team's. Every signature in it is
 //! good. Only the order of the commits shows that the team's came first.
 
-mod common;
-
 use std::fs;
 use std::path::Path;
 
+use crate::common::*;
 use bitfort_core::Identity;
-use common::*;
 use predicates::prelude::*;
 use tempfile::TempDir;
 

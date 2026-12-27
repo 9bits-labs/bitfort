@@ -7,9 +7,7 @@
 //! `BITFORT_SIGN_IDENTITY` pair a CI runner needs, because `keygen` is idempotent and never
 //! reveals a secret.
 
-mod common;
-
-use common::{bf, init_project, on_terminal, raw_bf, Fixture};
+use crate::common::{self, bf, init_project, on_terminal, raw_bf, Fixture};
 use predicates::prelude::*;
 
 /// Run `bitfort <args>` with stdout on a real terminal, so the scrollback guard is exercised.

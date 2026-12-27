@@ -18,10 +18,8 @@
 //! A failure prints the shortest sequence that still fails. To run other sequences, or more:
 //!
 //! ```sh
-//! PROPTEST_RNG_SEED=7 PROPTEST_CASES=1000 cargo test -p bitfort --test histories
+//! PROPTEST_RNG_SEED=7 PROPTEST_CASES=1000 cargo test -p bitfort --test suite histories::
 //! ```
-
-mod common;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -29,10 +27,10 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
-use bitfort_core::Identity;
-use common::{
+use crate::common::{
     bf, copy_tree, encrypted_twice, files_under, git, git_command, invite_for, project, raw_bf,
 };
+use bitfort_core::Identity;
 use proptest::prelude::*;
 use proptest::test_runner::{RngSeed, TestRunner};
 

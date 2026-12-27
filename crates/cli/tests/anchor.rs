@@ -5,13 +5,11 @@
 //! in its place, name the CI identity in it from the public keys in `keys.json`, and set a value.
 //! Every signature in that project is good.
 
-mod common;
-
 use std::fs;
 use std::path::Path;
 
+use crate::common::*;
 use bitfort_core::Identity;
-use common::*;
 use predicates::prelude::*;
 
 const REFUSAL: &str = "names another project than the first one committed";

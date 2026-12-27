@@ -1,10 +1,6 @@
-//! Signal, job-control, and exit-code behavior for `bitfort run` (docs/SPEC.md §7). Kept
-//! in its own test binary because these tests spawn the CLI as a raw child, send it real
-//! signals, and drive it through a pty - process-level manipulation best isolated from the
-//! assert_cmd suite.
+//! Signal, job-control, and exit-code behavior for `bitfort run` (docs/SPEC.md §7). These
+//! tests spawn the CLI as a raw child, send it real signals, and drive it through a pty.
 #![cfg(unix)]
-
-mod common;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
@@ -12,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use common::{exit_within, init_project, read_until};
+use crate::common::{self, exit_within, init_project, read_until};
 
 /// A process terminated by a signal exits as `128 + signal`. Here the child signals
 /// itself, so no delivery to `bitfort` is involved - this isolates the mapping.

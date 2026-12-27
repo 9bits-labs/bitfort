@@ -28,8 +28,8 @@ if [ "$(uname -s)" = Linux ]; then
 fi
 
 # The same package selection as `cargo test --workspace`, so CI builds nothing again.
-tests=(keystore::tests::keyring_roundtrip init_stores_the_identity_and_later_commands_load_it)
-out=$(cargo test --workspace --no-fail-fast --lib --test keyring -- --ignored --exact \
+tests=(keystore::tests::keyring_roundtrip keyring::init_stores_the_identity_and_later_commands_load_it)
+out=$(cargo test --workspace --no-fail-fast --lib --test suite -- --ignored --exact \
   "${tests[@]}" 2>&1 | tee /dev/stderr)
 # A filter that matches no test passes without running one, so each test must report ok.
 for test in "${tests[@]}"; do

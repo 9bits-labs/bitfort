@@ -110,7 +110,7 @@ cargo build --release                            # optimized binary at target/re
 ./scripts/check-cli-build.sh                     # dependency audit (see invariant 5)
 cargo mutants -j 4 --in-diff <(git diff "$(git merge-base main HEAD)")  # lines you changed
 cargo llvm-cov --workspace                       # coverage table, as the `coverage report` job
-cargo test --release -p bitfort --test e2e       # e2e.rs against a release build
+cargo test --release -p bitfort --test suite e2e::  # e2e.rs against a release build
 cargo +nightly fuzz run vault fuzz/corpus/vault fuzz/seeds/vault -- -max_total_time=300  # fuzz/README.md
 ```
 
@@ -118,7 +118,7 @@ Test harnesses arrive with the code that needs them: `assert_cmd` + `tempfile` a
 CLI e2e suite. `crates/cli/tests/snapshots.rs` keeps `insta` snapshots of the files in the tree
 and of command output, piped and on a terminal. A change of format or wording fails it until
 the snapshot changes in the same commit:
-`INSTA_UPDATE=always cargo test -p bitfort --test snapshots`, then read the `.snap` diff.
+`INSTA_UPDATE=always cargo test -p bitfort --test suite snapshots::`, then read the `.snap` diff.
 `crates/cli/tests/histories.rs` generates attacks on the git history and checks that `get` never
 gives a replaced value or one of another project. A defect found in the history checks gets its
 steps in the named list there.

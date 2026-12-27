@@ -1,19 +1,17 @@
 //! End-to-end tests for the single-user command surface (init / keygen / import / set /
 //! get / unset / list / verify / run), driven through the real binary with `assert_cmd`.
 
-mod common;
-
 use std::fs;
 use std::io::Write as _;
 use std::process::Stdio;
 use std::time::Duration;
 
-use bitfort_core::Identity;
-use common::{
-    bf, exit_within, fake_program, git, git_command, git_commit_all, init_git_project,
+use crate::common::{
+    self, bf, exit_within, fake_program, git, git_command, git_commit_all, init_git_project,
     init_project, invite_for, mkfifo, open_pty, path_with, project, raw_bf, read_until, real_git,
     sparse,
 };
+use bitfort_core::Identity;
 use predicates::prelude::*;
 
 #[test]

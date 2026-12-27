@@ -357,9 +357,11 @@ made at the old path, so each command that opens it refuses. To keep the changes
 1. Stop the merge with `git merge --abort`, or a rebase with `git rebase --abort`.
 2. Check out the branch that did not move the folder, move it in the same way with `git mv`, and
    commit. This can be your own branch.
-3. Check out your branch and run `git merge`, also when you began with a rebase: a rebase stops at
-   the old path again. Git now stops on the vault in the new folder.
+3. Check out your branch and run `git merge`, also when you began with a rebase: a rebase can stop
+   at the old path again. Git now stops on the vault in the new folder.
 4. Run `bitfort resolve`, then `git add` on the vault, and commit.
+5. Run `bitfort list`. Git has no common version of the vault here, so a secret that one branch
+   removed can be back. Remove it again with `bitfort unset`.
 
 To keep only the vault in the new folder, run `git rm` on the path that the message names. The
 values that were changed at that path are then lost, also when they are your own, so set them again

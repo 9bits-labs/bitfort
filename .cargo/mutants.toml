@@ -93,8 +93,8 @@ exclude_re = [
   # answer of `cat-file --batch-check` with no space that is not an object id.
   'git\.rs:\d+:\d+: replace match guard out\.status\.success\(\) && !root\.is_empty\(\) with true in locate$',
   'git\.rs:\d+:\d+: replace && with \|\| in (locate|commits_named)$',
-  # The slice starts two bytes earlier, in the first field of the record, which is not read.
-  'git\.rs:\d+:\d+: replace \+ with - in path_history$',
+  # The slice starts one or two bytes earlier, in the first field of the record, which is not read.
+  'git\.rs:\d+:\d+: replace \+ with [-*] in path_history$',
   # Compiled only where paths are not bytes, so on no platform that the tests run on.
   'git\.rs:\d+:\d+: replace path_from_bytes -> PathBuf with Default::default\(\)$',
   # A roster at the highest version found so far gives that version again.

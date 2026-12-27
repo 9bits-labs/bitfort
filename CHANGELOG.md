@@ -12,6 +12,10 @@ into that version's GitHub release notes.
   time was lost with no message, and after a `member rm` the vault was encrypted to the removed member
   again. Run the refused command again. `rotate` and `env add` no longer drop an environment that
   another command added to `config.toml` while they ran.
+- When one branch moved the project folder and the other changed the vault, Git can stop the merge at
+  the old path and leave the vault of the first branch at the new one. `get` and `run` then gave the
+  values from before the other branch changed them, and `resolve` found nothing to do. Every command
+  that opens the vault now refuses until the conflict is settled, and prints the steps.
 - A signal that ends `bitfort` while a hidden prompt waits, such as `kill`, puts the terminal back
   first. The terminal kept its echo off, so it did not show what was typed next.
 - The command that `member rm` and `member add --agent` print to remove a member works for a name

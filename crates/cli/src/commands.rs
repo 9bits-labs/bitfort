@@ -2586,6 +2586,7 @@ pub fn resolve(ui: &Ui, start: Option<&Path>, env: Option<&str>, side: Option<Si
         .load_vault_conflict(env, &identity, &verified)
         .map_err(|e| match e {
             e @ bitfort_core::Error::UnknownSide { .. } => unknown_side(project, env, &e),
+            e @ bitfort_core::Error::MovedInMerge { .. } => moved_in_merge(project, &e),
             e @ bitfort_core::Error::OldVaultFormat { .. } => old_format_side(project, env, &e),
             e => with_way_out(project, env, e),
         })?;
@@ -3195,7 +3196,12 @@ enum VaultState {
     /// A merge or rebase stopped on the file: it holds git conflict markers, or only one side
     /// of the merge. Kept apart from [`VaultState::Unreadable`], whose way out is git history:
     /// this one's is `resolve`.
-    Conflicted(String),
+    Conflicted {
+        why: String,
+        /// The conflict is at the path from before the project folder moved
+        /// ([`bitfort_core::Error::MovedInMerge`]), where `resolve` cannot merge it.
+        moved: bool,
+    },
     /// No identity source is configured.
     NoIdentity,
     /// No env source is configured, and the OS keyring cannot be reached: the usual state of a
@@ -3298,9 +3304,13 @@ impl VaultState {
             Err(bitfort_core::Error::VaultAudience(why)) => Self::WrongAudience(why),
             Err(bitfort_core::Error::NotAddressed(why)) => Self::NotAddressed(why),
             Err(
-                e
-                @ (bitfort_core::Error::Conflicted { .. } | bitfort_core::Error::OpenMerge { .. }),
-            ) => Self::Conflicted(e.to_string()),
+                e @ (bitfort_core::Error::Conflicted { .. }
+                | bitfort_core::Error::OpenMerge { .. }
+                | bitfort_core::Error::MovedInMerge { .. }),
+            ) => Self::Conflicted {
+                why: e.to_string(),
+                moved: matches!(e, bitfort_core::Error::MovedInMerge { .. }),
+            },
             // Only a missing seat is benign. A missing or damaged file is a failure, and
             // reporting it as a key problem would blame the wrong thing.
             Err(bitfort_core::Error::NotARecipient) => Self::Locked {
@@ -3338,7 +3348,7 @@ impl VaultState {
                 | Self::NotAddressed(_)
                 | Self::Unreadable(_)
                 | Self::OldFormat { .. }
-                | Self::Conflicted(_)
+                | Self::Conflicted { .. }
                 | Self::ProcessControl(_)
                 | Self::Replayed(_)
                 | Self::Drifted(Drift::Behind { .. } | Drift::Ahead { .. })
@@ -3371,7 +3381,7 @@ impl VaultState {
             | Self::Replayed(_)
             | Self::Unreadable(_)
             | Self::OldFormat { .. }
-            | Self::Conflicted(_)
+            | Self::Conflicted { .. }
             | Self::NoRoster => false,
         }
     }
@@ -3441,7 +3451,7 @@ impl VaultState {
             | Self::Replayed(_)
             | Self::Unreadable(_)
             | Self::OldFormat { .. }
-            | Self::Conflicted(_)
+            | Self::Conflicted { .. }
             | Self::IdentityUnusable(_)
             | Self::NoRoster => None,
         }
@@ -3506,7 +3516,7 @@ impl VaultState {
                 ),
             ),
             Self::Unreadable(why) => (Level::Fail, format!("unreadable - {why}")),
-            Self::Conflicted(why) => (Level::Fail, format!("unresolved merge - {why}")),
+            Self::Conflicted { why, .. } => (Level::Fail, format!("unresolved merge - {why}")),
             Self::NoIdentity => (
                 Level::Warn,
                 "locked - no local identity (run `bitfort keygen`)".to_string(),
@@ -3561,7 +3571,10 @@ impl VaultState {
             Self::OldFormat { .. } => Some(
                 "the vault has an older format than one in the history - restore the newer one from git history, then re-sign it with `bitfort rotate`; every member must use bitfort 0.4 or later",
             ),
-            Self::Conflicted(_) => Some(
+            Self::Conflicted { moved: true, .. } => Some(
+                "a merge stopped on the vault in the folder that the project had before it moved - undo the merge, move the folder on the other branch too, then merge again and run `bitfort resolve`",
+            ),
+            Self::Conflicted { .. } => Some(
                 "a merge or rebase stopped on the vault - run `bitfort resolve` to merge its two sides",
             ),
             Self::Replayed(replay) if restores_before_rotate(replay) => Some(
@@ -3660,7 +3673,7 @@ impl VaultState {
             Self::OldFormat { why, .. } => {
                 json!({ "unlocked": false, "reason": "old-format", "error": why })
             }
-            Self::Conflicted(why) => {
+            Self::Conflicted { why, .. } => {
                 json!({ "unlocked": false, "reason": "conflicted", "error": why })
             }
             Self::NoIdentity => json!({ "unlocked": false, "reason": "no-identity" }),
@@ -3988,6 +4001,25 @@ fn unknown_side(
     }
 }
 
+/// The refusal for `err`, a conflict in the vault at the path it had before one side moved the
+/// project folder. Once both sides have the folder in one place, git stops on the vault there, and
+/// `resolve` has its two versions.
+fn moved_in_merge(project: &bitfort_core::Project, err: &bitfort_core::Error) -> anyhow::Error {
+    let undo = match project.operation_in_progress() {
+        Some(Operation::Merge) => "git merge --abort",
+        Some(Operation::Rebase) => "git rebase --abort",
+        None => "git reset --merge",
+    };
+    Failure::hinted(
+        format!(
+            "{err}.\nUndo the merge, move the folder on the other branch too and commit that, then \
+             merge again and run `bitfort resolve`. To give up the changes of the other branch, run \
+             `git rm` on the path above instead."
+        ),
+        undo,
+    )
+}
+
 /// Refuse `side` of a conflict when `vault` was written for an older roster than `roster`,
 /// with the way out that keeps it off the remote. [`check_drift`]'s refusal names `bitfort
 /// rotate`, which cannot open a vault that holds conflict markers.
@@ -4183,6 +4215,7 @@ fn open_vault(
             e @ bitfort_core::Error::OpenMerge { .. } => {
                 Failure::hinted(e.to_string(), "bitfort resolve")
             }
+            e @ bitfort_core::Error::MovedInMerge { .. } => moved_in_merge(project, &e),
             e @ bitfort_core::Error::NotARecipient => anyhow!(e).context(format!(
                 "you are not a member of '{env}', so its vault does not open\nA maintainer adds \
                  you with the invite that `bitfort keygen` prints.\nThe key of an agent opens \

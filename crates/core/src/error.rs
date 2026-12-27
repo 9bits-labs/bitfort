@@ -72,6 +72,16 @@ pub enum Error {
     #[error("the '{env}' vault has an open merge, and the file holds only one side of it")]
     OpenMerge { env: String },
 
+    /// Git has a merge open that stopped on the vault at `path`, where one side had it before it
+    /// moved the project folder. The vault in the new folder decrypts, but the changes of the other
+    /// side are not in it.
+    #[error(
+        "git has an open merge conflict in the '{env}' vault at {}: one side moved the project \
+         folder, and the other changed the vault, so this vault does not hold those changes",
+        crate::dotenv::quoted_path(.path)
+    )]
+    MovedInMerge { env: String, path: PathBuf },
+
     /// The environment's files changed between the read and the write of one command.
     #[error(
         "the files of '{env}' changed while this command ran, so it wrote nothing\nAnother command, \

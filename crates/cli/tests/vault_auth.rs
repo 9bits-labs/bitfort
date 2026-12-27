@@ -1962,3 +1962,102 @@ fn a_gitattributes_rule_that_converts_the_signed_files_is_refused() {
     fs::remove_file(dir.join(".gitattributes")).unwrap();
     bf(dir, &f.id).args(["get", "API_KEY"]).assert().success();
 }
+
+/// Regression: one branch moved the project folder and set a secret, the other rotated one. Git
+/// stopped at the old path only, so `get` gave the value from before the rotation, and `resolve`
+/// found nothing to resolve.
+#[test]
+fn a_merge_that_stopped_on_the_vault_in_the_old_folder_is_refused() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let set = |at: &std::path::Path, secret: &str| {
+        bf(at, &f.id)
+            .args(["--yes", "set", secret])
+            .assert()
+            .success();
+    };
+    git(dir, &["branch", "-M", "main"]);
+    set(dir, "K=leaked");
+    git_commit_all(dir, "leaked");
+    let sub = dir.join("sub");
+    let move_folder = || {
+        std::fs::create_dir_all(&sub).unwrap();
+        git(dir, &["mv", ".bitfort", "sub/.bitfort"]);
+    };
+    git(dir, &["checkout", "-q", "-b", "moved"]);
+    move_folder();
+    set(&sub, "OTHER=v");
+    git_commit_all(dir, "move the project");
+    git(dir, &["checkout", "-q", "main"]);
+    set(dir, "K=rotated");
+    git_commit_all(dir, "rotate K");
+
+    git(dir, &["checkout", "-q", "moved"]);
+    assert!(!git_try(dir, &["merge", "main"]));
+    for args in [&["get", "K"][..], &["set", "NEW=v"], &["resolve"]] {
+        bf(&sub, &f.id)
+            .args(args)
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(
+                predicate::str::contains("\".bitfort/environments/development/vault.enc\"")
+                    .and(predicate::str::contains("git merge --abort")),
+            );
+    }
+    bf(&sub, &f.id)
+        .arg("verify")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unresolved merge"));
+    // Regression: `status` named `resolve` alone, which refuses this state.
+    bf(&sub, &f.id)
+        .arg("status")
+        .assert()
+        .stdout(predicate::str::contains(
+            "move the folder on the other branch too",
+        ));
+
+    // The way out that the message gives.
+    git(dir, &["merge", "--abort"]);
+    git(dir, &["checkout", "-q", "main"]);
+    move_folder();
+    git_commit_all(dir, "move the project here too");
+    git(dir, &["checkout", "-q", "moved"]);
+    assert!(!git_try(dir, &["merge", "main"]));
+    bf(&sub, &f.id)
+        .args(["resolve", "--theirs"])
+        .assert()
+        .success();
+    for (key, value) in [("K", "rotated\n"), ("OTHER", "v\n")] {
+        bf(&sub, &f.id)
+            .args(["get", key])
+            .assert()
+            .success()
+            .stdout(value);
+    }
+}
+
+/// A repository can hold two projects. A conflict in the vault of one does not stop the other.
+#[test]
+fn a_conflict_in_the_vault_of_another_project_is_not_a_moved_one() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let other = dir.join("other");
+    std::fs::create_dir(&other).unwrap();
+    for args in [&["init", "--yes"][..], &["set", "K=v"]] {
+        bf(&other, &f.id).args(args).assert().success();
+    }
+    make_vault_conflict(&f, "K=ours", |f| {
+        bf(f.dir.path(), &f.id)
+            .args(["set", "K=theirs"])
+            .assert()
+            .success();
+    });
+    bf(dir, &f.id).args(["get", "K"]).assert().failure();
+    bf(&other, &f.id)
+        .args(["get", "K"])
+        .assert()
+        .success()
+        .stdout("v\n");
+}

@@ -671,6 +671,14 @@ the usual sense. The v1 stance:
   `set`, and `resolve` leaves it alone. `git add` ends the merge, so a side taken on purpose
   is staged. The check is for the vault only, and is part of the read that needs a key: with no
   identity, `verify` and `status` report a vault that is locked.
+- **A merge can be open on the vault at another path.** One side moved the project folder and wrote
+  the vault, the other wrote the vault in the old folder. A vault written again shares no text with
+  the one before, so git sees no rename: it leaves the first side's vault in the new folder with no
+  conflict, and stops on the old path. So every read that opens the vault, and `resolve`, refuses
+  while the index has an unmerged `vault.enc` of this environment at another path where this project
+  was committed. A conflict of another project in the repository does not count. `resolve` does not
+  merge across two paths: when both sides have the folder in one place, the ordinary conflict
+  follows. The paths come from the history, so a shallow clone does not see this state.
 - **A `merge` attribute on `keys.json`, `chain.json` or `vault.enc` is refused by every command**,
   unless it asks for the text merge that is git's default. `-merge`, which `binary` includes, and
   `merge=binary` cause the state above, and a developer who stages the file and commits brings back

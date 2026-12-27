@@ -135,12 +135,30 @@ pub struct Verified {
     /// The blob ids of our side and their side of the vault, while git has a merge open on it
     /// with both.
     vault_sides: Option<[String; 2]>,
+    /// Another path the vault was committed at that git has unmerged, while a merge is open: one
+    /// side moved the project folder and git did not see a rename. Known only where the history
+    /// is full.
+    unmerged_elsewhere: Option<Vec<u8>>,
     /// Where git can witness the vault's history: the repository that holds the project first,
     /// then each that holds it as a submodule, each where its history is full. None where there
     /// is no such repository or it has no commits.
     pub(crate) vault_histories: Vec<VaultHistory>,
     /// The environment's files as they were before the first of them was read.
     on_disk: EnvFiles,
+}
+
+impl Verified {
+    /// Refuse while git has the vault unmerged at another path: the file at this one holds the
+    /// changes of one side only, and the unmerged entry holds those of the other.
+    fn refuse_a_moved_side(&self, env: &str) -> Result<()> {
+        match &self.unmerged_elsewhere {
+            Some(path) => Err(Error::MovedInMerge {
+                env: env.to_string(),
+                path: git::path_from_bytes(path).to_path_buf(),
+            }),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The SHA-256 of `chain.json`, `keys.json` and `vault.enc`, each `None` where it cannot be read.
@@ -1418,6 +1436,7 @@ impl Project {
         key: &impl AsRef<DecryptionKey>,
         verified: &Verified,
     ) -> Result<Vault> {
+        verified.refuse_a_moved_side(env)?;
         let path = self.vault_path(env);
         // Name the file: a bare `No such file or directory` from `set`/`rotate`/`import`
         // gives the user nothing to act on.
@@ -1698,6 +1717,7 @@ impl Project {
         let (Some(root), Some(rel)) = (self.git_root()?, verified.own_vault.clone()) else {
             return Ok(VaultConflict::NoRepository);
         };
+        verified.refuse_a_moved_side(env)?;
         let [base, ours, theirs] = git::unmerged_stages(&root, &rel)?;
 
         // Two versions is the only shape that can be merged. Everything else is reported as
@@ -2989,6 +3009,20 @@ impl Project {
                 &outers,
             )
         })?;
+        // A repository can hold another project with a conflict of its own, so only the paths of
+        // this one count.
+        let unmerged_elsewhere = vault_histories
+            .iter()
+            .find(|history| Some(&history.repo) == root.as_ref())
+            .and_then(|history| {
+                let own = own_vault.as_deref().map(str::as_bytes);
+                index.iter().find(|entry| {
+                    entry.stage != 0
+                        && Some(entry.path.as_slice()) != own
+                        && history.paths.contains(&entry.path)
+                })
+            })
+            .map(|entry| entry.path.clone());
         chain.verify(
             &roster,
             &config.trust_anchor_fingerprint,
@@ -3003,6 +3037,7 @@ impl Project {
             anchor_pinned: pin.is_some(),
             own_vault,
             vault_sides,
+            unmerged_elsewhere,
             vault_histories,
             on_disk,
         })
@@ -6558,6 +6593,7 @@ mod tests {
             anchor_pinned: false,
             own_vault: None,
             vault_sides: None,
+            unmerged_elsewhere: None,
             vault_histories: Vec::new(),
             on_disk: EnvFiles::default(),
         };
@@ -6603,6 +6639,7 @@ mod tests {
             anchor_pinned: false,
             own_vault: None,
             vault_sides: None,
+            unmerged_elsewhere: None,
             vault_histories: Vec::new(),
             on_disk: EnvFiles::default(),
         };

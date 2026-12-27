@@ -2071,10 +2071,9 @@ pub fn env_add(ui: &Ui, start: Option<&Path>, name: &str) -> Result<()> {
     // (resolve_env rejects anything not in config), but a config entry with no files would
     // break every command that touches the env.
     project.create_environment(name, &roster, &identity)?;
-    let mut widened = false;
-    project.update_config(|config| {
-        widened = config.widen_anchor(&anchor);
-        config.add_env(name)
+    let widened = project.update_config(|config| {
+        config.add_env(name)?;
+        Ok(config.widen_anchor(&anchor))
     })?;
 
     ui.done(
@@ -2675,11 +2674,9 @@ pub fn rotate(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     // `roster_version`, which is what re-syncs a vault left behind by an interrupted
     // membership change.
     project.save_vault(env, &vault, &verified, &identity)?;
-    let mut widened = false;
-    project.update_config(|config| {
+    let widened = project.update_config(|config| {
         config.rotated_at = Some(clock::now_rfc3339());
-        widened = config.widen_anchor(&verified.anchor);
-        Ok(())
+        Ok(config.widen_anchor(&verified.anchor))
     })?;
 
     let members = verified.roster.members.len();

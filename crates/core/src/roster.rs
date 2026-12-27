@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 use crate::identity::{
-    anchor_of, anchors_agree, fingerprint_of, Identity, B64, SIGN_PUBKEY_PREFIX,
+    anchor_of, anchors_agree, fingerprint_of, short_anchor, Identity, B64, SIGN_PUBKEY_PREFIX,
 };
 
 /// Current `keys.json` schema (mirrors `config`/`vault`; checked on every load).
@@ -337,11 +337,14 @@ impl Roster {
             .any(|s| keys.contains(&s.sign_pubkey) && s.verifies(&bytes)))
     }
 
-    /// The anchors that this roster, a version 1, verifies against.
-    pub(crate) fn signed_anchors(&self) -> Vec<String> {
+    /// The 128-bit anchors that this roster, a version 1, verifies against and whose short form is
+    /// `short`.
+    pub(crate) fn signed_anchors(&self, short: &str) -> Vec<String> {
         self.maintainers()
             .map(Member::anchor)
-            .filter(|anchor| self.verify(None, anchor, 0, &self.env).is_ok())
+            .filter(|anchor| {
+                short_anchor(anchor) == short && self.verify(None, anchor, 0, &self.env).is_ok()
+            })
             .collect()
     }
 

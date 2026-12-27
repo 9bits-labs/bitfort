@@ -106,8 +106,7 @@ impl Config {
     /// stays as it is: the file can have changed since the rosters that give `anchor` were
     /// verified. Returns whether the config changed.
     pub fn widen_anchor(&mut self, anchor: &str) -> bool {
-        let held = &self.trust_anchor_fingerprint;
-        let widens = held != anchor && *held == short_anchor(anchor);
+        let widens = self.trust_anchor_fingerprint == short_anchor(anchor);
         if widens {
             self.schema_version = SCHEMA_VERSION;
             self.trust_anchor_fingerprint = anchor.to_string();

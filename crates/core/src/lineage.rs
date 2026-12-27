@@ -221,10 +221,11 @@ pub(crate) fn none_before(
     let ancestry = ancestry()?;
     Ok(held
         .iter()
-        .filter(|(name, commits)| {
+        // Its own first commit is not after itself, so a name does not rule itself out.
+        .filter(|(_, commits)| {
             !held
-                .iter()
-                .any(|(other, before)| other != *name && all_after(&ancestry, commits, before))
+                .values()
+                .any(|before| all_after(&ancestry, commits, before))
         })
         .map(|(name, _)| name.clone())
         .collect())

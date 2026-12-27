@@ -139,14 +139,14 @@ fn a_printed_command_acts_on_the_environment_it_is_about() {
     production(&["status"]).success().stdout(names("rotate"));
 
     // A variable that no command writes.
-    let mut vault = Vault::new(PRODUCTION);
-    vault.set("LD_PRELOAD", "/tmp/a.so").unwrap();
     let roster = project(dir).load_roster(PRODUCTION).unwrap();
-    fs::write(
-        vault_path(dir, PRODUCTION),
-        vault.encrypt(&roster, &f.id).unwrap(),
-    )
-    .unwrap();
+    write_vault(
+        dir,
+        PRODUCTION,
+        &roster,
+        &f.id,
+        &[("LD_PRELOAD", "/tmp/a.so")],
+    );
     production(&["status"])
         .success()
         .stdout(names("unset LD_PRELOAD"));

@@ -16,7 +16,7 @@ use crate::dotenv;
 use crate::error::{Error, Result};
 use crate::git;
 use crate::history::VaultListing;
-use crate::identity::{anchors_agree, is_full_anchor, short_anchor, DecryptionKey, Identity};
+use crate::identity::{is_full_anchor, short_anchor, DecryptionKey, Identity};
 use crate::lineage::{follows_one_of, none_before, Line, Link};
 use crate::roster::Roster;
 use crate::vault::{NamedRoster, Vault, VaultFile};
@@ -1392,11 +1392,13 @@ impl Project {
     }
 
     /// Apply `edit` to `config.toml` as it is now. A command that writes back the one it read at
-    /// its start drops what another command wrote in between, such as a new environment.
-    pub fn update_config(&self, edit: impl FnOnce(&mut Config) -> Result<()>) -> Result<()> {
+    /// its start drops what another command wrote in between, such as a new environment. Returns
+    /// what `edit` returns.
+    pub fn update_config<T>(&self, edit: impl FnOnce(&mut Config) -> Result<T>) -> Result<T> {
         let mut config = self.load_config()?;
-        edit(&mut config)?;
-        self.save_config(&config)
+        let result = edit(&mut config)?;
+        self.save_config(&config)?;
+        Ok(result)
     }
 
     /// Write `config.toml` atomically, so a crash mid-write can't leave a truncated config
@@ -2592,10 +2594,8 @@ impl Project {
         })?;
         let mut held: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
         for link in rosters.all() {
-            for anchor in link.roster.signed_anchors() {
-                if short_anchor(&anchor) == short {
-                    held.entry(anchor).or_default().extend(&link.commits);
-                }
+            for anchor in link.roster.signed_anchors(&short) {
+                held.entry(anchor).or_default().extend(&link.commits);
             }
         }
         none_before(held, || git::ancestry(repository, from))
@@ -3156,9 +3156,9 @@ impl Project {
             chain
                 .roster_at(1)
                 .unwrap_or(&roster)
-                .signed_anchors()
+                .signed_anchors(anchor)
                 .into_iter()
-                .find(|signed| anchors_agree(signed, anchor))
+                .next()
                 .ok_or_else(|| Error::Verification("version 1 has no trust anchor".into()))?
         };
         Ok(Verified {

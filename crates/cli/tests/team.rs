@@ -2,12 +2,11 @@
 //! (`member add/rm/list`), including the rogue-roster, downgrade, and cross-environment
 //! isolation cases. Driven through the real binary with `assert_cmd`.
 
-mod common;
-
-use bitfort_core::{clock, Identity, Invite, Member, Project, Role};
-use common::{
-    bf, copy_tree, git, git_command, git_commit_all, init_git_project, init_project, invite_for,
+use crate::common::{
+    self, bf, copy_tree, git, git_command, git_commit_all, init_git_project, init_project,
+    invite_for,
 };
+use bitfort_core::{clock, Identity, Invite, Member, Project, Role};
 use predicates::prelude::*;
 
 #[test]

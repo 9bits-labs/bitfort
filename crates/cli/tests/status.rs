@@ -2,9 +2,7 @@
 //! guarantee that human-facing chrome never leaks escape codes into piped
 //! output (an MCP host or script consuming `bitfort` must get clean bytes).
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use predicates::prelude::*;
 
 #[test]

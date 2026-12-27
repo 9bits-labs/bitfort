@@ -1,15 +1,18 @@
 # Mutation testing with cargo-mutants: the mutants in the lines a pull request changes, and
 # each week every mutant in the scope. .cargo/mutants.toml sets the scope and says what to do
-# with a missed mutant, which fails the job.
+# with a missed mutant, which fails the job. .config/nextest.toml sets the order of the tests.
 name: mutants
 
 on:
   pull_request:
     branches: [main]
-    # Only Rust source can hold a mutant; other changes leave the diff with none to test.
+    # Only Rust source can hold a mutant; other changes leave the diff with none to test. The
+    # other files decide how the mutants are built and tested.
     paths:
       - "**/*.rs"
       - .cargo/mutants.toml
+      - .config/nextest.toml
+      - .github/actions/mutants-setup/**
       - .github/workflows/mutants.yml
   schedule:
     # Mondays, 04:17 UTC.
@@ -26,93 +29,101 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: never
-  # `cargo install` builds it once; rust-cache keeps ~/.cargo/bin, so later runs skip the
-  # build. Nothing updates this pin, so bump it by hand. The name has no `CARGO` prefix,
-  # because rust-cache hashes those variables into its key.
-  MUTANTS_VERSION: 27.1.0
   # Seconds that the tests of one mutant may run before cargo-mutants stops them and records a
-  # timeout, which fails the job; a mutant that hangs costs this much. The slowest test run of
-  # one mutant in the runs of December 2026 took 83 s; the rest is room for a slow runner. It
-  # is fixed, not a multiple of the baseline test run, because the pull request job runs no
-  # baseline. Keep it equal to `minimum_test_timeout` in .cargo/mutants.toml.
+  # timeout, which fails the job; a mutant that hangs costs this much. It is fixed, not a multiple
+  # of a baseline test run, because the shards run no baseline. Keep it equal to
+  # `minimum_test_timeout` in .cargo/mutants.toml.
   TEST_TIMEOUT: 300
+  # Standard runners cost nothing in a public repository, so the cost is the runners held at the
+  # same time: one shard for each MUTANTS_PER_SHARD mutants, and at most MAX_SHARDS.
+  MUTANTS_PER_SHARD: 20
+  MAX_SHARDS: 8
 
 jobs:
-  diff:
-    name: mutants in the diff, shard ${{ matrix.shard }}
-    if: github.event_name == 'pull_request'
+  # The number of mutants differs from run to run, so it decides the number of shards.
+  count:
+    name: count the mutants
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      # Every shard finishes, so one run reports every missed mutant.
-      fail-fast: false
-      matrix:
-        # Standard runners cost nothing in a public repository, so the cost is the wait and the
-        # runners held at the same time: 2 shards halve the wait for one more runner.
-        shard: [0, 1]
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.count.outputs.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # The diff is taken against the base branch, which a shallow checkout does not have.
           fetch-depth: 0
-      - run: rustup toolchain install stable --profile minimal
-      # One cache for both jobs, saved by the weekly run on main, where every pull request
-      # can read it.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Not `$/`, which actionlint 1.7.12 refuses; the checkout above is the commit that runs.
+      - uses: ./.github/actions/mutants-setup # zizmor: ignore[self-repository]
         with:
-          shared-key: mutants
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo install --locked "cargo-mutants@${MUTANTS_VERSION}"
-      # Three dots: from the merge base, so commits that reached main after the branch
-      # started do not count as changes of this pull request.
-      - run: git diff "origin/${GITHUB_BASE_REF}...HEAD" > "${RUNNER_TEMP}/pr.diff"
-      # No baseline (a build and test run of the unmutated tree first): ci.yml builds and tests
-      # this commit and blocks the merge. Without one, a broken tree passes here, with every
-      # mutant caught or every mutant unviable.
-      - run: >-
-          cargo mutants --no-shuffle -vV --in-place --in-diff "${RUNNER_TEMP}/pr.diff"
-          --shard "${SHARD}/${SHARDS}" --sharding round-robin
-          --baseline=skip --timeout "${TEST_TIMEOUT}"
-        env:
-          SHARD: ${{ matrix.shard }}
-          SHARDS: ${{ strategy.job-total }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: mutants-diff-shard-${{ matrix.shard }}
-          path: mutants.out
-          if-no-files-found: ignore
+          tools-only: true
+      # Three dots: from the merge base, so commits that reached main after the branch started do
+      # not count as changes of this pull request. The shards must build the same arguments.
+      - id: count
+        run: |
+          args=()
+          if [ -n "${GITHUB_BASE_REF}" ]; then
+            git diff "origin/${GITHUB_BASE_REF}...HEAD" > "${RUNNER_TEMP}/pr.diff"
+            args=(--in-diff "${RUNNER_TEMP}/pr.diff")
+          fi
+          cargo mutants --list "${args[@]}" > "${RUNNER_TEMP}/mutants.txt"
+          count=$(wc -l < "${RUNNER_TEMP}/mutants.txt")
+          shards=$(( (count + MUTANTS_PER_SHARD - 1) / MUTANTS_PER_SHARD ))
+          shards=$(( shards < MAX_SHARDS ? shards : MAX_SHARDS ))
+          echo "${count} mutants in ${shards} shards" >> "${GITHUB_STEP_SUMMARY}"
+          echo "shards=$(jq -cn --argjson n "${shards}" '[range($n)]')" >> "${GITHUB_OUTPUT}"
 
-  full:
-    name: mutants shard ${{ matrix.shard }}
-    if: github.event_name != 'pull_request'
+  # The shards skip the test run of the unmutated tree, so this job does it, once and with the same
+  # setup. Without it, a broken tree or a broken .config/nextest.toml passes there, with every
+  # mutant unviable or every mutant caught. It also tests main on the newest stable Rust each week.
+  unmutated:
+    name: tests with no mutant
+    needs: count
+    if: needs.count.outputs.shards != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 180
-    strategy:
-      # Every shard finishes, so one run reports every missed mutant.
-      fail-fast: false
-      matrix:
-        # About 1,050 mutants at 45 to 50 s each: 8 shards take about 2 hours. 4 shards came near
-        # the limit above.
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/mutants-setup # zizmor: ignore[self-repository]
+      - run: cargo nextest run --workspace --profile mutants
+        env:
+          TMPDIR: /mnt/ram
+
+  mutants:
+    name: mutants, shard ${{ matrix.shard }}
+    needs: count
+    if: needs.count.outputs.shards != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      # Every shard finishes, so one run reports every missed mutant.
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.count.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          shared-key: mutants
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo install --locked "cargo-mutants@${MUTANTS_VERSION}"
-      # Keeps the baseline: nothing else tests main on the newest stable Rust each week.
-      - run: >-
-          cargo mutants --no-shuffle -vV --in-place --shard "${SHARD}/${SHARDS}" --sharding round-robin
-          --timeout "${TEST_TIMEOUT}"
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/mutants-setup # zizmor: ignore[self-repository]
+      # The same diff as in `count`.
+      - run: |
+          args=()
+          if [ -n "${GITHUB_BASE_REF}" ]; then
+            git diff "origin/${GITHUB_BASE_REF}...HEAD" > "${RUNNER_TEMP}/pr.diff"
+            args=(--in-diff "${RUNNER_TEMP}/pr.diff")
+          fi
+          cargo mutants --no-shuffle -vV --in-place "${args[@]}" \
+            --shard "${SHARD}/${SHARDS}" --sharding round-robin \
+            --baseline=skip --timeout "${TEST_TIMEOUT}"
         env:
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ strategy.job-total }}
+          TMPDIR: /mnt/ram
+          # rust-cache sets 0, and then each mutant compiles its whole crate again.
+          CARGO_INCREMENTAL: 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -124,9 +135,12 @@ jobs:
   # it.
   report:
     name: open an issue for a failed weekly run
-    needs: full
-    # Not `failure()`, which leaves out a shard that ran into its time limit.
-    if: always() && github.event_name == 'schedule' && needs.full.result != 'success'
+    needs: [count, unmutated, mutants]
+    # Not `failure()`, which leaves out a shard that ran into its time limit. Each week there are
+    # mutants, so a skipped job is a failure too.
+    if: >-
+      always() && github.event_name == 'schedule' && (needs.count.result != 'success' ||
+      needs.unmutated.result != 'success' || needs.mutants.result != 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

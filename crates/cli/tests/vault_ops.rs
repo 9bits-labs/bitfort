@@ -1,12 +1,10 @@
 //! End-to-end tests for `rotate` and `resolve`, including a real git merge conflict in
 //! the armored vault. Driven through the real binary with `assert_cmd`.
 
-mod common;
-
 use std::fs;
 use std::path::Path;
 
-use common::{bf, init_git_project, make_vault_conflict};
+use crate::common::{self, bf, init_git_project, make_vault_conflict};
 use predicates::prelude::*;
 
 #[test]

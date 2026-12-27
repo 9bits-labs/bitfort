@@ -5,12 +5,10 @@
 //! Driven through the real binary, because both failures end at a child's environment and a
 //! unit test cannot see one.
 
-mod common;
-
 use std::fs;
 use std::path::Path;
 
-use common::*;
+use crate::common::*;
 use predicates::prelude::*;
 
 const ENV: &str = "development";

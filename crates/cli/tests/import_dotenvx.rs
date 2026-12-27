@@ -6,8 +6,6 @@
 //! answers copy (`--strict` exits 1 when a value does not decrypt, and the JSON holds
 //! `DOTENV_PUBLIC_KEY`) was checked against dotenvx 1.75.1 and 2.38.2.
 
-mod common;
-
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write as _;
@@ -15,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use crate::common::{self, *};
 use bitfort_core::keystore;
-use common::*;
 use predicates::prelude::*;
 use tempfile::TempDir;
 

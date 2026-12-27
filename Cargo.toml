@@ -21,6 +21,38 @@ publish = false
 [profile.dev]
 debug = "line-tables-only"
 
+# The crates that a debug `bitfort` spends most of its time in. With no optimization, they took more
+# than half of the CPU time of the test suite. Not every dependency: that made the first build three
+# times as long.
+#
+# rust-cache does not see a change here. Change `shared-key` in ci.yml and in
+# .github/actions/mutants-setup with it, or CI compiles the changed crates again in each run.
+[profile.dev.package]
+age = { opt-level = 2 }
+bech32 = { opt-level = 2 }
+block-buffer = { opt-level = 2 }
+chacha20 = { opt-level = 2 }
+cmov = { opt-level = 2 }
+ctutils = { opt-level = 2 }
+curve25519-dalek = { opt-level = 2 }
+digest = { opt-level = 2 }
+ed25519-dalek = { opt-level = 2 }
+hpke = { opt-level = 2 }
+hybrid-array = { opt-level = 2 }
+keccak = { opt-level = 2 }
+ml-kem = { opt-level = 2 }
+module-lattice = { opt-level = 2 }
+poly1305 = { opt-level = 2 }
+serde_jcs = { opt-level = 2 }
+serde_json = { opt-level = 2 }
+sha2 = { opt-level = 2 }
+sha3 = { opt-level = 2 }
+shake = { opt-level = 2 }
+sponge-cursor = { opt-level = 2 }
+subtle = { opt-level = 2 }
+x25519-dalek = { opt-level = 2 }
+zeroize = { opt-level = 2 }
+
 # Release binaries (dist-workspace.toml).
 [profile.dist]
 inherits = "release"

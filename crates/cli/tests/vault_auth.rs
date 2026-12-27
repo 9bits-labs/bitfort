@@ -2,13 +2,11 @@
 //! member of the verified roster signed its payload. Driven through the real binary, because
 //! the failure this guards against ends at `run` handing a forged value to a child process.
 
-mod common;
-
 use std::fs;
 use std::path::Path;
 
+use crate::common::*;
 use bitfort_core::{Identity, Role, Vault};
-use common::*;
 use predicates::prelude::*;
 
 const ENV: &str = "development";

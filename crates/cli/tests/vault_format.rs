@@ -4,13 +4,11 @@
 //! of the project after one more `bitfort set`. It wrote `bob-removed` too: the environment after
 //! `bitfort member rm bob`.
 
-mod common;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::common::{self, bf, copy_tree, git, git_commit_all, git_try, head};
 use bitfort_core::Identity;
-use common::{bf, copy_tree, git, git_commit_all, git_try, head};
 use predicates::prelude::*;
 use tempfile::TempDir;
 

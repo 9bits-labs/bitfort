@@ -5,14 +5,12 @@
 //! Driven through the real binary, because the redaction sits between a child process and the
 //! caller's streams, which a unit test cannot see.
 
-mod common;
-
 use std::fs;
 use std::io::Read;
 use std::process::Stdio;
 use std::time::Duration;
 
-use common::*;
+use crate::common::*;
 use predicates::prelude::*;
 
 const SECRET: &str = "sk-live-12345";

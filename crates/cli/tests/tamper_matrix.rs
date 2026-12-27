@@ -10,14 +10,12 @@
 //! until it has a row here. Each command also runs once on the untampered project and must
 //! succeed there, so a refusal in the matrix is the tamper's doing.
 
-mod common;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::common::*;
 use bitfort_core::{Identity, Role, Vault};
-use common::*;
 use serde_json::json;
 use tempfile::TempDir;
 

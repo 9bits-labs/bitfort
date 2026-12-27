@@ -9,12 +9,10 @@
 //! The website copies every `docs/*.mdx` page from the release tag and builds it as MDX, so the
 //! other tests hold each page to what that build accepts, and each install pin to this version.
 
-mod common;
-
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use common::{command_paths, help_for, NOT_INSTALL_PINS};
+use crate::common::{command_paths, help_for, NOT_INSTALL_PINS};
 
 /// The root of the repository.
 fn repo() -> PathBuf {

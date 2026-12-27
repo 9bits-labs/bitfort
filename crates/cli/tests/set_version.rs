@@ -4,15 +4,13 @@
 //! repository. The pins it must set are the ones `install_pins_name_this_version` in
 //! `docs_reference.rs` reads.
 
-mod common;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 
+use crate::common::NOT_INSTALL_PINS;
 use assert_cmd::Command;
 use bitfort_core::clock;
-use common::NOT_INSTALL_PINS;
 use predicates::prelude::*;
 use tempfile::TempDir;
 

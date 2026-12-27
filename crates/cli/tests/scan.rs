@@ -1,15 +1,13 @@
 //! `bitfort scan --staged` and `bitfort hook install`, driven through the binary and through
 //! `git commit`, the way a user meets them. Every repository is a temporary directory.
 
-mod common;
-
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::Path;
 use std::process::Output;
 
+use crate::common::*;
 use bitfort_core::Identity;
-use common::*;
 
 /// `API_KEY` in [`project_with_secret`].
 const VALUE: &str = "sk_live_abcdef123456";

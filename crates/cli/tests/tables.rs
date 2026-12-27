@@ -3,9 +3,7 @@
 //! layout. The rich terminal tables render only on a real TTY (verified
 //! behaviorally); here we lock the parseable side that scripts depend on.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use predicates::prelude::*;
 
 #[test]

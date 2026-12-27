@@ -16,15 +16,13 @@
 //! Exports are read as JSON. The shell form is `dotenv::to_shell` alone, and a property test
 //! next to it runs that output through a POSIX shell for any value.
 
-mod common;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Output;
 
+use crate::common::{git, git_commit_all, invite_for, raw_bf};
 use bitfort_core::{Identity, Role};
-use common::{git, git_commit_all, invite_for, raw_bf};
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 

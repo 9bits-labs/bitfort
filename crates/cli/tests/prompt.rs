@@ -1,13 +1,11 @@
 //! The hidden prompt of `bitfort set KEY` and the questions around it, on a terminal of their own.
 
-mod common;
-
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::common::{self, bf, init_project, raw_bf, read_until, with_identity};
 use bitfort_core::Identity;
-use common::{bf, init_project, raw_bf, read_until, with_identity};
 
 const KEY: &str = "-----BEGIN PRIVATE KEY-----\nLINEone\nLINEtwo\n-----END PRIVATE KEY-----\n";
 

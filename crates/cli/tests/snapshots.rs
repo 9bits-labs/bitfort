@@ -3,17 +3,15 @@
 //! to any of them fails here until its snapshot in `tests/snapshots/` changes in the same
 //! commit, so a change of format or wording is a diff that a reviewer reads.
 //!
-//! After an intended change, run `INSTA_UPDATE=always cargo test -p bitfort --test snapshots`
+//! After an intended change, run `INSTA_UPDATE=always cargo test -p bitfort --test suite snapshots::`
 //! and read the diff of the `.snap` files. Where `CI` is set, insta writes no file and a
 //! difference fails the test.
-
-mod common;
 
 use std::fs;
 use std::path::Path;
 
+use crate::common::{self, bf, git, git_commit_all, invite_for, json_ok, on_terminal, raw_bf};
 use bitfort_core::Identity;
-use common::{bf, git, git_commit_all, invite_for, json_ok, on_terminal, raw_bf};
 use tempfile::TempDir;
 
 /// The format-vector identities of `crates/core/src/vault.rs`, whose secret keys are published

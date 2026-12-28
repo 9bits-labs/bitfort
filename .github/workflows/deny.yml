@@ -1,0 +1,55 @@
+# Checks the crates in Cargo.lock with cargo-deny: security advisories, yanked versions, licenses and
+# sources. deny.toml holds the rules, and the reason for each advisory that it ignores. The weekly run
+# finds an advisory that is published after the last change to the dependencies.
+name: deny
+
+on:
+  pull_request:
+    branches: [main]
+    # Other changes cannot change the result, so a new advisory does not fail their pull requests.
+    paths:
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - deny.toml
+      - .github/workflows/deny.yml
+  schedule:
+    # Mondays, 03:47 UTC.
+    - cron: "47 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run for the older one.
+concurrency:
+  group: deny-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: never
+  # A release binary pinned to its SHA-256. Nothing updates this pin, so bump it by hand.
+  CARGO_DENY_VERSION: 0.22.3
+  CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+
+jobs:
+  deny:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # cargo-deny reads the dependency graph from `cargo metadata`.
+      - run: rustup toolchain install stable --profile minimal
+      - name: Install cargo-deny
+        run: |
+          name="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          mkdir -p "${RUNNER_TEMP}/bin"
+          cd "${RUNNER_TEMP}"
+          curl -fsSLo cargo-deny.tar.gz \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${name}.tar.gz"
+          echo "${CARGO_DENY_SHA256}  cargo-deny.tar.gz" | sha256sum -c -
+          tar -xzf cargo-deny.tar.gz -C bin --strip-components=1 "${name}/cargo-deny"
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+      - run: cargo deny --locked check advisories licenses sources

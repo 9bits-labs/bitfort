@@ -181,7 +181,9 @@ Version 0.4.0 changed the format of the vault. It reads a vault that 0.3 wrote, 
 that writes the vault saves the new format. After that is committed, a vault in the 0.3 format is
 refused: it does not say which roster it was written for, so it can be a copy from another branch.
 Version 0.3 cannot read the new format, so upgrade every member and every CI job together. It says
-that the vault has an ``unknown field `roster_digest` ``.
+that the vault has an ``unknown field `roster_digest` ``, or `unsupported config schema v2` when the
+project has the 128-bit trust anchor of 0.5. To upgrade a project from 0.3, go directly to 0.5.0:
+see [Upgrade from 0.4 to 0.5](/docs/ci#upgrade-from-04-to-05).
 
 Restore the newer vault with the command that the message gives, sign it again, and commit:
 

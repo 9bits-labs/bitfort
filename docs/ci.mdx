@@ -151,6 +151,15 @@ Every member of the team and every CI job must move to 0.5.0 together. The trust
   fails with `unsupported config schema v2`.
 - A `BITFORT_ANCHOR` pin with the 64-bit anchor is refused after that.
 
+If your project still uses 0.3, go directly to 0.5.0. Do not install 0.4.0 first. Use the steps
+below with two changes:
+
+- Before step 3, check who made the last change to each vault, as step 2 of
+  [Upgrade from 0.3 to 0.4](/docs/ci#upgrade-from-03-to-04) shows.
+- In step 3, run `bitfort --env <env> rotate` for every environment. `bitfort env list` shows them.
+  `rotate` saves the vault of one environment only, and BitFort refuses a vault in the 0.3 format
+  only in an environment where a newer one is committed.
+
 Do the upgrade in this order:
 
 1. Install 0.5.0 on every machine, and set `TAG` to that version in every workflow.
@@ -170,6 +179,10 @@ holds the 128-bit one. If it does, see
 [The anchor has the short form](/docs/troubleshooting#the-anchor-has-the-short-form).
 
 ## Upgrade from 0.3 to 0.4
+
+To install 0.5.0 or later, follow [Upgrade from 0.4 to 0.5](/docs/ci#upgrade-from-04-to-05), which
+says what a project on 0.3 does. Once `bitfort rotate` of 0.5.0 has run, 0.4.0 cannot open the
+project. This section is for a team that moves to 0.4.0 only.
 
 Every member of the team and every CI job must move to 0.4.0 together. The format of `vault.enc`
 changed:

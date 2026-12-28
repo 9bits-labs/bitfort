@@ -4,7 +4,7 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
-## Unreleased
+## 0.5.1 - 2026-12-28
 
 - The crates that `bitfort` is built from are updated where a security advisory or a withdrawn
   version had a fix, among them `serde_json`, `p521`, `rustix` and `zbus`. No file format and no

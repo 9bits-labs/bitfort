@@ -4,6 +4,14 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## Unreleased
+
+- The crates that `bitfort` is built from are updated where a security advisory or a withdrawn
+  version had a fix, among them `serde_json`, `p521`, `rustix` and `zbus`. No file format and no
+  command changes. The advisory for `zbus` (RUSTSEC-2026-0724) is about the keyring on Linux:
+  another program on the same D-Bus could make `bitfort` fail to reach the keyring.
+  The ones for `serde_json` and `p521` are about code that `bitfort` does not use.
+
 ## 0.5.0 - 2026-12-27
 
 - **Every member of a team and every CI job must upgrade together, and the trust anchor changes.**

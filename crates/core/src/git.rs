@@ -181,6 +181,52 @@ fn checked_with_input(cmd: &mut Command, input: Vec<u8>, what: &str) -> Result<V
     Ok(answered_with_input(cmd, input, &[0], what)?.stdout)
 }
 
+/// Write `input` to git's `stdin` from a thread, then close it. A git that ends before it has read
+/// all of it is an error of the write, also in the `bitfort` binary, which restores the default
+/// SIGPIPE: the signal ended the process there with no message.
+fn feed(
+    mut stdin: std::process::ChildStdin,
+    input: Vec<u8>,
+) -> std::thread::JoinHandle<std::io::Result<()>> {
+    std::thread::spawn(move || {
+        #[cfg(target_vendor = "apple")]
+        no_sigpipe_from(&stdin)?;
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        block_sigpipe()?;
+        stdin.write_all(&input)
+    })
+}
+
+/// Have a write to `pipe` with no reader left give an error and no SIGPIPE. macOS sends the signal
+/// to the process, so it is turned off for the pipe.
+#[cfg(target_vendor = "apple")]
+fn no_sigpipe_from(pipe: &std::process::ChildStdin) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: the descriptor is open while `pipe` is borrowed, and the call takes an integer.
+    match unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) } {
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+/// Have each later write of this thread to a pipe with no reader left give an error and no SIGPIPE,
+/// which goes to the thread that writes.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn block_sigpipe() -> std::io::Result<()> {
+    // SAFETY: `sigemptyset` initializes the set before anything reads it, and the null pointer
+    // says that the previous mask is not wanted.
+    let failed = unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGPIPE);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut())
+    };
+    match failed {
+        0 => Ok(()),
+        code => Err(std::io::Error::from_raw_os_error(code)),
+    }
+}
+
 /// Run `cmd` with `input` on its stdin, and return its output when it exits with one of
 /// `answers`; any other exit is an error. The input is written from a thread: git can fill its
 /// output pipe before it has read all of a large input.
@@ -196,11 +242,11 @@ fn answered_with_input(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| Error::Git(format!("{what}: git did not run")))?;
-    let mut stdin = child
+    let stdin = child
         .stdin
         .take()
         .ok_or_else(|| Error::Git(format!("{what}: no stdin")))?;
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let writer = feed(stdin, input);
     let out = child
         .wait_with_output()
         .map_err(|_| Error::Git(format!("{what}: git did not run")))?;
@@ -389,7 +435,7 @@ fn cat_file_each(
         .spawn()
         .map_err(|e| Error::Git(format!("git cat-file failed to run: {e}")))?;
     let pipe = |what: &str| Error::Git(format!("git cat-file gave no {what}"));
-    let mut stdin = child.stdin.take().ok_or_else(|| pipe("stdin"))?;
+    let stdin = child.stdin.take().ok_or_else(|| pipe("stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| pipe("stdout"))?;
     let mut stderr = child.stderr.take().ok_or_else(|| pipe("stderr"))?;
 
@@ -397,7 +443,7 @@ fn cat_file_each(
     // thread reads stdout. With a large history stdout fills before the specs are written, and
     // a single-threaded write-then-read deadlocks.
     let input = specs.join("\n") + "\n";
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let writer = feed(stdin, input.into_bytes());
     let errors = std::thread::spawn(move || {
         let mut text = Vec::new();
         let _ = stderr.read_to_end(&mut text);

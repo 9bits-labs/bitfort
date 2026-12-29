@@ -597,8 +597,6 @@ fn a_git_that_cannot_say_whether_history_is_shallow_is_refused() {
 
 /// The git calls of a roster check run at the same time where they can. Each one that fails still
 /// refuses the command with git's own reason, and never reads as an empty answer.
-/// The failing git reads its input first, as git does: one that ends before that can end bitfort
-/// with SIGPIPE, which refuses with no reason.
 #[test]
 fn every_git_call_of_a_read_that_fails_refuses_it() {
     let f = init_git_project();
@@ -612,7 +610,7 @@ fn every_git_call_of_a_read_that_fails_refuses_it() {
         bin.path(),
         "git",
         &format!(
-            "#!/bin/sh\nfor a do\n  if [ \"$a\" = \"$FAIL_ON\" ]; then cat >/dev/null; echo planned failure >&2; \
+            "#!/bin/sh\nfor a do\n  if [ \"$a\" = \"$FAIL_ON\" ]; then echo planned failure >&2; \
              exit 128; fi\ndone\nexec '{}' \"$@\"\n",
             real_git().display()
         ),
@@ -1237,4 +1235,37 @@ fn an_older_vault_that_lands_during_a_command_is_refused() {
             assert!(std::fs::read(&vault).unwrap() == put_back, "wrote: {at}");
         }
     }
+}
+
+/// `bitfort export | head`: the reader goes away, and bitfort ends on SIGPIPE, not with a panic.
+#[cfg(unix)]
+#[test]
+fn a_closed_reader_ends_export_quietly() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let f = init_project();
+    // More than a pipe holds, so the write is still open when the reader closes.
+    fs::write(
+        f.dir.path().join("long.env"),
+        format!("LONG={}\n", "x".repeat(200_000)),
+    )
+    .unwrap();
+    bf(f.dir.path(), &f.id)
+        .args(["import", "long.env"])
+        .assert()
+        .success();
+    let mut child = raw_bf(f.dir.path(), &f.id)
+        .args(["export", "--format", "dotenv"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.signal(),
+        Some(libc::SIGPIPE),
+        "{:?} {stderr}",
+        out.status
+    );
 }

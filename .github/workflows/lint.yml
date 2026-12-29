@@ -3,6 +3,7 @@
 # workflows and the Dependabot config. Both tools are release binaries pinned to their SHA-256;
 # nothing updates those pins, so bump them by hand. Each action is pinned to a commit SHA, and
 # Dependabot (.github/dependabot.yml) moves those pins.
+# It also tests the script behind rerun-lost-jobs.yml.
 name: lint
 
 on:
@@ -45,3 +46,6 @@ jobs:
       - run: actionlint -color
       # Offline: the audits that call the GitHub API need a token, and these need none.
       - run: zizmor --offline .github
+      # The decision logic of rerun-lost-jobs.yml, on recorded API answers. Its workflow_run
+      # trigger uses only main, so nothing else tests it in a pull request.
+      - run: scripts/test-rerun-lost-jobs.sh

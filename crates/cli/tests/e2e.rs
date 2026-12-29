@@ -597,6 +597,8 @@ fn a_git_that_cannot_say_whether_history_is_shallow_is_refused() {
 
 /// The git calls of a roster check run at the same time where they can. Each one that fails still
 /// refuses the command with git's own reason, and never reads as an empty answer.
+/// The failing git reads its input first, as git does: one that ends before that can end bitfort
+/// with SIGPIPE, which refuses with no reason.
 #[test]
 fn every_git_call_of_a_read_that_fails_refuses_it() {
     let f = init_git_project();
@@ -610,7 +612,7 @@ fn every_git_call_of_a_read_that_fails_refuses_it() {
         bin.path(),
         "git",
         &format!(
-            "#!/bin/sh\nfor a do\n  if [ \"$a\" = \"$FAIL_ON\" ]; then echo planned failure >&2; \
+            "#!/bin/sh\nfor a do\n  if [ \"$a\" = \"$FAIL_ON\" ]; then cat >/dev/null; echo planned failure >&2; \
              exit 128; fi\ndone\nexec '{}' \"$@\"\n",
             real_git().display()
         ),

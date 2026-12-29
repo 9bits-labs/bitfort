@@ -11,6 +11,7 @@
 # anchor in `config.toml`, vault authentication (7), and the environment filter of `run` (6).
 examine_globs = [
   "crates/core/src/chain.rs",
+  "crates/core/src/committed.rs",
   "crates/core/src/config.rs",
   "crates/core/src/git.rs",
   "crates/core/src/history.rs",

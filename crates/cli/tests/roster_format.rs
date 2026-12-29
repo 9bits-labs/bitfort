@@ -264,6 +264,26 @@ fn a_signature_of_another_maintainer_does_not_replace_the_signer() {
     }
 }
 
+/// The name of the signer is the one from before the change they signed: a roster can give its own
+/// signer another name.
+#[test]
+fn the_signer_has_the_name_from_the_roster_before() {
+    let t = team();
+    let dir = t.origin.path();
+    run_as(dir, &t.alice, &["member", "rm", "mallory"]);
+    let mut roster = read(dir, "keys.json");
+    assert_eq!(roster["members"][0]["name"], "alice");
+    roster["members"][0]["name"] = "someone else".into();
+    write(dir, "keys.json", &signed(roster, &t.alice));
+    let list = json_ok(
+        bf(dir, &t.alice)
+            .args(["--json", "member", "list"])
+            .assert(),
+    );
+    assert_eq!(list["members"][0]["name"], "someone else");
+    assert_eq!(list["signed_by"], "alice");
+}
+
 /// A kind of a later build is shown, and a change of the members signs it again.
 #[test]
 fn a_kind_that_this_build_does_not_know_is_kept() {

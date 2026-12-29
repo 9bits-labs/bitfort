@@ -679,5 +679,9 @@ mod tests {
         // One of a known schema is left to the check of the chain.
         let known = Committed::Known(f.team.clone());
         assert!(line.refuse_a_newer_schema(&link(&known, "a")).is_ok());
+        // So is a line that does not verify, here from the anchor of someone else.
+        let anchor = stranger.anchor();
+        let line = Line::new(v1, &empty, &anchor).unwrap();
+        assert!(line.refuse_a_newer_schema(&signed).is_ok());
     }
 }

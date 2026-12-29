@@ -1069,6 +1069,7 @@ pub(crate) mod tests {
         let next = v1.amend().unwrap();
         assert_eq!(next.roster_version, 2);
         assert!(next.signatures.is_empty());
+        assert_eq!((next.signed_at, next.signed_by), (None, None));
         assert_eq!(next.prev_digest, Some(v1.digest().unwrap()));
         assert_eq!(next.members, v1.members);
         assert_eq!(next.project_id, v1.project_id);
@@ -1192,8 +1193,10 @@ pub(crate) mod tests {
             refused(&new, Some("a".repeat(33).into()));
         }
 
-        let zero = edited_json(&old, |json| json["schema_version"] = 0.into());
-        assert!(Roster::from_json(&zero).is_err());
+        for roster in [&old, &new] {
+            let zero = edited_json(roster, |json| json["schema_version"] = 0.into());
+            assert!(Roster::from_json(&zero).is_err());
+        }
     }
 
     /// A kind that a later build adds is read, shown and signed again as it is.

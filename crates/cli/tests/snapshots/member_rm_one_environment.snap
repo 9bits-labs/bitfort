@@ -1,0 +1,9 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort --yes member rm bob
+--- stdout
+Removed bob from 'development' (roster v3).
+The vault is re-encrypted without their key, but they may retain previously seen values - run `bitfort rotate` and change any secrets you consider compromised.
+--- stderr
+--- exit 0

@@ -504,6 +504,28 @@ new vault. You also cannot remove the last maintainer.
 The removed member may still know the values they saw. Change each credential where it was issued,
 then store the new value with `bitfort set`.
 
+Each environment has its own members, and `member rm` changes one environment: the default one, or
+the one you give with `--env`. A person who is a member of `development` and `production` keeps
+`production` until you remove them there too:
+
+```bash
+bitfort member rm sam
+bitfort --env production member rm sam
+```
+
+After the removal, bitfort checks the roster of each other environment in the files you have checked
+out. It changes nothing there, and it prints:
+
+- each environment where a member has the same encryption key or signing key, with the command that
+  removes that member there. The name can be a different one.
+- each environment where a member has the same name with another key. This can be the same person,
+  for example with a second computer, or somebody else, so check before you remove them. An agent
+  that you add with `member add --agent` gets a new key in each environment.
+- each environment that it could not check, for example because the roster there does not verify,
+  with the command that shows the reason. The removal is complete, and the exit code is 0.
+
+When there is nothing to report, it prints nothing about the other environments.
+
 ### `bitfort member mark <KIND> <NAME>...`
 
 Say what holds the key of each member you name: `person`, `agent` or `service`. Only a maintainer can

@@ -61,6 +61,14 @@ fn piped(dir: &Path, id: &Identity, args: &[&str]) -> String {
     )
 }
 
+/// What a person sees from `bitfort <args>` on a terminal, and the exit code.
+fn terminal(dir: &Path, id: &Identity, args: &[&str]) -> String {
+    let mut cmd = raw_bf(dir, id);
+    cmd.args(args);
+    let (code, seen) = on_terminal(cmd);
+    format!("$ bitfort {}\n{seen}--- exit {code}\n", args.join(" "))
+}
+
 /// Filters for what changes from run to run, for a terminal's line ends, and for the escape
 /// byte, which a snapshot file shows as `␛`.
 fn settings() -> insta::Settings {
@@ -186,11 +194,7 @@ fn read_commands_on_a_terminal() {
             ("env_list_terminal", &["env", "list"]),
             ("list_terminal", &["list"]),
         ] {
-            let mut cmd = raw_bf(d, &ada);
-            cmd.args(args);
-            let (code, seen) = on_terminal(cmd);
-            let shown = format!("$ bitfort {}\n{seen}--- exit {code}\n", args.join(" "));
-            insta::assert_snapshot!(name, shown);
+            insta::assert_snapshot!(name, terminal(d, &ada, args));
         }
     });
 }
@@ -216,12 +220,54 @@ fn write_commands_on_a_terminal() {
         &["env", "add", "staging"],
         &["list", "--all"],
     ] {
-        let mut cmd = raw_bf(d, &ada);
-        cmd.args(args);
-        let (code, shown) = on_terminal(cmd);
-        seen += &format!("$ bitfort {}\n{shown}--- exit {code}\n\n", args.join(" "));
+        seen += &terminal(d, &ada, args);
+        seen.push('\n');
     }
     settings().bind(|| insta::assert_snapshot!("write_commands_terminal", seen));
+}
+
+/// `member rm` with one environment, then with others that hold the member, hold the name with
+/// another key, and do not verify.
+#[test]
+fn member_rm_and_the_other_environments() {
+    let dir = project();
+    let (ada, d) = (ada(), dir.path());
+    let remove = ["--yes", "member", "rm", "bob"];
+    let reset = || git(d, &["checkout", "-q", "."]);
+    settings().bind(|| {
+        insta::assert_snapshot!("member_rm_one_environment", piped(d, &ada, &remove));
+        reset();
+        insta::assert_snapshot!(
+            "member_rm_one_environment_terminal",
+            terminal(d, &ada, &remove)
+        );
+        reset();
+
+        let namesake = invite_for(&Identity::generate().unwrap(), "bob");
+        for (env, invite) in [
+            ("production", invite_for(&bob(), "bob")),
+            ("qa", namesake),
+            ("staging", invite_for(&bob(), "robert")),
+        ] {
+            for args in [
+                &["env", "add", env][..],
+                &["--env", env, "member", "add", &invite],
+            ] {
+                bf(d, &ada).args(args).assert().success();
+            }
+        }
+        bf(d, &ada).args(["env", "add", "test"]).assert().success();
+        let keys = common::project(d).roster_path("test");
+        let roster = fs::read_to_string(&keys).unwrap();
+        fs::write(&keys, roster.replace("\"ada\"", "\"eve\"")).unwrap();
+        git_commit_all(d, "more environments");
+        insta::assert_snapshot!("member_rm_other_environments", piped(d, &ada, &remove));
+        reset();
+        insta::assert_snapshot!(
+            "member_rm_other_environments_terminal",
+            terminal(d, &ada, &remove)
+        );
+    });
 }
 
 #[test]

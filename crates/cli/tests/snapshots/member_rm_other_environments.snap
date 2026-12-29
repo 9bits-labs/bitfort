@@ -1,0 +1,13 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort --yes member rm bob
+--- stdout
+Removed bob from 'development' (roster v3).
+The vault is re-encrypted without their key, but they may retain previously seen values - run `bitfort rotate` and change any secrets you consider compromised.
+bob is still a member of 'production', with the same key: to remove them there, run `bitfort --env production member rm bob`
+'qa' has a member named bob with another key: if it is the same person, run `bitfort --env qa member rm bob`
+bob is still a member of 'staging' as 'robert', with the same key: to remove them there, run `bitfort --env staging member rm robert`
+--- stderr
+warning: 'test' was not checked for bob, because its roster does not verify: to see the reason, run `bitfort --env test verify`
+--- exit 0

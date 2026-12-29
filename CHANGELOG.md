@@ -4,6 +4,13 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## Unreleased
+
+- `member rm` names each other environment where the removed member still has access, with the command
+  that removes them there. It changes one environment, and it said nothing about the others, so a
+  person removed from `development` could keep `production` with no word about it. It also names a
+  member with the same name and another key, and each environment that it could not check.
+
 ## 0.6.1 - 2026-12-29
 
 - Commands are faster. Git questions that do not depend on each other are asked at the same time, so

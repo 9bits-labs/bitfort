@@ -279,10 +279,15 @@ impl Store {
     }
 }
 
+/// The SHA-256 of the content of a file, as [`digest_of`] gives it.
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
 /// The SHA-256 of the file at `path`, empty when there is none, `None` when it cannot be read.
 pub(crate) fn digest_of(path: &Path) -> Option<String> {
     match std::fs::read(path) {
-        Ok(bytes) => Some(hex::encode(Sha256::digest(bytes))),
+        Ok(bytes) => Some(digest(&bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
         Err(_) => None,
     }

@@ -221,6 +221,23 @@ fn answered_with_input(
     Ok(out)
 }
 
+/// The answers of two questions that do not depend on each other, asked at the same time: most of
+/// the time of a git call is the start of its process. Both answers come back, so the caller
+/// reports the failure of either one. A panic in one goes on in the caller.
+pub(crate) fn at_once<A, B: Send>(
+    first: impl FnOnce() -> A,
+    second: impl FnOnce() -> B + Send,
+) -> (A, B) {
+    std::thread::scope(|scope| {
+        let second = scope.spawn(second);
+        let first = first();
+        let second = second
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (first, second)
+    })
+}
+
 /// The work-tree root containing `dir` and whether its history is shallow, from one git call.
 /// `None` when no folder in or above `dir` holds a `.git`, or when git is not installed. See
 /// [`repo_root`] for where git is asked and for the errors.
@@ -484,12 +501,16 @@ pub fn history_tips(repo_dir: &Path) -> Result<Vec<String>> {
 /// The [`Tips`] of the repository at `repo_dir`, or `None` while HEAD names no commit (a
 /// repository with no commits yet).
 fn history_refs(repo_dir: &Path) -> Result<Option<Tips>> {
-    let Some(head) = commits_named(repo_dir, &["HEAD"])?.pop().flatten() else {
+    let (head, default_branch) = at_once(
+        || commits_named(repo_dir, &["HEAD"]),
+        || default_branch(repo_dir),
+    );
+    let Some(head) = head?.pop().flatten() else {
         return Ok(None);
     };
     Ok(Some(Tips {
         head,
-        default_branch: default_branch(repo_dir)?,
+        default_branch: default_branch?,
         merging: merge_parents(repo_dir)?,
     }))
 }

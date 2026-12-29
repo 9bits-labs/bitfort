@@ -595,6 +595,48 @@ fn a_git_that_cannot_say_whether_history_is_shallow_is_refused() {
         ));
 }
 
+/// The git calls of a roster check run at the same time where they can. Each one that fails still
+/// refuses the command with git's own reason, and never reads as an empty answer.
+#[test]
+fn every_git_call_of_a_read_that_fails_refuses_it() {
+    let f = init_git_project();
+    bf(f.dir.path(), &f.id)
+        .args(["set", "KEY=value"])
+        .assert()
+        .success();
+    git_commit_all(f.dir.path(), "a value");
+    let bin = tempfile::tempdir().unwrap();
+    fake_program(
+        bin.path(),
+        "git",
+        &format!(
+            "#!/bin/sh\nfor a do\n  if [ \"$a\" = \"$FAIL_ON\" ]; then echo planned failure >&2; \
+             exit 128; fi\ndone\nexec '{}' \"$@\"\n",
+            real_git().display()
+        ),
+    );
+    let get = |fail_on: &str| {
+        bf(f.dir.path(), &f.id)
+            .env("PATH", path_with(bin.path()))
+            .env("FAIL_ON", fail_on)
+            .args(["get", "KEY"])
+            .assert()
+    };
+    get("nothing").success().stdout("value\n");
+    for call in [
+        "rev-parse",
+        "ls-files",
+        "--batch-check=%(objectname)",
+        "for-each-ref",
+        "check-attr",
+        "--batch",
+    ] {
+        let failed = get(call).failure().stdout("");
+        let stderr = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+        assert!(stderr.contains("planned failure"), "{call}: {stderr}");
+    }
+}
+
 #[test]
 fn init_off_tty_makes_no_git_commit() {
     // The git step is interactive-only. Off a terminal, even inside a repo, init must not

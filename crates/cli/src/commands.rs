@@ -3527,6 +3527,9 @@ enum VaultState {
     Replayed(Replay),
     /// The file is missing or damaged - not a key problem.
     Unreadable(String),
+    /// Git or another command wrote the file while this one ran, so it was not checked. Kept apart
+    /// from [`VaultState::Unreadable`]: the file can be good, and the way out is to run again.
+    Changed(String),
     /// A 0.3 vault in a history that holds a 0.4 one ([`bitfort_core::Error::OldVaultFormat`]).
     OldFormat {
         why: String,
@@ -3597,7 +3600,15 @@ impl VaultState {
                 why: e.to_string(),
                 former_member,
             },
-            Err(e) => Self::Unreadable(e.to_string()),
+            Err(e) => Self::not_read(&e),
+        }
+    }
+
+    /// The state for an error that says nothing about who wrote the vault.
+    fn not_read(e: &bitfort_core::Error) -> Self {
+        match e {
+            bitfort_core::Error::ChangedOnDisk { .. } => Self::Changed(e.to_string()),
+            _ => Self::Unreadable(e.to_string()),
         }
     }
 
@@ -3656,7 +3667,7 @@ impl VaultState {
                 read_only: matches!(key, LocalKey::ReadOnly(_)),
             }
             .or_replayed(project.vault_file_replaced_by(env, verified)),
-            Err(e) => Self::Unreadable(e.to_string()),
+            Err(e) => Self::not_read(&e),
         }
     }
 
@@ -3686,6 +3697,7 @@ impl VaultState {
                 | Self::WrongAudience(_)
                 | Self::NotAddressed(_)
                 | Self::Unreadable(_)
+                | Self::Changed(_)
                 | Self::OldFormat { .. }
                 | Self::Conflicted { .. }
                 | Self::ProcessControl(_)
@@ -3719,6 +3731,7 @@ impl VaultState {
             | Self::NotAddressed(_)
             | Self::Replayed(_)
             | Self::Unreadable(_)
+            | Self::Changed(_)
             | Self::OldFormat { .. }
             | Self::Conflicted { .. }
             | Self::NoRoster => false,
@@ -3789,6 +3802,7 @@ impl VaultState {
             | Self::NotAddressed(_)
             | Self::Replayed(_)
             | Self::Unreadable(_)
+            | Self::Changed(_)
             | Self::OldFormat { .. }
             | Self::Conflicted { .. }
             | Self::IdentityUnusable(_)
@@ -3855,6 +3869,7 @@ impl VaultState {
                 ),
             ),
             Self::Unreadable(why) => (Level::Fail, format!("unreadable - {why}")),
+            Self::Changed(why) => (Level::Fail, format!("not checked - {why}")),
             Self::Conflicted { why, .. } => (Level::Fail, format!("unresolved merge - {why}")),
             Self::NoIdentity => (
                 Level::Warn,
@@ -3905,6 +3920,9 @@ impl VaultState {
                 "the vault is missing or damaged - restore it from git history; `{}` fails on this state too",
                 bitfort("verify")
             )),
+            Self::Changed(_) => Some(
+                "the vault changed while this command ran - run this command again".to_string(),
+            ),
             Self::OldFormat {
                 former_member: true,
                 ..
@@ -4021,6 +4039,9 @@ impl VaultState {
             }
             Self::Unreadable(why) => {
                 json!({ "unlocked": false, "reason": "unreadable", "error": why })
+            }
+            Self::Changed(why) => {
+                json!({ "unlocked": false, "reason": "changed", "error": why })
             }
             Self::OldFormat { why, .. } => {
                 json!({ "unlocked": false, "reason": "old-format", "error": why })

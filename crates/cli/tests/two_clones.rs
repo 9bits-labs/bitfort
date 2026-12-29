@@ -5,7 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::{bf, git, git_commit_all, git_try, head, invite_for, on_terminal, raw_bf};
+use crate::common::{
+    bf, git, git_commit_all, git_try, head, invite_for, json_ok, on_terminal, raw_bf,
+};
 use bitfort_core::Identity;
 use predicates::prelude::*;
 use tempfile::TempDir;
@@ -517,6 +519,36 @@ fn stopped_on_two_member_adds(pull: &[&str]) -> Team {
     git_commit_all(&t.bob_dir, "add dan");
     assert!(!git_try(&t.bob_dir, pull));
     t
+}
+
+/// Regression: the next step of `status` left out the command that the other commands suggest, so
+/// in a rebase it never said how to take the remote's side.
+#[test]
+fn status_gives_the_first_command_of_the_way_out() {
+    for (pull, first) in [
+        (
+            &["pull", "-q", "--no-rebase", "--no-edit"][..],
+            "Start with `git merge --abort && git pull --rebase`.".to_string(),
+        ),
+        (
+            &["pull", "-q", "--rebase"],
+            format!("Start with `git checkout HEAD -- '.bitfort/environments/{ENV}'`."),
+        ),
+    ] {
+        let t = stopped_on_two_member_adds(pull);
+        bf(&t.bob_dir, &t.bob)
+            .arg("status")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(&first));
+        let mut on_tty = raw_bf(&t.bob_dir, &t.bob);
+        on_tty.arg("status");
+        let (_, seen) = on_terminal(on_tty);
+        assert!(seen.contains(&first), "{seen}");
+        let json = json_ok(bf(&t.bob_dir, &t.bob).args(["status", "--json"]).assert());
+        let step = json["next_step"].as_str().unwrap();
+        assert!(step.ends_with(&first), "{step}");
+    }
 }
 
 /// Regression: after a refusal with `--dir`, the printed `git merge --abort` had no `-C`, so a

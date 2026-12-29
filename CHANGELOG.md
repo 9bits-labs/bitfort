@@ -16,6 +16,8 @@ into that version's GitHub release notes.
 - The Git commands in a message start with `git -C <folder>` when you are not in that folder. After a
   refusal with `--dir`, a pasted `git merge --abort` stopped the open merge of the repository you
   were in.
+- The next step of `status` for a conflict in the roster includes the first command to run. In a
+  rebase it did not show how to take the remote's side.
 
 ## 0.6.0 - 2026-12-29
 

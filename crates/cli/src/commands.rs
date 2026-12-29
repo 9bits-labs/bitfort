@@ -3161,10 +3161,7 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     let roster_step;
     let next_step = match &roster {
         Err(e) if is_roster_conflict(e) => {
-            // One line there, as every other next step.
-            roster_step = roster_conflict(project, env, e)
-                .to_string()
-                .replace('\n', " ");
+            roster_step = crate::ui::one_line(&roster_conflict(project, env, e));
             &roster_step
         }
         Err(_) => {

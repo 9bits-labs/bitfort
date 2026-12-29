@@ -773,10 +773,24 @@ fn agent_refuses_a_terminal_and_changes_nothing() {
         "a secret reached the terminal despite the guard:\n{seen}"
     );
     assert!(
-        seen.contains("bitfort member add --agent 'bot' > ~/agent.key"),
+        seen.contains("bitfort member add --agent='bot' > ~/agent.key"),
         "wrong try command:\n{seen}"
     );
     assert_eq!(roster_version(f.dir.path(), "development"), 1);
+}
+
+/// Regression: the printed command was `--agent '-bot'`, which the parser reads as a flag.
+#[test]
+fn the_command_for_an_agent_whose_name_starts_with_a_dash_is_accepted() {
+    let f = init_project();
+    let mut on_tty = raw_bf(f.dir.path(), &f.id);
+    on_tty.args(["member", "add", "--agent=-bot"]);
+    let (_, seen) = on_terminal(on_tty);
+    assert!(seen.contains("member add --agent='-bot' >"), "{seen}");
+    bf(f.dir.path(), &f.id)
+        .args(["member", "add", "--agent=-bot"])
+        .assert()
+        .success();
 }
 
 #[test]

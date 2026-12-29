@@ -2398,7 +2398,8 @@ pub fn member_add_agent(
         let add = suggested(
             &opened.project,
             env,
-            &format!("member add --agent {quoted}"),
+            // With `=`, or a name that starts with `-` is read as a flag.
+            &format!("member add --agent={quoted}"),
         );
         let redirect = if ui.json() {
             format!("(umask 077; {add} --json > ~/agent.json)")

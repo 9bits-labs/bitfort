@@ -18,6 +18,7 @@ into that version's GitHub release notes.
   were in.
 - The next step of `status` for a conflict in the roster includes the first command to run. In a
   rebase it did not show how to take the remote's side.
+- The command that `member add --agent` suggests on a terminal works for a name that starts with `-`.
 
 ## 0.6.0 - 2026-12-29
 

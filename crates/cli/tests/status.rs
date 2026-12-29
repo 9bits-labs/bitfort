@@ -1153,3 +1153,49 @@ fn status_says_to_remove_a_refused_name_before_import() {
         .assert()
         .failure();
 }
+
+/// A vault that git writes while `status` or `verify` runs was not checked. It is not a damaged
+/// one, which the user would restore from git.
+#[cfg(unix)]
+#[test]
+fn a_vault_that_changes_during_the_check_is_not_called_damaged() {
+    let f = init_git_project();
+    let root = f.dir.path();
+    let commit = |value: &str| {
+        bf(root, &f.id)
+            .args(["set", "--yes", &format!("TOKEN={value}")])
+            .assert()
+            .success();
+        git_commit_all(root, value);
+        git_out(root, &["rev-parse", "HEAD"]).trim().to_string()
+    };
+    let start = commit("value-one");
+    let end = commit("value-two");
+    let run = |args: &[&str], opens: bool| {
+        git(root, &["reset", "-q", "--hard", &start]);
+        // With no history kept from an earlier run, each run walks it, and so asks `rev-list`.
+        let _ = std::fs::remove_file(root.join(".git/bitfort/history"));
+        let bin = tempfile::tempdir().unwrap();
+        moving_git(bin.path(), root, &end, "rev-list", false);
+        let mut cmd = bf(root, &f.id);
+        cmd.env("PATH", path_with(bin.path())).args(args);
+        if !opens {
+            // An identity that does not load, so the vault is checked with no key.
+            cmd.env("BITFORT_IDENTITY", "not-a-key");
+        }
+        let out = cmd.output().unwrap();
+        assert!(!bin.path().join("armed").exists(), "did not move: {out:?}");
+        out
+    };
+    for opens in [true, false] {
+        let out = run(&["status", "--json"], opens);
+        let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(status["vault"]["reason"], "changed", "{status}");
+        let step = status["next_step"].as_str().unwrap();
+        assert!(step.contains("run this command again"), "{step}");
+
+        let out = run(&["verify"], opens);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(format!("{out:?}").contains("Run it again"), "{out:?}");
+    }
+}

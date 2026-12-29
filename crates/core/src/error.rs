@@ -85,8 +85,8 @@ pub enum Error {
     /// The environment's files changed while one command read them, or between its read and its
     /// write.
     #[error(
-        "the files of '{env}' changed while this command ran, so it wrote nothing\nAnother command, \
-         or git, wrote them after this one read them. Run this command again."
+        "the files of '{env}' changed while this command ran\nAnother command, or git, wrote them \
+         after this one read them. This command wrote nothing. Run it again."
     )]
     ChangedOnDisk { env: String },
 

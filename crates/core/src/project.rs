@@ -156,6 +156,18 @@ pub struct Verified {
 }
 
 impl Verified {
+    /// Refuse `armored`, read from `vault.enc`, when it is not the file that was there before git
+    /// named HEAD: the history that was read says nothing about a later one.
+    fn refuse_another_vault(&self, env: &str, armored: &[u8]) -> Result<()> {
+        let [_, _, vault] = &self.on_disk;
+        if vault.as_deref() == Some(&crate::history::digest(armored)) {
+            return Ok(());
+        }
+        Err(Error::ChangedOnDisk {
+            env: env.to_string(),
+        })
+    }
+
     /// The maintainer who signed the roster, as the roster before it lists them, or version 1
     /// itself. `None` for one of schema 1, which does not say (docs/SPEC.md §4.3).
     pub fn signer(&self) -> Option<&Member> {
@@ -1604,6 +1616,7 @@ impl Project {
         // Name the file: a bare `No such file or directory` from `set`/`rotate`/`import`
         // gives the user nothing to act on.
         let armored = std::fs::read_to_string(&path).map_err(|e| Error::file("read", &path, e))?;
+        verified.refuse_another_vault(env, armored.as_bytes())?;
         if self.is_one_side(armored.as_bytes(), verified)? {
             return Err(Error::OpenMerge {
                 env: env.to_string(),
@@ -1729,6 +1742,7 @@ impl Project {
         let Some(armored) = self.vault_on_disk(env)? else {
             return Ok(None);
         };
+        verified.refuse_another_vault(env, &armored)?;
         let replaced = crate::vault::version(&armored).and_then(|version| {
             // Who signed a version takes a key to read.
             first_replacement(&verified.vault_histories, &listings, &version, |_| true)
@@ -3864,6 +3878,7 @@ mod tests {
             .save_vault("development", &vault, &verified, &id)
             .unwrap();
 
+        let verified = project.verify_roster("development").unwrap();
         let reloaded = project.load_vault("development", &id, &verified).unwrap();
         assert_eq!(reloaded.vars().get("API_KEY").unwrap(), "sk-123");
         assert_eq!(reloaded.provenance().unwrap().signer, "alice");
@@ -3925,6 +3940,11 @@ mod tests {
         )
         .unwrap();
 
+        assert!(matches!(
+            project.load_vault("development", &alice, &verified),
+            Err(Error::ChangedOnDisk { .. })
+        ));
+        let verified = project.verify_roster("development").unwrap();
         let err = project
             .load_vault("development", &alice, &verified)
             .unwrap_err();
@@ -6560,7 +6580,6 @@ mod tests {
         // A merge that stopped on the file left both sides in it. The parse error that causes
         // names a `<` ("expected `,` or `}`", "Invalid symbol 60"), and not the merge.
         let (_dir, project, id) = init_project();
-        let verified = project.verify_roster("development").unwrap();
         let conflict = |path: &Path| {
             let text = std::fs::read_to_string(path).unwrap_or_default();
             let text = format!("<<<<<<< HEAD\n{text}=======\n{text}>>>>>>> side\n");
@@ -6576,12 +6595,20 @@ mod tests {
 
         let vault = project.vault_path("development");
         conflict(&vault);
+        let verified = project.verify_roster("development").unwrap();
         named(
             project
                 .load_vault("development", &id, &verified)
                 .unwrap_err(),
             &vault,
         );
+        // Damage with no marker keeps the error it had, here and for the roster below.
+        std::fs::write(&vault, "not armor").unwrap();
+        let verified = project.verify_roster("development").unwrap();
+        assert!(matches!(
+            project.load_vault("development", &id, &verified),
+            Err(Error::Decrypt(_))
+        ));
         let chain = project.chain_path("development");
         conflict(&chain);
         named(project.load_chain("development").unwrap_err(), &chain);
@@ -6589,16 +6616,10 @@ mod tests {
         conflict(&roster);
         named(project.load_roster("development").unwrap_err(), &roster);
 
-        // Damage with no marker keeps the error it had.
         std::fs::write(&roster, "{").unwrap();
         assert!(matches!(
             project.load_roster("development"),
             Err(Error::Serde(_))
-        ));
-        std::fs::write(&vault, "not armor").unwrap();
-        assert!(matches!(
-            project.load_vault("development", &id, &verified),
-            Err(Error::Decrypt(_))
         ));
     }
 
@@ -6680,9 +6701,9 @@ mod tests {
             .unwrap()
             .replace('\n', "\r\n");
         unmerge_vault(&project, &[(2, &ours_id), (3, &theirs_id)]);
-        let verified = project.verify_roster("development").unwrap();
         for side in [ours.clone(), theirs, crlf.into_bytes()] {
             std::fs::write(&path, side).unwrap();
+            let verified = project.verify_roster("development").unwrap();
             assert!(matches!(
                 project.load_vault("development", &id, &verified),
                 Err(Error::OpenMerge { .. })
@@ -6694,6 +6715,7 @@ mod tests {
 
         // Written again, it is the result of the merge, though the entry is still unmerged.
         rewrite();
+        let verified = project.verify_roster("development").unwrap();
         assert!(project.load_vault("development", &id, &verified).is_ok());
         assert!(!project
             .vault_awaits_merge("development", &verified)

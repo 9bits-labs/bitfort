@@ -29,6 +29,8 @@ into that version's GitHub release notes.
 - The next step of `status` for a conflict in the roster includes the first command to run. In a
   rebase it did not show how to take the remote's side.
 - The command that `member add --agent` suggests on a terminal works for a name that starts with `-`.
+- A vault that changes while a command checks it is refused, and the message says to run the command
+  again.
 - When git ends before it has read its input, the command says so and gives git's reason. It could end
   with exit code 141 and no message. No value was printed then.
 

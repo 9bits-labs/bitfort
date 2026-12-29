@@ -39,6 +39,11 @@ with dist) builds, signs, notarizes and publishes; these are the steps around it
 Watch it with `gh run watch <run id>`. The macOS jobs sign the binaries with the Developer ID,
 then send them to Apple for notarization and wait up to 30 minutes for the answer.
 
+A macOS job that gets no runner ends as `cancelled` after 15 minutes, with no step run.
+`rerun-lost-jobs.yml` runs it again, up to 10 attempts in all, so wait for it. After the tenth, use
+`gh run rerun <run id> --failed`. A self-hosted Mac is not a way out: section 4 verifies the files
+with `--deny-self-hosted-runners`.
+
 ## 4. Verify the release
 
 Download every file into an empty folder:

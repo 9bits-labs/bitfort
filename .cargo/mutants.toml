@@ -96,6 +96,9 @@ exclude_re = [
   'git\.rs:\d+:\d+: replace && with \|\| in (locate|commits_named)$',
   # The slice starts one or two bytes earlier, in the first field of the record, which is not read.
   'git\.rs:\d+:\d+: replace \+ with [-*] in path_history$',
+  # Compiled only on macOS, where a_git_that_ends_before_it_reads_its_input_is_reported catches one
+  # that does nothing.
+  'git\.rs:\d+:\d+: .* no_sigpipe_from( -> .*)?$',
   # Compiled only where paths are not bytes, so on no platform that the tests run on.
   'git\.rs:\d+:\d+: replace path_from_bytes -> PathBuf with Default::default\(\)$',
   # A roster at the highest version found so far gives that version again.

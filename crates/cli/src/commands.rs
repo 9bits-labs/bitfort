@@ -1629,7 +1629,7 @@ pub fn list_all(ui: &Ui, start: Option<&Path>) -> Result<()> {
     let mut locked = Vec::new();
     // Listed in `config.toml` with no file on disk, as `scan` finds one.
     let mut no_files = Vec::new();
-    let view = RepoView::default();
+    let view = project.view(&all);
     for env in all.iter().map(String::as_str) {
         if !project.environment_exists(env) {
             no_files.push(env);
@@ -1819,7 +1819,7 @@ pub fn scan(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<i32> {
     // Nothing staged needs no identity, so an empty commit asks for no keychain access.
     if !staged.is_empty() {
         let key = load_key()?;
-        let view = RepoView::default();
+        let view = project.view(&envs);
         for env in envs {
             // Listed in `config.toml` with no file on disk: no local file holds its values, so
             // there is nothing to match. An environment with only some of its files still fails
@@ -2177,7 +2177,7 @@ pub fn env_list(ui: &Ui, start: Option<&Path>) -> Result<()> {
     let project = discover(start)?;
     let config = project.load_config()?;
     let all = every_environment(&project, &config)?;
-    let view = RepoView::default();
+    let view = project.view(&all);
 
     if ui.json() {
         let envs: Vec<_> = all
@@ -3296,8 +3296,9 @@ impl Plaintext {
         let ignore = project.load_scan_ignore()?;
         let mut matcher = scan::Matcher::default();
         let (mut checked, mut not_checked) = (Vec::new(), Vec::new());
-        let view = RepoView::default();
-        for name in project.environments_on_disk()? {
+        let names = project.environments_on_disk()?;
+        let view = project.view(&names);
+        for name in names {
             let other = (name != env).then(|| {
                 key.and_then(|key| {
                     let verified = project.verify_roster_for_vault_in(&view, &name).ok()?;

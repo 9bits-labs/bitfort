@@ -839,3 +839,62 @@ fn an_environment_that_moves_during_a_command_is_checked_with_new_answers() {
         assert!(!text(&out).contains("FAILED"), "{args:?}: {}", text(&out));
     }
 }
+
+/// Regression: an environment that has no files when a command starts is in none of the answers kept
+/// from then, so files that arrive during the command are checked with new answers.
+#[cfg(unix)]
+#[test]
+fn an_older_vault_of_an_environment_that_arrives_during_a_command_is_refused() {
+    let f = project_with_secret();
+    let root = f.dir.path();
+    bf(root, &f.id)
+        .args(["env", "add", "staging"])
+        .assert()
+        .success();
+    let folder = root.join(".bitfort/environments/staging");
+    let aside = tempfile::tempdir().unwrap();
+    fs::rename(&folder, aside.path().join("staging")).unwrap();
+    git_commit_all(root, "listed with no files");
+    let no_files = git_out(root, &["rev-parse", "HEAD"]);
+    std::os::unix::fs::symlink("elsewhere", &folder).unwrap();
+    git_commit_all(root, "a link");
+    let link = git_out(root, &["rev-parse", "HEAD"]);
+    fs::remove_file(&folder).unwrap();
+    fs::rename(aside.path().join("staging"), &folder).unwrap();
+    let commit = |value: &str| {
+        bf(root, &f.id)
+            .args(["set", "--yes", "--env", "staging", value])
+            .assert()
+            .success();
+        git_commit_all(root, value);
+        git_out(root, &["rev-parse", "HEAD"])
+    };
+    let older = commit("TOKEN=value-one");
+    commit("TOKEN=value-two");
+    git(root, &["checkout", "-q", older.trim(), "--", ".bitfort"]);
+    git_commit_all(root, "older vault");
+    let end = git_out(root, &["rev-parse", "HEAD"]);
+    for (args, start) in [
+        (&["scan", "--staged"][..], &no_files),
+        (&["scan", "--staged"], &link),
+        (&["list", "--all"], &no_files),
+        (&["list", "--all"], &link),
+    ] {
+        git(root, &["reset", "-q", "--hard", start.trim()]);
+        stage(root, "notes.txt", "nothing here\n");
+        let bin = tempfile::tempdir().unwrap();
+        moving_git(bin.path(), root, end.trim(), "check-attr", false);
+        let out = bf(root, &f.id)
+            .env("PATH", path_with(bin.path()))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!bin.path().join("armed").exists(), "{args:?} did not move");
+        assert!(!out.status.success(), "{args:?}: {}", text(&out));
+        assert!(
+            text(&out).contains("repeats an older version"),
+            "{args:?}: {}",
+            text(&out)
+        );
+    }
+}

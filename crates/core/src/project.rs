@@ -939,11 +939,14 @@ fn tracked_repair(tracked: &str, exact: &str) -> String {
 }
 
 /// What git answers about the repository as a whole, the same for every environment. A command that
-/// verifies several environments and writes nothing passes one to
+/// verifies several environments and writes nothing passes one from [`Project::view`] to
 /// [`Project::verify_roster_in`], so git is asked once. After a write, take a new one.
 /// Only an answer is kept: a question that failed is asked again, and fails for each environment.
 #[derive(Default)]
 pub struct RepoView {
+    /// The files of each environment as they were before git was asked. The answers say nothing
+    /// about later ones. `None` in a view for one environment, which is asked for its files itself.
+    files: Option<HashMap<String, EnvFiles>>,
     /// From [`Project::indexed_files`].
     index: OnceLock<Vec<git::IndexEntry>>,
     /// From [`Project::repo_state`].
@@ -3138,6 +3141,20 @@ impl Project {
         self.verify_roster_in(&RepoView::default(), env)
     }
 
+    /// A view for a command that verifies each of `envs`, taken before the first of them.
+    pub fn view(&self, envs: &[String]) -> RepoView {
+        let files = envs
+            .iter()
+            // One that is refused for a link is not read. Its own check gives the reason.
+            .filter(|env| self.refuse_redirected_paths(env, None).is_ok())
+            .map(|env| (env.clone(), self.env_files(env)))
+            .collect();
+        RepoView {
+            files: Some(files),
+            ..RepoView::default()
+        }
+    }
+
     /// [`Self::verify_roster`] with the answers about the repository in `view`.
     pub fn verify_roster_in(&self, view: &RepoView, env: &str) -> Result<Verified> {
         self.verify(view, env, false)
@@ -3158,9 +3175,10 @@ impl Project {
     /// [`Self::verify_roster`], reading the vault's history too where `with_vault` asks for it. What
     /// the walks found is saved for later runs, also when the roster is refused.
     ///
-    /// A commit can land between the answers in `view` and the read of the files. Where the files
-    /// changed meanwhile, or a refusal rests on answers kept from another environment, the
-    /// environment is checked once more with new answers.
+    /// A commit can land between the answers in `view` and the read of the files. Files that are
+    /// not the ones from before those answers, and any refusal that rests on answers kept from
+    /// another environment, are checked once more with new answers. A refusal on new answers
+    /// stands, also when a change of the files between two questions to git caused it.
     fn verify(&self, view: &RepoView, env: &str, with_vault: bool) -> Result<Verified> {
         let reused = view.index.get().is_some();
         let mut verified = self.verify_unsaved(view, env, with_vault);
@@ -3174,9 +3192,17 @@ impl Project {
     fn verify_unsaved(&self, view: &RepoView, env: &str, with_vault: bool) -> Result<Verified> {
         let root = self.git_root()?;
         self.refuse_redirected_paths(env, root.as_deref())?;
-        // Before git names HEAD: a change of the files after this shows in the digests, and one
-        // before it in the history.
-        let on_disk = self.env_files(env);
+        // From before git names HEAD: a change of the files after this shows in the digests, and
+        // one before it in the history.
+        let on_disk = match &view.files {
+            Some(files) => files
+                .get(env)
+                .cloned()
+                .ok_or_else(|| Error::ChangedOnDisk {
+                    env: env.to_string(),
+                })?,
+            None => self.env_files(env),
+        };
         // Each answer is used, and its failure reported, where the checks below come to it.
         let (index, own) = git::at_once(
             || kept(&view.index, || self.indexed_files(root.as_deref())),

@@ -69,9 +69,11 @@ mutant, and `.config/nextest.toml` sets the order of the tests. `deny.yml` runs 
 and each week; `deny.toml` holds the rules and the reason for each ignored advisory.
 `release.yml` builds the release archives (macOS and static-musl Linux, arm64 and x86_64) and the
 Homebrew formula with dist (`dist-workspace.toml`) on each pull request that changes more than
-documents (`paths-ignore` lists them), and publishes them on a version tag; its header lists the
-hand edits that `dist generate` would undo. The formula job runs only for a stable tag, so
-`formula-rehearsal.yml` runs its commit step against a branch of the tap, then installs from it, for
+documents (`paths-ignore` lists them), and publishes them on a version tag. A pull request builds
+the macOS archives only when it changes a release file (`scripts/release-matrix.sh` lists them,
+`scripts/test-release-matrix.sh` tests it, and `lint.yml` runs that test); the macOS job of ci.yml
+builds both macOS targets each time. The header of release.yml lists the hand edits that
+`dist generate` would undo. The formula job runs only for a stable tag, so `formula-rehearsal.yml` runs its commit step against a branch of the tap, then installs from it, for
 each pull request that changes release.yml.
 `rerun-lost-jobs.yml` runs the failed jobs of a `ci` or `release` run again when GitHub gave them no
 runner; it never repeats a job that failed in a step. `scripts/test-rerun-lost-jobs.sh` tests its logic,

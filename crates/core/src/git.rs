@@ -1178,7 +1178,7 @@ pub fn path_history<I: Clone>(
         .map(|(at, rel)| (rel.as_slice(), at))
         .collect();
     let malformed = || Error::Git("git diff-tree wrote a record this build cannot read".into());
-    for pathspecs in argument_lists(rel_paths) {
+    for pathspecs in argument_lists(rel_paths.iter().map(|path| literal(path))) {
         let mut cmd = git_command(repo_dir);
         cmd.args([
             // On macOS git composes the Unicode of its arguments, so a path that a tree holds
@@ -1388,21 +1388,22 @@ fn line_pathspecs(rel_path: &[u8]) -> Vec<Vec<u8>> {
 /// arguments and the environment together, and Linux commonly 2 MiB.
 const MAX_ARGUMENTS: usize = 256 << 10;
 
-/// The [`literal`] pathspecs of `rel_paths`, cut into lists that one git process each can take.
-fn argument_lists(rel_paths: &[Vec<u8>]) -> Vec<Vec<std::ffi::OsString>> {
+/// `args`, cut into lists that one git process each can take.
+fn argument_lists(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<Vec<std::ffi::OsString>> {
     let mut lists: Vec<Vec<std::ffi::OsString>> = Vec::new();
     let mut room = 0;
-    for rel in rel_paths {
-        let spec = literal(rel);
+    for arg in args {
         // Each argument takes its end byte and a pointer too.
-        let size = spec.len() + 1 + size_of::<usize>();
+        let size = arg.len() + 1 + size_of::<usize>();
         if size > room {
             lists.push(Vec::new());
             room = MAX_ARGUMENTS;
         }
         room = room.saturating_sub(size);
         if let Some(list) = lists.last_mut() {
-            list.push(spec);
+            list.push(arg);
         }
     }
     lists
@@ -2278,17 +2279,23 @@ pub fn refused_attributes(
     repo_dir: &Path,
     paths: &[&str],
 ) -> Result<Vec<(String, String, String)>> {
-    let mut args = vec![
-        "check-attr",
-        "-z",
-        "working-tree-encoding",
-        "filter",
-        "ident",
-        MERGE_ATTRIBUTE,
-        "--",
-    ];
-    args.extend_from_slice(paths);
-    let out = git_checked(repo_dir, &args, "git check-attr")?;
+    // Arguments, not stdin: on macOS git composes the Unicode of an argument only, as it does for
+    // the path it stores, and a rule for a folder stored decomposed on disk applies to that path.
+    let mut out = Vec::new();
+    for list in argument_lists(paths.iter().map(std::ffi::OsString::from)) {
+        let mut cmd = git_command(repo_dir);
+        cmd.args([
+            "check-attr",
+            "-z",
+            "working-tree-encoding",
+            "filter",
+            "ident",
+            MERGE_ATTRIBUTE,
+            "--",
+        ])
+        .args(list);
+        out.extend(checked(&mut cmd, "git check-attr")?);
+    }
     let fields: Vec<String> = out
         .split(|&b| b == 0)
         .map(|field| String::from_utf8_lossy(field).into_owned())
@@ -2537,7 +2544,7 @@ mod tests {
         let paths: Vec<Vec<u8>> = (0..MAX_ARGUMENTS / 256 + 1)
             .map(|n| format!("{n:0>width$}", width = 256 - overhead).into_bytes())
             .collect();
-        let lists = argument_lists(&paths);
+        let lists = argument_lists(paths.iter().map(|path| literal(path)));
         let lengths: Vec<usize> = lists.iter().map(Vec::len).collect();
         assert_eq!(lengths, [paths.len() - 1, 1]);
         let held: Vec<_> = lists.into_iter().flatten().collect();
@@ -2545,8 +2552,8 @@ mod tests {
         assert!(held == all);
         // One that is over the limit alone still gets a list.
         let long = vec![b'a'; MAX_ARGUMENTS];
-        assert_eq!(argument_lists(&[long.clone(), long]).len(), 2);
-        assert!(argument_lists(&[]).is_empty());
+        assert_eq!(argument_lists([literal(&long), literal(&long)]).len(), 2);
+        assert!(argument_lists([]).is_empty());
     }
 
     #[test]
@@ -4507,6 +4514,34 @@ mod tests {
                 "{rule}"
             );
         }
+    }
+
+    /// Regression: the paths went to one process, and git did not start with this many.
+    #[test]
+    fn refused_attributes_takes_more_paths_than_one_process_takes_as_arguments() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        fs::write(repo.path().join(".gitattributes"), "last -merge\n").unwrap();
+        // 3 MB: macOS takes 1 MB of arguments, and Linux 2 MB by default.
+        let long = "d".repeat(200);
+        let mut paths: Vec<String> = (0..15_000).map(|n| format!("{long}/{n}")).collect();
+        paths.push("last".into());
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        assert_eq!(
+            refused_attributes(repo.path(), &paths).unwrap(),
+            [("last".into(), "merge".into(), "unset".into())]
+        );
+    }
+
+    /// Git stores the file under the composed name, where the rule applies.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refused_attributes_reads_the_rule_for_a_decomposed_path() {
+        let repo = tempfile::tempdir().unwrap();
+        init_at(repo.path());
+        fs::write(repo.path().join(".gitattributes"), "caf\u{e9}/f -merge\n").unwrap();
+        let refused = refused_attributes(repo.path(), &["cafe\u{301}/f"]).unwrap();
+        assert_eq!(refused.len(), 1, "{refused:?}");
     }
 
     #[test]

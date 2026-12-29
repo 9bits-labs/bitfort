@@ -6,6 +6,11 @@ into that version's GitHub release notes.
 
 ## Unreleased
 
+- Commands are faster. Git questions that do not depend on each other are asked at the same time, so
+  `run`, `get`, `list` and `verify` take about 18 ms in place of 30 ms on a Mac. `scan --staged`,
+  `env list` and `list --all` read the Git index and the branches once for all environments. With
+  three environments, `scan --staged` takes about 41 ms in place of 84 ms, and `env list` about 26 ms
+  in place of 73 ms.
 - The check of a long roster history is faster: each member key is parsed once. In a project with 40
   members and 40 roster versions, `get` takes about 120 ms in place of 180 ms.
 

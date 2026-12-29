@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use bitfort_core::git::{Operation, Replacement};
 use bitfort_core::keystore::LocalKey;
 use bitfort_core::project::{
-    read_capped, read_capped_text, AgentFile, DotenvFile, HookInstall, MergeBase, Replay,
+    read_capped, read_capped_text, AgentFile, DotenvFile, HookInstall, MergeBase, Replay, RepoView,
     VaultConflict, Verified, FILE_LIMIT,
 };
 use bitfort_core::resolve::Conflict;
@@ -179,7 +179,12 @@ pub fn init(
         && ui.offer(&format!("Found .env - import it into '{env}'?")) == Some(true)
     {
         let import = open(Some(&root), Some(&env)).and_then(|opened| {
-            let verified = verify_quietly_or_refuse(&opened.project, &opened.env, "import")?;
+            let verified = verify_quietly_or_refuse(
+                &RepoView::default(),
+                &opened.project,
+                &opened.env,
+                "import",
+            )?;
             let from = ImportFrom::Dotenv;
             store_import(
                 ui,
@@ -1624,12 +1629,13 @@ pub fn list_all(ui: &Ui, start: Option<&Path>) -> Result<()> {
     let mut locked = Vec::new();
     // Listed in `config.toml` with no file on disk, as `scan` finds one.
     let mut no_files = Vec::new();
+    let view = RepoView::default();
     for env in all.iter().map(String::as_str) {
         if !project.environment_exists(env) {
             no_files.push(env);
             continue;
         }
-        let verified = verify_or_refuse(&project, env, "list secrets")?;
+        let verified = verify_or_refuse_in(&view, &project, env, "list secrets")?;
         match open_vault(&project, env, &key, &verified, Use::Read) {
             Ok(vault) => {
                 for name in vault.vars().keys() {
@@ -1813,6 +1819,7 @@ pub fn scan(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<i32> {
     // Nothing staged needs no identity, so an empty commit asks for no keychain access.
     if !staged.is_empty() {
         let key = load_key()?;
+        let view = RepoView::default();
         for env in envs {
             // Listed in `config.toml` with no file on disk: no local file holds its values, so
             // there is nothing to match. An environment with only some of its files still fails
@@ -1821,7 +1828,7 @@ pub fn scan(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<i32> {
                 no_files.push(env);
                 continue;
             }
-            let verified = verify_or_refuse(&project, &env, "scan staged files")?;
+            let verified = verify_or_refuse_in(&view, &project, &env, "scan staged files")?;
             let vault = match open_vault(&project, &env, &key, &verified, Use::Read) {
                 Ok(vault) => vault,
                 Err(e) if matches!(e.downcast_ref(), Some(bitfort_core::Error::NotARecipient)) => {
@@ -2170,6 +2177,7 @@ pub fn env_list(ui: &Ui, start: Option<&Path>) -> Result<()> {
     let project = discover(start)?;
     let config = project.load_config()?;
     let all = every_environment(&project, &config)?;
+    let view = RepoView::default();
 
     if ui.json() {
         let envs: Vec<_> = all
@@ -2180,7 +2188,7 @@ pub fn env_list(ui: &Ui, start: Option<&Path>) -> Result<()> {
                     "default": *env == config.default_env,
                     "listed": config.has_env(env),
                 });
-                let verified = project.verify_roster(env);
+                let verified = project.verify_roster_in(&view, env);
                 merge_roster_json(&mut o, verified.as_ref());
                 if let Ok(v) = &verified {
                     o["rollback_enforced"] = json!(v.guard.is_enforced());
@@ -2201,7 +2209,7 @@ pub fn env_list(ui: &Ui, start: Option<&Path>) -> Result<()> {
             } else {
                 String::new()
             };
-            let status = match project.verify_roster(env) {
+            let status = match project.verify_roster_in(&view, env) {
                 Ok(v) => format!("verified, {} member(s)", v.roster.members.len()),
                 Err(e) => format!("FAILED: {e}"),
             };
@@ -2231,7 +2239,7 @@ pub fn env_list(ui: &Ui, start: Option<&Path>) -> Result<()> {
         } else {
             env.clone()
         };
-        let (mut level, roster_col, mut status) = match project.verify_roster(env) {
+        let (mut level, roster_col, mut status) = match project.verify_roster_in(&view, env) {
             Ok(v) => (
                 Level::Ok,
                 format!("v{}", v.roster.roster_version),
@@ -3288,10 +3296,11 @@ impl Plaintext {
         let ignore = project.load_scan_ignore()?;
         let mut matcher = scan::Matcher::default();
         let (mut checked, mut not_checked) = (Vec::new(), Vec::new());
+        let view = RepoView::default();
         for name in project.environments_on_disk()? {
             let other = (name != env).then(|| {
                 key.and_then(|key| {
-                    let verified = project.verify_roster_for_vault(&name).ok()?;
+                    let verified = project.verify_roster_for_vault_in(&view, &name).ok()?;
                     Some(VaultState::open(project, &name, &verified, key))
                 })
             });
@@ -4097,7 +4106,18 @@ fn open(start: Option<&Path>, env: Option<&str>) -> Result<Opened> {
 /// `rotate`, `resolve`, `env add` and the membership commands all write in a shallow clone,
 /// and they used to do it with no word that anti-rollback was off.
 fn verify_or_refuse(project: &bitfort_core::Project, env: &str, action: &str) -> Result<Verified> {
-    let verified = verify_quietly_or_refuse(project, env, action)?;
+    verify_or_refuse_in(&RepoView::default(), project, env, action)
+}
+
+/// [`verify_or_refuse`] with the answers about the repository in `view`, for a command that
+/// verifies several environments.
+fn verify_or_refuse_in(
+    view: &RepoView,
+    project: &bitfort_core::Project,
+    env: &str,
+    action: &str,
+) -> Result<Verified> {
+    let verified = verify_quietly_or_refuse(view, project, env, action)?;
     if let Some(why) = verified.guard.warning() {
         eprintln!("warning: {why}");
     }
@@ -4107,11 +4127,12 @@ fn verify_or_refuse(project: &bitfort_core::Project, env: &str, action: &str) ->
 /// [`verify_or_refuse`] without the rollback warning, for the `init` wizard, which gives it after
 /// the commit offer.
 fn verify_quietly_or_refuse(
+    view: &RepoView,
     project: &bitfort_core::Project,
     env: &str,
     action: &str,
 ) -> Result<Verified> {
-    project.verify_roster_for_vault(env).map_err(|e| {
+    project.verify_roster_for_vault_in(view, env).map_err(|e| {
         let what = match e {
             bitfort_core::Error::Attributes(_) => {
                 format!("a Git attributes rule applies to the signed files of '{env}'")

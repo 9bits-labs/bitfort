@@ -918,6 +918,27 @@ pub enum MergeBase {
     Found(Box<Vault>),
 }
 
+/// What git answers about the repository as a whole, the same for every environment. A command that
+/// verifies several environments and writes nothing passes one to
+/// [`Project::verify_roster_in`], so git is asked once. After a write, take a new one.
+/// Only an answer is kept: a question that failed is asked again, and fails for each environment.
+#[derive(Default)]
+pub struct RepoView {
+    /// From [`Project::indexed_files`].
+    index: OnceLock<Vec<git::IndexEntry>>,
+    /// From [`Project::repo_state`].
+    state: OnceLock<git::RepoState>,
+}
+
+/// The value in `cell`, or the one `ask` gives, which it then holds.
+fn kept<T>(cell: &OnceLock<T>, ask: impl FnOnce() -> Result<T>) -> Result<&T> {
+    if let Some(value) = cell.get() {
+        return Ok(value);
+    }
+    let value = ask()?;
+    Ok(cell.get_or_init(|| value))
+}
+
 /// A located BitFort project. `root` is the directory that *contains* `.bitfort/`
 /// (typically the repo root), so `run` finds the vault from any subdirectory.
 #[derive(Debug, Clone)]
@@ -3106,28 +3127,43 @@ impl Project {
     /// could supply one. Callers refuse on `Err`; `--strict` additionally refuses a guard
     /// that is not enforced (docs/SPEC.md §4.3, §5.5).
     pub fn verify_roster(&self, env: &str) -> Result<Verified> {
-        let verified = self.verify(env, false);
-        self.histories.flush();
-        verified
+        self.verify_roster_in(&RepoView::default(), env)
+    }
+
+    /// [`Self::verify_roster`] with the answers about the repository in `view`.
+    pub fn verify_roster_in(&self, view: &RepoView, env: &str) -> Result<Verified> {
+        self.verify(view, env, false)
     }
 
     /// [`Self::verify_roster`] for a command that goes on to read the vault: the vault's history,
     /// which does not depend on the roster, is read at the same time as the roster's, and
     /// [`Self::vault_replaced_by`] finds it kept.
     pub fn verify_roster_for_vault(&self, env: &str) -> Result<Verified> {
-        let verified = self.verify(env, true);
+        self.verify_roster_for_vault_in(&RepoView::default(), env)
+    }
+
+    /// [`Self::verify_roster_for_vault`] with the answers about the repository in `view`.
+    pub fn verify_roster_for_vault_in(&self, view: &RepoView, env: &str) -> Result<Verified> {
+        self.verify(view, env, true)
+    }
+
+    /// [`Self::verify_roster`], reading the vault's history too where `with_vault` asks for it. What
+    /// the walks found is saved for later runs, also when the roster is refused.
+    fn verify(&self, view: &RepoView, env: &str, with_vault: bool) -> Result<Verified> {
+        let verified = self.verify_unsaved(view, env, with_vault);
         self.histories.flush();
         verified
     }
 
-    /// [`Self::verify_roster`], reading the vault's history too where `with_vault` asks for it.
-    fn verify(&self, env: &str, with_vault: bool) -> Result<Verified> {
+    fn verify_unsaved(&self, view: &RepoView, env: &str, with_vault: bool) -> Result<Verified> {
         let root = self.git_root()?;
         // Each answer is used, and its failure reported, where the checks below come to it.
-        let (index, own) =
-            git::at_once(|| self.indexed_files(root.as_deref()), || self.repo_state());
+        let (index, own) = git::at_once(
+            || kept(&view.index, || self.indexed_files(root.as_deref())),
+            || kept(&view.state, || self.repo_state()),
+        );
         let index = index?;
-        self.refuse_redirected_paths(env, root.as_deref(), &index)?;
+        self.refuse_redirected_paths(env, root.as_deref(), index)?;
         let config = self.load_config()?;
         let pin = AnchorPin::from_env()?;
         if let Some(pin) = &pin {
@@ -3136,20 +3172,20 @@ impl Project {
         let outers = match &root {
             Some(root) => {
                 let (attributes, copies) = git::at_once(
-                    || self.refuse_attributes(env, root, &index),
-                    || self.refuse_converted_copies(env, root, &index),
+                    || self.refuse_attributes(env, root, index),
+                    || self.refuse_converted_copies(env, root, index),
                 );
                 attributes?;
                 copies?;
                 let outers = git::superproject_roots(root)?;
-                self.refuse_a_copy(&config, root, &index, &outers)?;
+                self.refuse_a_copy(&config, root, index, &outers)?;
                 outers
             }
             None => Vec::new(),
         };
         let own_vault = root
             .as_deref()
-            .map(|root| self.history_rel(env, root, &index))
+            .map(|root| self.history_rel(env, root, index))
             .transpose()?;
         let side = |stage| {
             let path = own_vault.as_deref()?.as_bytes();
@@ -3166,7 +3202,7 @@ impl Project {
         // roster's walk runs, at the paths it was last read at, which the walk finds again: those
         // of a project that moved are read after the walk only the first time. A failure here
         // is left for that check to report.
-        let vault_walk = match (with_vault, &own, &root, &own_vault) {
+        let vault_walk = match (with_vault, own, &root, &own_vault) {
             (true, git::RepoState::Full { tips, .. }, Some(root), Some(rel)) => Some((
                 root,
                 &tips.head,
@@ -3187,7 +3223,7 @@ impl Project {
                 (&roster, &chain),
                 (&config, pin.as_ref()),
                 root.as_deref().zip(own_vault.as_deref()),
-                &own,
+                own,
                 &outers,
             )
         })?;

@@ -65,6 +65,22 @@ pub fn old_git(dir: &Path) {
     );
 }
 
+/// A `git` in `dir` that runs the one on `PATH` and adds a line with its arguments to the file this
+/// returns. Put `dir` first on `PATH` to use it.
+pub fn logging_git(dir: &Path) -> PathBuf {
+    let calls = dir.join("calls");
+    fake_program(
+        dir,
+        "git",
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            calls.display(),
+            real_git().display()
+        ),
+    );
+    calls
+}
+
 /// An initialized project plus the identity it was initialized with.
 pub struct Fixture {
     pub dir: TempDir,

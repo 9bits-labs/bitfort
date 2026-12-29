@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use crate::common::{
     self, bf, exit_within, fake_program, git, git_command, git_commit_all, init_git_project,
-    init_project, invite_for, mkfifo, open_pty, path_with, project, raw_bf, read_until, real_git,
-    sparse,
+    init_project, invite_for, logging_git, mkfifo, open_pty, path_with, project, raw_bf,
+    read_until, real_git, sparse,
 };
 use bitfort_core::Identity;
 use predicates::prelude::*;
@@ -1164,16 +1164,7 @@ fn a_command_run_again_reads_the_kept_history() {
         .success();
     git_commit_all(dir, "set API_KEY");
     let bin = tempfile::tempdir().unwrap();
-    let calls = bin.path().join("calls");
-    fake_program(
-        bin.path(),
-        "git",
-        &format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
-            calls.display(),
-            real_git().display()
-        ),
-    );
+    let calls = logging_git(bin.path());
     let get = || {
         bf(dir, &f.id)
             .env("PATH", path_with(bin.path()))
@@ -1193,7 +1184,7 @@ fn a_command_run_again_reads_the_kept_history() {
     let calls = fs::read_to_string(&calls).unwrap();
     assert!(!calls.contains("rev-list"), "a walk ran again:\n{calls}");
     assert_eq!(calls.matches("--show-toplevel").count(), 1, "{calls}");
-    // Where the repository is, the index, attributes, stored copies, the vault's path, HEAD, and
-    // the default branch by its exact name.
-    assert!(calls.lines().count() <= 7, "{calls}");
+    // Where the repository is, the index, attributes, stored copies, HEAD, and the default
+    // branch by its exact name.
+    assert!(calls.lines().count() <= 6, "{calls}");
 }

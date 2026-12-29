@@ -189,6 +189,60 @@ fn every_environment_is_searched_unless_env_names_one() {
     assert!(out.status.success(), "{}", text(&out));
 }
 
+/// What git answers about the repository is asked once for all environments, and an environment
+/// after the first is still refused for a defect of its own.
+#[cfg(unix)]
+#[test]
+fn the_index_and_the_refs_are_read_once_for_every_environment() {
+    let f = project_with_secret();
+    for env in ["staging", "production"] {
+        bf(f.dir.path(), &f.id)
+            .args(["env", "add", env])
+            .assert()
+            .success();
+    }
+    git_commit_all(f.dir.path(), "environments");
+    stage(f.dir.path(), "notes.txt", "nothing here\n");
+    let bin = tempfile::tempdir().unwrap();
+    let log = logging_git(bin.path());
+    for args in [
+        &["scan", "--staged"][..],
+        &["env", "list"],
+        &["list", "--all"],
+    ] {
+        fs::write(&log, "").unwrap();
+        bf(f.dir.path(), &f.id)
+            .env("PATH", path_with(bin.path()))
+            .args(args)
+            .assert()
+            .success();
+        let calls = fs::read_to_string(&log).unwrap();
+        for (call, times) in [
+            ("ls-files", 1),
+            ("--batch-check", 1),
+            ("for-each-ref", 1),
+            ("check-attr", 3),
+        ] {
+            let found = calls.lines().filter(|line| line.contains(call)).count();
+            assert_eq!(found, times, "{args:?}, {call}:\n{calls}");
+        }
+    }
+
+    // `scan` reads the environments by name, so this one is not the first.
+    fs::write(
+        f.dir.path().join(".gitattributes"),
+        ".bitfort/environments/staging/* -merge\n",
+    )
+    .unwrap();
+    let out = scan(&f, &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        text(&out).contains("signed files of 'staging'"),
+        "{}",
+        text(&out)
+    );
+}
+
 /// An environment `config.toml` lists with no file on disk holds no value here: it is named and
 /// skipped, and the other environments are still scanned. It used to fail every commit.
 #[test]

@@ -15,6 +15,8 @@ into that version's GitHub release notes.
   members and 40 roster versions, `get` takes about 120 ms in place of 180 ms.
 - A vault that changes while a command checks it is refused, and the message says to run the command
   again.
+- When git ends before it has read its input, the command says so and gives git's reason. It could end
+  with exit code 141 and no message. No value was printed then.
 
 ## 0.6.0 - 2026-12-29
 

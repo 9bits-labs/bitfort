@@ -898,3 +898,52 @@ fn an_older_vault_of_an_environment_that_arrives_during_a_command_is_refused() {
         );
     }
 }
+
+/// Regression: a git that ends before it has read its input closed the pipe under bitfort's write,
+/// and SIGPIPE ended bitfort with no message.
+#[cfg(unix)]
+#[test]
+fn a_git_that_ends_before_it_reads_its_input_is_reported() {
+    let f = project_with_secret();
+    stage(f.dir.path(), "0.txt", "same");
+    let id = git_out(f.dir.path(), &["rev-parse", ":0.txt"]);
+    // The ids are more than a pipe holds, so the write is still open when git ends.
+    let entries: String = (1..2000)
+        .map(|n| format!("100644 {}\t{n}.txt\n", id.trim()))
+        .collect();
+    let list = f.dir.path().join("entries");
+    fs::write(&list, entries).unwrap();
+    let staged = git_command(f.dir.path())
+        .args(["update-index", "--index-info"])
+        .stdin(fs::File::open(&list).unwrap())
+        .status()
+        .unwrap();
+    assert!(staged.success());
+    let bin = tempfile::tempdir().unwrap();
+    // Only the read of the staged files starts with that id.
+    fake_program(
+        bin.path(),
+        "git",
+        &format!(
+            "#!/bin/sh\nfor a do\n  if [ \"$a\" = --batch ]; then\n    IFS= read -r first\n    \
+             if [ \"$first\" = {} ]; then echo planned failure >&2; exit 128; fi\n    \
+             {{ echo \"$first\"; cat; }} | '{git}' \"$@\"\n    exit\n  fi\ndone\n\
+             exec '{git}' \"$@\"\n",
+            id.trim(),
+            git = real_git().display()
+        ),
+    );
+    let out = bf(f.dir.path(), &f.id)
+        .env("PATH", path_with(bin.path()))
+        .args(["scan", "--staged"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{:?} {}",
+        out.status,
+        text(&out)
+    );
+    assert!(text(&out).contains("planned failure"), "{}", text(&out));
+}

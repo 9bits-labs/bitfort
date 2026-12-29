@@ -411,6 +411,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "keyring",
+ "libc",
  "memchr",
  "proptest",
  "serde",

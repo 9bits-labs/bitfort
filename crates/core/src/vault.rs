@@ -485,6 +485,14 @@ impl Vault {
         self.provenance.as_ref()
     }
 
+    /// Whether this vault was read from a payload of schema 1, which bitfort 0.3 wrote and which
+    /// does not say which roster it was written for (docs/SPEC.md §4.6).
+    pub fn has_old_format(&self) -> bool {
+        self.file
+            .as_ref()
+            .is_some_and(|file| file.named_roster.is_none())
+    }
+
     /// What identifies the file this vault was decrypted from, so a check of that file judges the
     /// bytes that were decrypted, not a second read. `None` for a vault built in memory.
     pub(crate) fn file(&self) -> Option<VaultFile> {

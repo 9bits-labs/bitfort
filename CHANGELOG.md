@@ -13,6 +13,10 @@ into that version's GitHub release notes.
   in place of 73 ms.
 - The check of a long roster history is faster: each member key is parsed once. In a project with 40
   members and 40 roster versions, `get` takes about 120 ms in place of 180 ms.
+- After an upgrade from 0.3, `rotate` names each other environment whose vault still has the 0.3
+  format, with the command to run there, and `status` in such an environment gives it as the next
+  step. A vault of that format can be a copy from another branch, and no command said that one was
+  left.
 - `rotate` checks the roster of every environment before it writes the 128-bit trust anchor, as
   `env add` does, and refuses when one does not verify. It checked its own environment only, and
   printed the anchor to publish.

@@ -361,3 +361,43 @@ fn a_newer_vault_on_another_branch_does_not_count() {
     copy_tree(&dir.join(".bitfort"), &copy.path().join(".bitfort"));
     run(copy.path(), &["get", "ADDED_LATER"]);
 }
+
+/// Regression: `rotate` in one environment left a vault of 0.3 in another one, where a copy from
+/// another branch is accepted, and no command said so.
+#[test]
+fn a_vault_of_0_3_1_left_in_another_environment_is_named() {
+    let tmp = project();
+    let dir = tmp.path();
+    let left = "'development' still has a vault in the 0.3 format";
+    let next = "then run `bitfort rotate` and commit";
+    // `status` gives one next step, and one about a missing `.gitignore` rule comes first.
+    fs::write(dir.join(".gitignore"), ".env*\n").unwrap();
+    run(dir, &["env", "add", "staging"]);
+    git_commit_all(dir, "a second environment");
+    let rotate_staging = || {
+        bf(dir, &ada())
+            .args(["--env", "staging", "rotate"])
+            .assert()
+            .success()
+    };
+    let named = || predicate::str::contains(left).and(predicate::str::contains(next));
+    rotate_staging().stdout(named());
+    bf(dir, &ada())
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(named());
+    let status = common::json_ok(bf(dir, &ada()).args(["status", "--json"]).assert());
+    assert!(status["next_step"].as_str().unwrap().starts_with(left));
+    // The reads that a script runs stay silent.
+    bf(dir, &ada()).arg("list").assert().success().stderr("");
+
+    run(dir, &["rotate"]);
+    git_commit_all(dir, "the newer format");
+    rotate_staging().stdout(predicate::str::contains("0.3 format").not());
+    bf(dir, &ada())
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("0.3 format").not());
+}

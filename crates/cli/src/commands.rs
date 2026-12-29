@@ -2896,6 +2896,16 @@ pub fn rotate(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     if widened {
         report_widened_anchor(ui, &verified.anchor)?;
     }
+    // Advice only, so an environment that does not verify is left to the commands that use it.
+    let mut others = every_environment(project, &opened.config).unwrap_or_default();
+    others.retain(|other| other != env);
+    let view = project.view(&others);
+    for other in &others {
+        if opens_in_old_format(&view, project, other, &identity) {
+            let step = old_format_step(project, other);
+            ui.advise(&step, &step)?;
+        }
+    }
     let set = suggested(project, env, "set");
     if !ui.interactive() {
         return outln!(
@@ -2920,6 +2930,31 @@ fn refuse_another_anchor(anchor: &str, other: &str, others: &str) -> Result<()> 
         );
     }
     Ok(())
+}
+
+/// Whether a read with `key` opens the vault of `env` and it still has the format of bitfort 0.3.
+fn opens_in_old_format(
+    view: &RepoView,
+    project: &bitfort_core::Project,
+    env: &str,
+    key: &Identity,
+) -> bool {
+    let verified = project.verify_roster_for_vault_in(view, env);
+    verified.is_ok_and(|verified| {
+        open_vault(project, env, key, &verified, Use::Read)
+            .is_ok_and(|vault| vault.has_old_format())
+    })
+}
+
+/// What to do about a vault of `env` in the format of bitfort 0.3 (docs/SPEC.md §4.6). `rotate`
+/// signs whatever that vault holds, so the check of who wrote it comes first.
+fn old_format_step(project: &bitfort_core::Project, env: &str) -> String {
+    format!(
+        "'{env}' still has a vault in the 0.3 format - check with `{}` that your team made \
+         the last change to it, then run `{}` and commit",
+        vault_log(project, env),
+        suggested(project, env, "rotate")
+    )
 }
 
 /// The command that shows who changed the vault of `env`.
@@ -3181,6 +3216,10 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     );
     let access = vault_state.access_step(env);
     let vault_step = vault_state.next_step(project, env);
+    let old_format = vault_state
+        .vault()
+        .filter(|vault| vault.has_old_format())
+        .map(|_| old_format_step(project, env));
     let all_set = format!(
         "all set - inject secrets into a process with `{}`",
         suggested(project, env, "run -- <cmd>")
@@ -3208,6 +3247,7 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
                      plaintext dotenv can't be committed",
                 )
             })
+            .or(old_format.as_deref())
             .or(cleanup.as_deref())
             .or(access.as_deref())
             .unwrap_or(&all_set),

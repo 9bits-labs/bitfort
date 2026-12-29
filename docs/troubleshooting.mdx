@@ -199,6 +199,11 @@ rest of the message.
 
 ## The vault has the format of bitfort 0.3
 
+`rotate` and `status` say that an environment `still has a vault in the 0.3 format` when nobody has
+written that vault with a newer version. Check with `git log` that your team made the last change to
+it, then run `bitfort rotate` in that environment and commit. The rest of this section is about a
+vault that BitFort refuses.
+
 Version 0.4.0 changed the format of the vault. It reads a vault that 0.3 wrote, and the next command
 that writes the vault saves the new format. After that is committed, a vault in the 0.3 format is
 refused: it does not say which roster it was written for, so it can be a copy from another branch.

@@ -913,7 +913,9 @@ Where this does not protect:
 
 - Before the first write of schema 2 in an environment, a copied vault of schema 1 is accepted, as
   before, by `rotate` too. After the upgrade, check who made the last change to the vault, then run
-  `bitfort rotate` in each environment and commit.
+  `bitfort rotate` in each environment and commit. `rotate` names each other environment whose vault
+  still has schema 1, of those that the identity can open, and `status` gives this as its next step.
+  The other commands say nothing.
 - When every member who wrote a schema 2 vault that the identity can open has left, `rotate` accepts
   a copied vault of schema 1, with the warning. Check who made the last change to the vault before
   you commit the result.

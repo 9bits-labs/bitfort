@@ -13,6 +13,9 @@ into that version's GitHub release notes.
   in place of 73 ms.
 - The check of a long roster history is faster: each member key is parsed once. In a project with 40
   members and 40 roster versions, `get` takes about 120 ms in place of 180 ms.
+- `rotate` checks the roster of every environment before it writes the 128-bit trust anchor, as
+  `env add` does, and refuses when one does not verify. It checked its own environment only, and
+  printed the anchor to publish.
 - The Git commands in a message start with `git -C <folder>` when you are not in that folder. After a
   refusal with `--dir`, a pasted `git merge --abort` stopped the open merge of the repository you
   were in.

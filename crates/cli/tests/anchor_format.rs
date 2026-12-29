@@ -206,3 +206,51 @@ fn the_full_anchor_on_another_branch_does_not_count() {
     run(dir, &["verify", "--strict"]);
     assert!(config(dir).contains(&ada().anchor()));
 }
+
+/// The anchor that `rotate` prints is the one a person publishes, so an environment that does not
+/// verify stops it, as it stops `env add`. Once the anchor is written, `rotate` checks its own only.
+#[test]
+fn rotate_checks_every_environment_before_it_writes_the_full_anchor() {
+    let tmp = project();
+    let dir = tmp.path();
+    let short = config(dir);
+    run(dir, &["env", "add", "staging"]);
+    let full = config(dir);
+    let roster = dir.join(".bitfort/environments/staging/keys.json");
+    let text = fs::read_to_string(&roster).unwrap();
+    fs::write(
+        &roster,
+        text.replace("\"roster_version\": 1", "\"roster_version\": 2"),
+    )
+    .unwrap();
+    let vault = dir.join(".bitfort/environments/development/vault.enc");
+    let before = fs::read(&vault).unwrap();
+
+    // Not listed in `config.toml` either: the files on disk count.
+    fs::write(config_path(dir), &short).unwrap();
+    bf(dir, &ada())
+        .arg("rotate")
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(
+            predicate::str::contains("roster verification failed for 'staging'").and(
+                predicate::str::contains("refusing to write the 128-bit anchor"),
+            ),
+        );
+    assert_eq!(config(dir), short);
+    assert_eq!(fs::read(&vault).unwrap(), before);
+
+    // A folder with a name that no environment can have hides what is in it.
+    let odd = dir.join(".bitfort/environments/not a name");
+    fs::create_dir(&odd).unwrap();
+    bf(dir, &ada())
+        .arg("rotate")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is not an environment name"));
+    assert_eq!(fs::read(&vault).unwrap(), before);
+
+    fs::write(config_path(dir), full).unwrap();
+    run(dir, &["rotate"]);
+}

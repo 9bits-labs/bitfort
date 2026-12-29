@@ -928,7 +928,10 @@ the form must agree, so a file cannot claim schema 2 with the short form.
 - `rotate` and `env add` write schema 2 (rule 2). They are the two commands that write `config.toml`
   after `init`. The 128-bit value comes from the public keys of the member who signed roster
   version 1, so `rotate` does not need the anchor holder. Both print the value, because a person has
-  to publish it, and no other command changes what the team published.
+  to publish it, and no other command changes what the team published. So both first verify every
+  environment, on disk or in `config.toml`, and refuse when one does not verify or gives another
+  128-bit value: the 64 bits alone would accept both. A `rotate` that does not change the anchor
+  verifies its own environment only.
 - The history of `config.toml` (§5.1) takes the two forms of one anchor for the same project. It is
   that of HEAD, so a branch made before the 128-bit form was committed keeps the short one until it
   is merged or rebased. Once it holds the 128-bit form, a file with the short form is refused (rule 3), whatever the pin, and so

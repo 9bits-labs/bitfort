@@ -558,7 +558,8 @@ the history holds the new format, every command refuses a vault in the old one, 
 only members who have left wrote the new format, `rotate` signs the vault and prints a warning.
 
 In a project with a 64-bit trust anchor, from bitfort 0.4 or older, `rotate` also saves the 128-bit
-one in `config.toml` and prints it. Publish it, and set `BITFORT_ANCHOR` to it in CI. See
+one in `config.toml` and prints it. That one time, it first checks the roster of every environment,
+and stops if one does not verify. Publish the new anchor, and set `BITFORT_ANCHOR` to it in CI. See
 [Upgrade from 0.4 to 0.5](/docs/ci#upgrade-from-04-to-05).
 
 ## Environments

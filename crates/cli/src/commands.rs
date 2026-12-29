@@ -2864,6 +2864,19 @@ pub fn rotate(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     // membership change. It warns before it does so.
     let vault = open_vault(project, env, &identity, &verified, Use::Resign)?;
 
+    // The anchor that this writes is the one a person publishes, so every environment has to
+    // agree with it first, as for `env add`.
+    if opened.config.clone().widen_anchor(&verified.anchor) {
+        let mut others = every_environment(project, &opened.config)?;
+        others.retain(|other| other != env);
+        let view = project.view(&others);
+        for other in &others {
+            let action = "write the 128-bit anchor";
+            let checked = verify_quietly_or_refuse(&view, project, other, action)?;
+            refuse_another_anchor(&verified.anchor, other, &checked.anchor)?;
+        }
+    }
+
     // Re-encrypting produces a fresh file key and recipient stanzas for the current
     // roster, superseding any prior ciphertext. It also re-signs the payload at the current
     // `roster_version`, which is what re-syncs a vault left behind by an interrupted
@@ -2894,6 +2907,19 @@ pub fn rotate(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     ui.hint(&format!(
         "at its source, then store the new one with `{set}`"
     ))
+}
+
+/// Refuse when the roster v1 of the environment `other` was signed with other keys than those that
+/// give `anchor`. The 64 bits in `config.toml` agree with both.
+fn refuse_another_anchor(anchor: &str, other: &str, others: &str) -> Result<()> {
+    if others != anchor {
+        bail!(
+            "the environments have two trust anchors with the same first 64 bits: {anchor} here, \
+             and {others} in '{other}'\nOne of the two is not your team's. Check with the holder \
+             of the trust anchor which one is, and restore the other environment from git history."
+        );
+    }
+    Ok(())
 }
 
 /// The command that shows who changed the vault of `env`.
@@ -5411,5 +5437,21 @@ mod tests {
         );
         assert!(!line.contains("keygen"), "{line}");
         assert!(broken.fails_strict());
+    }
+
+    #[test]
+    fn an_environment_with_another_anchor_of_the_same_64_bits_is_refused() {
+        let (own, other) = (
+            "bf2:00112233445566778899aabbccddeeff",
+            "bf2:0011223344556677ffeeddccbbaa9988",
+        );
+        assert!(refuse_another_anchor(own, "staging", own).is_ok());
+        let err = refuse_another_anchor(own, "staging", other)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("'staging'") && err.contains(own) && err.contains(other),
+            "{err}"
+        );
     }
 }

@@ -479,6 +479,29 @@ fn init_leaves_an_ignored_agents_md_out_of_the_git_add_hint() {
         );
 }
 
+/// Regression: after `init --dir`, the `git add` hint acted on the repository of the current folder.
+#[test]
+fn the_git_add_hint_of_init_names_the_repository_of_the_project() {
+    let id = Identity::generate().unwrap();
+    let [dir, other] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    git(dir.path(), &["init", "-q"]);
+    let top = dir.path().canonicalize().unwrap();
+    let git = format!("git -C '{}'", top.display());
+    bf(other.path(), &id)
+        .args([
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "init",
+            "--name",
+            "ada",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "{git} add .bitfort AGENTS.md && {git} commit"
+        )));
+}
+
 /// On a terminal `init` offers to commit the project. An `AGENTS.md` it created that git
 /// ignores stays out of that commit, so the commit still pins the anchor in history.
 #[cfg(unix)]

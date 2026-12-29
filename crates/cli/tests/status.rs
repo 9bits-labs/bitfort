@@ -698,14 +698,15 @@ fn status_fails_a_tracked_dotenv_file_that_holds_a_vault_value() {
     // git run there removes the root file from the index.
     let sub = f.dir.path().join("sub");
     std::fs::create_dir(&sub).unwrap();
-    let file = f.dir.path().canonicalize().unwrap().join(".env.production");
-    let word = bitfort_core::dotenv::shell_word(file.as_os_str()).unwrap();
+    let root = f.dir.path().canonicalize().unwrap();
+    let file = root.join(".env.production");
+    let root = bitfort_core::dotenv::shell_word(root.as_os_str()).unwrap();
     bf(&sub, &f.id)
         .arg("status")
         .assert()
         .success()
         .stdout(predicate::str::contains(format!(
-            "run `git rm --cached {word}`"
+            "run `git -C {root} rm --cached .env.production`"
         )));
     let removed = git_command(&sub)
         .args(["rm", "-q", "--cached"])

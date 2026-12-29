@@ -375,11 +375,13 @@ pub fn shell_word(name: &OsStr) -> Option<String> {
 
 /// [`shell_word`] of a path for a git command that reads a pathspec, such as `add`, `checkout`,
 /// `log` and `rm`. Git reads some names as a pattern, and whoever can push names the folders, so
-/// such a path is marked as literal: the command then acts on no other file. A path that starts
-/// with `-` still needs a `--` before it.
+/// such a path is marked as literal: the command then acts on no other file. So is one that starts
+/// with `-`, which git would read as an option.
 pub fn pathspec(path: &Path) -> Option<String> {
     let bytes = path.as_os_str().as_encoded_bytes();
-    let plain = !bytes.starts_with(b":") && !bytes.iter().any(|b| b"*?[".contains(b));
+    let plain = !bytes.starts_with(b":")
+        && !bytes.starts_with(b"-")
+        && !bytes.iter().any(|b| b"*?[".contains(b));
     let mut spec = std::ffi::OsString::from(if plain { "" } else { ":(literal)" });
     spec.push(path);
     shell_word(&spec)

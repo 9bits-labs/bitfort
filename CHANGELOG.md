@@ -13,6 +13,22 @@ into that version's GitHub release notes.
   in place of 73 ms.
 - The check of a long roster history is faster: each member key is parsed once. In a project with 40
   members and 40 roster versions, `get` takes about 120 ms in place of 180 ms.
+- After an upgrade from 0.3, `rotate` names each other environment whose vault still has the 0.3
+  format, with the command to run there, and `status` in such an environment gives it as the next
+  step. A vault of that format can be a copy from another branch, and no command said that one was
+  left.
+- `rotate` checks the roster of every environment before it writes the 128-bit trust anchor, as
+  `env add` does, and refuses when one does not verify. It checked its own environment only, and
+  printed the anchor to publish.
+- In a shallow clone, a command warns when Git has an open merge conflict in a vault of the same
+  environment at another path. After a move of the project folder, the vault in the new folder does
+  not hold the changes of the other side. A full clone already refuses.
+- The Git commands in a message start with `git -C <folder>` when you are not in that folder. After a
+  refusal with `--dir`, a pasted `git merge --abort` stopped the open merge of the repository you
+  were in.
+- The next step of `status` for a conflict in the roster includes the first command to run. In a
+  rebase it did not show how to take the remote's side.
+- The command that `member add --agent` suggests on a terminal works for a name that starts with `-`.
 - A vault that changes while a command checks it is refused, and the message says to run the command
   again.
 - When git ends before it has read its input, the command says so and gives git's reason. It could end

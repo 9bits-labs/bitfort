@@ -556,9 +556,12 @@ After an upgrade from bitfort 0.3, run `rotate` in each environment and commit. 
 in the format of 0.4, which 0.3 cannot open, so upgrade every member and every CI job together. Once
 the history holds the new format, every command refuses a vault in the old one, `rotate` too. When
 only members who have left wrote the new format, `rotate` signs the vault and prints a warning.
+`rotate` also names each other environment whose vault still has the 0.3 format and opens with your
+key, with the command to run there. `status` in such an environment gives the same next step.
 
 In a project with a 64-bit trust anchor, from bitfort 0.4 or older, `rotate` also saves the 128-bit
-one in `config.toml` and prints it. Publish it, and set `BITFORT_ANCHOR` to it in CI. See
+one in `config.toml` and prints it. That one time, it first checks the roster of every environment,
+and stops if one does not verify. Publish the new anchor, and set `BITFORT_ANCHOR` to it in CI. See
 [Upgrade from 0.4 to 0.5](/docs/ci#upgrade-from-04-to-05).
 
 ## Environments
@@ -614,6 +617,9 @@ cherry-pick or a squash merge `resolve` refuses. `bitfort` says so and gives the
    `git checkout HEAD -- .bitfort/environments/<env>`. In a rebase, `HEAD` is the remote's side.
 3. Repeat your own `bitfort set` or `bitfort member` commands.
 4. Run `git add .bitfort/environments/<env>` and `git rebase --continue`.
+
+When you run `bitfort` in another folder than the top folder of the repository, the Git commands that
+it prints start with `git -C <top folder>`, so they act on the repository of the project.
 
 ## Shell integration
 

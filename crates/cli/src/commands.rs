@@ -11,7 +11,7 @@ use clap::ValueEnum;
 use serde_json::json;
 use zeroize::Zeroizing;
 
-use bitfort_core::git::{Operation, Replacement};
+use bitfort_core::git::{self, Operation, Replacement};
 use bitfort_core::keystore::LocalKey;
 use bitfort_core::project::{
     read_capped, read_capped_text, AgentFile, DotenvFile, HookInstall, MergeBase, Replay, RepoView,
@@ -268,8 +268,7 @@ pub fn init(
         ui.header("Next")?;
         let mut steps = Vec::new();
         if !to_commit.is_empty() {
-            let command = format!("git add {} && git commit", to_commit.join(" "));
-            steps.push((command, ""));
+            steps.push((commit_command(&project, &to_commit), ""));
         }
         if imported {
             let what = "check the import, then delete .env";
@@ -297,14 +296,24 @@ pub fn init(
     ui.blank()?;
     ui.hint("publish the anchor out-of-band (README/Slack), and pin it in CI with BITFORT_ANCHOR")?;
     ui.hint(&format!(
-        "git add {} && git commit   (pins the anchor in history)",
-        to_commit.join(" ")
+        "{}   (pins the anchor in history)",
+        commit_command(&project, &to_commit)
     ))?;
     if dotenv_path.is_file() {
         ui.hint("import an existing .env:  bitfort import .env")?;
     }
     ui.hint("run your app:  bitfort run -- <cmd>")?;
     Ok(())
+}
+
+/// The command that commits `names`, files in the project root.
+fn commit_command(project: &bitfort_core::Project, names: &[String]) -> String {
+    let git = project.printed_git();
+    let paths: Vec<_> = names
+        .iter()
+        .map(|name| project.printed_path(&project.root().join(name)))
+        .collect();
+    format!("{git} add {} && {git} commit", paths.join(" "))
 }
 
 /// Offer to put the fresh project under version control (interactive only). Inside a repo
@@ -1332,6 +1341,9 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
     let (project, env, config) = (&opened.project, opened.env.as_str(), &opened.config);
 
     let verified = project.verify_roster_for_vault(env);
+    if let Ok(verified) = &verified {
+        warn_open_merge(project, verified);
+    }
     // The one check that can still be unavailable: anti-rollback needs git history.
     let guard = verified.as_ref().ok().map(|v| v.guard);
     let enforced = guard.is_some_and(|g| g.is_enforced());
@@ -2389,7 +2401,8 @@ pub fn member_add_agent(
         let add = suggested(
             &opened.project,
             env,
-            &format!("member add --agent {quoted}"),
+            // With `=`, or a name that starts with `-` is read as a flag.
+            &format!("member add --agent={quoted}"),
         );
         let redirect = if ui.json() {
             format!("(umask 077; {add} --json > ~/agent.json)")
@@ -2854,6 +2867,19 @@ pub fn rotate(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     // membership change. It warns before it does so.
     let vault = open_vault(project, env, &identity, &verified, Use::Resign)?;
 
+    // The anchor that this writes is the one a person publishes, so every environment has to
+    // agree with it first, as for `env add`.
+    if opened.config.clone().widen_anchor(&verified.anchor) {
+        let mut others = every_environment(project, &opened.config)?;
+        others.retain(|other| other != env);
+        let view = project.view(&others);
+        for other in &others {
+            let action = "write the 128-bit anchor";
+            let checked = verify_quietly_or_refuse(&view, project, other, action)?;
+            refuse_another_anchor(&verified.anchor, other, &checked.anchor)?;
+        }
+    }
+
     // Re-encrypting produces a fresh file key and recipient stanzas for the current
     // roster, superseding any prior ciphertext. It also re-signs the payload at the current
     // `roster_version`, which is what re-syncs a vault left behind by an interrupted
@@ -2873,6 +2899,16 @@ pub fn rotate(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     if widened {
         report_widened_anchor(ui, &verified.anchor)?;
     }
+    // Advice only, so an environment that does not verify is left to the commands that use it.
+    let mut others = every_environment(project, &opened.config).unwrap_or_default();
+    others.retain(|other| other != env);
+    let view = project.view(&others);
+    for other in &others {
+        if opens_in_old_format(&view, project, other, &identity) {
+            let step = old_format_step(project, other);
+            ui.advise(&step, &step)?;
+        }
+    }
     let set = suggested(project, env, "set");
     if !ui.interactive() {
         return outln!(
@@ -2884,6 +2920,50 @@ pub fn rotate(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     ui.hint(&format!(
         "at its source, then store the new one with `{set}`"
     ))
+}
+
+/// Refuse when the roster v1 of the environment `other` was signed with other keys than those that
+/// give `anchor`. The 64 bits in `config.toml` agree with both.
+fn refuse_another_anchor(anchor: &str, other: &str, others: &str) -> Result<()> {
+    if others != anchor {
+        bail!(
+            "the environments have two trust anchors with the same first 64 bits: {anchor} here, \
+             and {others} in '{other}'\nOne of the two is not your team's. Check with the holder \
+             of the trust anchor which one is, and restore the other environment from git history."
+        );
+    }
+    Ok(())
+}
+
+/// Whether a read with `key` opens the vault of `env` and it still has the format of bitfort 0.3.
+fn opens_in_old_format(
+    view: &RepoView,
+    project: &bitfort_core::Project,
+    env: &str,
+    key: &Identity,
+) -> bool {
+    let verified = project.verify_roster_for_vault_in(view, env);
+    verified.is_ok_and(|verified| {
+        open_vault(project, env, key, &verified, Use::Read)
+            .is_ok_and(|vault| vault.has_old_format())
+    })
+}
+
+/// What to do about a vault of `env` in the format of bitfort 0.3 (docs/SPEC.md §4.6). `rotate`
+/// signs whatever that vault holds, so the check of who wrote it comes first.
+fn old_format_step(project: &bitfort_core::Project, env: &str) -> String {
+    format!(
+        "'{env}' still has a vault in the 0.3 format - check with `{}` that your team made \
+         the last change to it, then run `{}` and commit",
+        vault_log(project, env),
+        suggested(project, env, "rotate")
+    )
+}
+
+/// The command that shows who changed the vault of `env`.
+fn vault_log(project: &bitfort_core::Project, env: &str) -> String {
+    let path = project.printed_path(&project.vault_path(env));
+    format!("{} log -- {path}", project.printed_git())
 }
 
 /// Which side of a merge conflict `resolve` keeps for a key both sides changed.
@@ -2941,7 +3021,7 @@ pub fn resolve(ui: &Ui, start: Option<&Path>, env: Option<&str>, side: Option<Si
             ancestor,
             ours,
             theirs,
-        } => return Err(incomplete_conflict(env, ancestor, ours, theirs)),
+        } => return Err(incomplete_conflict(project, env, ancestor, ours, theirs)),
     };
 
     // Git keeps the unmerged entry until the path is staged, so a second `resolve` reads the
@@ -3024,9 +3104,9 @@ pub fn resolve(ui: &Ui, start: Option<&Path>, env: Option<&str>, side: Option<Si
     )?;
     report_merge_effect(ours, &vault)?;
     if ui.interactive() {
-        if let Some(path) = dotenv::pathspec(&typed(project, &project.vault_path(env))) {
-            ui.hint(&format!("to finish the merge, stage it:  git add {path}"))?;
-        }
+        let git = project.printed_git();
+        let path = project.printed_path(&project.vault_path(env));
+        ui.hint(&format!("to finish the merge, stage it:  {git} add {path}"))?;
     }
     Ok(())
 }
@@ -3109,6 +3189,9 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     // payload render from the same source (and `verify_roster` for this environment, the
     // load-bearing and expensive call, runs a single time).
     let roster = project.verify_roster_for_vault(env);
+    if let Ok(verified) = &roster {
+        warn_open_merge(project, verified);
+    }
     // Listed before any key is looked up: with no `.env*` file in the root, the plaintext
     // check needs no key and decrypts nothing.
     let dotenv_files = project.dotenv_files()?;
@@ -3134,11 +3217,15 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     // as a chain of `matches!` arms, `Unreadable` had no arm, and a deleted vault printed its
     // failure line and then "all set".
     let (committed, cleanup) = (
-        plaintext.committed_step(),
+        plaintext.committed_step(project),
         plaintext.cleanup_step(env, start),
     );
     let access = vault_state.access_step(env);
     let vault_step = vault_state.next_step(project, env);
+    let old_format = vault_state
+        .vault()
+        .filter(|vault| vault.has_old_format())
+        .map(|_| old_format_step(project, env));
     let all_set = format!(
         "all set - inject secrets into a process with `{}`",
         suggested(project, env, "run -- <cmd>")
@@ -3146,10 +3233,7 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     let roster_step;
     let next_step = match &roster {
         Err(e) if is_roster_conflict(e) => {
-            // One line there, as every other next step.
-            roster_step = roster_conflict(project, env, e)
-                .to_string()
-                .replace('\n', " ");
+            roster_step = crate::ui::one_line(&roster_conflict(project, env, e));
             &roster_step
         }
         Err(_) => {
@@ -3169,6 +3253,7 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
                      plaintext dotenv can't be committed",
                 )
             })
+            .or(old_format.as_deref())
             .or(cleanup.as_deref())
             .or(access.as_deref())
             .unwrap_or(&all_set),
@@ -3403,16 +3488,17 @@ impl Plaintext {
 
     /// The next step for a file git tracks that holds a vault value, or that is not a
     /// template: history keeps what it holds. A file with vault values comes first.
-    fn committed_step(&self) -> Option<String> {
+    fn committed_step(&self, project: &bitfort_core::Project) -> Option<String> {
         let file = self
             .files
             .iter()
             .find(|f| f.tracked && !f.found.values.is_empty())
             .or_else(|| self.files.iter().find(|f| f.tracked && !f.template))?;
-        let remove = match dotenv::pathspec(&file.typed) {
-            Some(word) => format!("run `git rm --cached {word}`"),
-            None => "remove it from git with `git rm --cached`".to_string(),
-        };
+        let remove = format!(
+            "run `{} rm --cached {}`",
+            project.printed_git(),
+            project.printed_path(&project.root().join(&file.name))
+        );
         let (what, change) = if file.found.values.is_empty() {
             ("", "the credentials it holds")
         } else {
@@ -4103,9 +4189,10 @@ fn open(start: Option<&Path>, env: Option<&str>) -> Result<Opened> {
         eprintln!(
             "warning: `default_env` in config.toml changed from '{before}' to '{env}' since your \
              last command here, and this command uses '{env}'. \
-             `{} log -p -- .bitfort/config.toml` shows who changed it; `--env {before}` selects \
+             `{} log -p -- {}` shows who changed it; `--env {before}` selects \
              the one before",
-            git_in(project.root())
+            project.printed_git(),
+            project.printed_path(&project.root().join(".bitfort/config.toml"))
         );
     }
     Ok(Opened {
@@ -4143,7 +4230,15 @@ fn verify_or_refuse_in(
     if let Some(why) = verified.guard.warning() {
         eprintln!("warning: {why}");
     }
+    warn_open_merge(project, &verified);
     Ok(verified)
+}
+
+/// Warn about an open merge that a shallow clone cannot check ([`Verified::open_merge_warning`]).
+fn warn_open_merge(project: &bitfort_core::Project, verified: &Verified) {
+    if let Some(why) = verified.open_merge_warning(project) {
+        eprintln!("warning: {why}");
+    }
 }
 
 /// [`verify_or_refuse`] without the rollback warning, for the `init` wizard, which gives it after
@@ -4287,7 +4382,11 @@ fn check_drift(
                  revision, so keys.json, chain.json and vault.enc come from the same commit. \
                  Do not `rotate`: it re-encrypts to the roster on disk."
             ),
-            "git checkout HEAD -- .bitfort",
+            format!(
+                "{} checkout HEAD -- {}",
+                project.printed_git(),
+                project.printed_path(&project.root().join(".bitfort"))
+            ),
         )),
     }
 }
@@ -4300,35 +4399,34 @@ fn check_drift(
 /// in the rebase, take the environment folder from `HEAD` and repeat one's own changes on top
 /// of it. Not `git checkout --ours`: that takes only the files that conflict, and a `keys.json`
 /// the rebase applied without a conflict would stay the local one. Any other state gets no
-/// steps: `during` names no merge or rebase, or the folder has a name no command on a terminal
-/// can hold.
+/// steps: `during` names no merge or rebase.
 fn rebase_way_out(
     project: &bitfort_core::Project,
     env: &str,
     during: Option<Operation>,
     why: &str,
 ) -> anyhow::Error {
-    let steps = during.and_then(|during| {
-        // The folders above `.bitfort` are the repository's choice, and the user pastes this.
-        let dir = dotenv::pathspec(&typed(project, &project.env_dir(env)))?;
+    let steps = during.map(|during| {
+        let git = project.printed_git();
+        let dir = project.printed_path(&project.env_dir(env));
         let redo = format!(
-            "repeat your own `bitfort set` or `bitfort member` changes, then `git add {dir}` and \
-             `git rebase --continue`"
+            "repeat your own `bitfort set` or `bitfort member` changes, then `{git} add {dir}` \
+             and `{git} rebase --continue`"
         );
-        Some(match during {
+        match during {
             Operation::Merge => (
                 format!(
                     "Do not commit this merge: abort it and pull with `--rebase`. When the rebase \
-                     stops on {dir}, take the remote's side of it with `git checkout HEAD -- \
+                     stops on {dir}, take the remote's side of it with `{git} checkout HEAD -- \
                      {dir}`, {redo}."
                 ),
-                "git merge --abort && git pull --rebase".to_string(),
+                format!("{git} merge --abort && {git} pull --rebase"),
             ),
             Operation::Rebase => (
                 format!("Take the remote's side of {dir}, which is `HEAD` in a rebase, {redo}."),
-                format!("git checkout HEAD -- {dir}"),
+                format!("{git} checkout HEAD -- {dir}"),
             ),
-        })
+        }
     });
     match steps {
         Some((steps, first)) => Failure::hinted(format!("{why}\n{steps}"), first),
@@ -4378,7 +4476,7 @@ fn roster_conflict(
                     "{err}\nDo not commit this cherry-pick or squash: undo it, and repeat the \
                      change with `bitfort` commands on this branch."
                 ),
-                "git reset --merge",
+                format!("{} reset --merge", project.printed_git()),
             )
         }
     };
@@ -4397,10 +4495,11 @@ fn unknown_side(
          Take the environment folder from `HEAD`, and repeat your own `bitfort set` or `bitfort \
          member` changes."
     );
-    match dotenv::pathspec(&typed(project, &project.env_dir(env))) {
-        Some(dir) => Failure::hinted(why, format!("git checkout HEAD -- {dir}")),
-        None => anyhow!(why),
-    }
+    let dir = project.printed_path(&project.env_dir(env));
+    Failure::hinted(
+        why,
+        format!("{} checkout HEAD -- {dir}", project.printed_git()),
+    )
 }
 
 /// The refusal for `err`, a conflict in the vault at the path it had before one side moved the
@@ -4412,12 +4511,11 @@ fn moved_in_merge(
     err: &bitfort_core::Error,
 ) -> anyhow::Error {
     let undo = match project.operation_in_progress() {
-        Some(Operation::Merge) => "git merge --abort",
-        Some(Operation::Rebase) => "git rebase --abort",
-        None => "git reset --merge",
+        Some(Operation::Merge) => "merge --abort",
+        Some(Operation::Rebase) => "rebase --abort",
+        None => "reset --merge",
     };
-    let root = project.git_root().ok().flatten();
-    let git = git_in(root.as_deref().unwrap_or(project.root()));
+    let git = project.printed_git();
     let path = match err {
         bitfort_core::Error::MovedInMerge { path, .. } => dotenv::pathspec(path),
         _ => None,
@@ -4431,7 +4529,7 @@ fn moved_in_merge(
              changes made at the old path are then lost.",
             suggested(project, env, "resolve")
         ),
-        undo,
+        format!("{git} {undo}"),
     )
 }
 
@@ -4468,27 +4566,11 @@ fn stale_side(
     Err(rebase_way_out(project, env, during, &why))
 }
 
-fn is_current_dir(dir: &Path) -> bool {
-    std::env::current_dir()
-        .and_then(std::fs::canonicalize)
-        .is_ok_and(|cwd| cwd == dir)
-}
-
-/// `git` for a printed command whose paths start at `dir`, as a person can paste it in the current
-/// folder: git reads a path from the folder it runs in, and finds nothing from another one.
-fn git_in(dir: &Path) -> String {
-    if is_current_dir(dir) {
-        return "git".into();
-    }
-    let word = dotenv::shell_word(dir.as_os_str());
-    format!("git -C {}", word.as_deref().unwrap_or("'<DIR>'"))
-}
-
 /// `path`, a path in the project, as a command typed in the current folder names it: by its
 /// path from the project root there, as git prints it, and by its full path from anywhere
 /// else, where the shorter one names another file.
 fn typed(project: &bitfort_core::Project, path: &Path) -> std::path::PathBuf {
-    let at_root = is_current_dir(project.root());
+    let at_root = git::is_current_dir(project.root());
     match path.strip_prefix(project.root()) {
         Ok(relative) if at_root => relative.to_path_buf(),
         _ => path.to_path_buf(),
@@ -4532,7 +4614,11 @@ fn no_conflict_to_resolve(
              file, so there is nothing here to merge. Restoring the conflict brings back the \
              two sides and their common ancestor; if the merge was already committed, redo it."
         ),
-        "git checkout --merge -- <path to vault.enc>",
+        format!(
+            "{} checkout --merge -- {}",
+            project.printed_git(),
+            project.printed_path(&project.vault_path(env))
+        ),
     ))
 }
 
@@ -4543,7 +4629,13 @@ fn no_conflict_to_resolve(
 /// exists. And the "keep it" command is `git add`, not `git checkout --ours` - in a
 /// modify/delete conflict the surviving side is already in the working tree, so a checkout is
 /// a no-op that leaves the path unmerged and the next `git commit` refusing.
-fn incomplete_conflict(env: &str, ancestor: bool, ours: bool, theirs: bool) -> anyhow::Error {
+fn incomplete_conflict(
+    project: &bitfort_core::Project,
+    env: &str,
+    ancestor: bool,
+    ours: bool,
+    theirs: bool,
+) -> anyhow::Error {
     let what = match (ancestor, ours, theirs) {
         (true, true, false) => "it was deleted on their branch and changed on ours",
         (true, false, true) => "it was deleted on our branch and changed on theirs",
@@ -4555,10 +4647,10 @@ fn incomplete_conflict(env: &str, ancestor: bool, ours: bool, theirs: bool) -> a
         _ => "git holds only part of it",
     };
     // With no copy on either side there is nothing to stage, so `git rm` is the only move.
-    let (decision, hint) = match (ours, theirs) {
+    let (decision, command) = match (ours, theirs) {
         (false, false) => (
             "Accept the deletion with `git rm`, then commit the merge.".to_string(),
-            "git rm <path to vault.enc>",
+            "rm",
         ),
         _ => (
             format!(
@@ -4566,12 +4658,16 @@ fn incomplete_conflict(env: &str, ancestor: bool, ours: bool, theirs: bool) -> a
                  the command below, or accept the deletion with `git rm`, then commit the merge.",
                 if ours { "our" } else { "their" }
             ),
-            "git add <path to vault.enc>",
+            "add",
         ),
     };
     Failure::hinted(
         format!("there are not two versions of the '{env}' vault to merge: {what}.\n{decision}"),
-        hint,
+        format!(
+            "{} {command} {}",
+            project.printed_git(),
+            project.printed_path(&project.vault_path(env))
+        ),
     )
 }
 
@@ -4688,13 +4784,13 @@ fn old_format_side(
     env: &str,
     err: &bitfort_core::Error,
 ) -> anyhow::Error {
-    let path = dotenv::pathspec(&project.vault_path(env));
-    let log = path.map(|path| format!(" -- {path}")).unwrap_or_default();
+    let git = project.printed_git();
+    let log = vault_log(project, env);
     let rotate = suggested(project, env, "rotate");
     let again = |abort| {
         format!(
-            "Stop with `git {abort} --abort`.\nOn the branch that holds the 0.3 vault, check with \
-             `git log{log}` that your team made the last change to it: a copy from another branch \
+            "Stop with `{git} {abort} --abort`.\nOn the branch that holds the 0.3 vault, check with \
+             `{log}` that your team made the last change to it: a copy from another branch \
              can hold values that a member there must not read.\nThen run `{rotate}` and \
              commit, and join the branches with `git merge`."
         )
@@ -4702,11 +4798,10 @@ fn old_format_side(
     let way_out = match project.operation_in_progress() {
         Some(Operation::Merge) => again("merge"),
         Some(Operation::Rebase) => again("rebase"),
-        None => {
-            "Undo it with `git reset --merge`, and repeat the change with `bitfort` commands on \
-                 this branch."
-                .to_string()
-        }
+        None => format!(
+            "Undo it with `{git} reset --merge`, and repeat the change with `bitfort` commands on \
+             this branch."
+        ),
     };
     anyhow!("one side of the '{env}' conflict cannot be merged: {err}.\n{way_out}")
 }
@@ -4719,24 +4814,22 @@ fn old_format(
     env: &str,
     err: &bitfort_core::Error,
 ) -> anyhow::Error {
-    let path = dotenv::pathspec(&project.vault_path(env));
     let rotate = suggested(project, env, "rotate");
-    let way_out = match (err, path) {
-        (
-            bitfort_core::Error::OldVaultFormat {
-                former_member: true,
-                ..
-            },
-            path,
-        ) => format!(
-            "Check with `git log{}` that your team made the last change to it. Then run \
+    let way_out = match err {
+        bitfort_core::Error::OldVaultFormat {
+            former_member: true,
+            ..
+        } => format!(
+            "Check with `{}` that your team made the last change to it. Then run \
              `{rotate}` and commit.",
-            path.map(|path| format!(" -- {path}")).unwrap_or_default()
+            vault_log(project, env)
         ),
-        (bitfort_core::Error::OldVaultFormat { commit, .. }, Some(path)) => format!(
-            "Restore the 0.4 one with `git checkout {} -- {path}`, then run `{rotate}`. It \
+        bitfort_core::Error::OldVaultFormat { commit, .. } => format!(
+            "Restore the 0.4 one with `{} checkout {} -- {}`, then run `{rotate}`. It \
              does not hold a value that was set with 0.3 after that commit: set such a value again.",
-            bitfort_core::git::short(commit)
+            project.printed_git(),
+            git::short(commit),
+            project.printed_path(&project.vault_path(env))
         ),
         _ => format!("Restore the 0.4 one from git history, then run `{rotate}`."),
     };
@@ -4775,42 +4868,43 @@ fn check_replay(
             Ok(())
         }
         Use::Read | Use::Rewrite | Use::Ancestor => {
-            // The absolute path, quoted: git resolves a relative one against the current
-            // folder, and bitfort runs from any folder of the project.
+            let git = project.printed_git();
             let vault = project.vault_path(env);
-            let path = dotenv::pathspec(&vault);
+            let path = project.printed_path(&vault);
             // The command that restores the newer version, where there is one to restore.
-            let restore = match (&replay.by, &path) {
-                (Replacement::Newer(commit), Some(path)) => Some(format!(
-                    "git checkout {} -- {path}",
+            let restore = match &replay.by {
+                Replacement::Newer(commit) => Some(format!(
+                    "{git} checkout {} -- {path}",
                     bitfort_core::git::short(commit)
                 )),
-                (Replacement::Moved { commit, from }, _) => {
+                Replacement::Moved { commit, from } => {
                     let mut object =
                         std::ffi::OsString::from(format!("{}:", bitfort_core::git::short(commit)));
                     object.push(bitfort_core::git::path_from_bytes(from));
                     // Git on macOS composes the Unicode of an argument, and a commit can hold
                     // the name decomposed.
-                    let git = if from.is_ascii() {
-                        "git"
+                    let compose = if from.is_ascii() {
+                        ""
                     } else {
-                        "git -c core.precomposeunicode=false"
+                        " -c core.precomposeunicode=false"
                     };
+                    // The shell opens the file, from the current folder, so by its full path.
                     dotenv::shell_word(&object)
                         .zip(dotenv::shell_word(vault.as_os_str()))
-                        .map(|(object, path)| format!("{git} cat-file blob {object} > {path}"))
+                        .map(|(object, path)| {
+                            format!("{git}{compose} cat-file blob {object} > {path}")
+                        })
                 }
                 _ => None,
             };
-            let advice = match (&restore, &replay.by, &path) {
-                (Some(restore), ..) => format!("Restore the newer one with `{restore}`."),
-                (None, Replacement::Newer(_) | Replacement::Moved { .. }, _) => {
+            let advice = match (&restore, &replay.by) {
+                (Some(restore), _) => format!("Restore the newer one with `{restore}`."),
+                (None, Replacement::Newer(_) | Replacement::Moved { .. }) => {
                     "Restore the newer one from git history.".into()
                 }
-                (None, _, Some(path)) => {
-                    format!("See `git log -- {path}` before you re-sign it.")
+                (None, _) => {
+                    format!("See `{}` before you re-sign it.", vault_log(project, env))
                 }
-                (None, _, None) => "See `git log` for the file.".into(),
             };
             let who = if replay.encrypted_again {
                 "anyone who can open the vault can encrypt an older one again"
@@ -5418,5 +5512,21 @@ mod tests {
         );
         assert!(!line.contains("keygen"), "{line}");
         assert!(broken.fails_strict());
+    }
+
+    #[test]
+    fn an_environment_with_another_anchor_of_the_same_64_bits_is_refused() {
+        let (own, other) = (
+            "bf2:00112233445566778899aabbccddeeff",
+            "bf2:0011223344556677ffeeddccbbaa9988",
+        );
+        assert!(refuse_another_anchor(own, "staging", own).is_ok());
+        let err = refuse_another_anchor(own, "staging", other)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("'staging'") && err.contains(own) && err.contains(other),
+            "{err}"
+        );
     }
 }

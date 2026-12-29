@@ -737,7 +737,9 @@ the usual sense. The v1 stance:
   while the index has an unmerged `vault.enc` of this environment at another path where this project
   was committed. A conflict of another project in the repository does not count. `resolve` does not
   merge across two paths: when both sides have the folder in one place, the ordinary conflict
-  follows. The paths come from the history, so a shallow clone does not see this state.
+  follows. The paths come from the history, so a shallow clone cannot tell this state from a conflict
+  of another project. There the commands that open a vault, `verify` and `status` warn when the
+  index has an unmerged `vault.enc` of an environment of this name at another path, and do not refuse.
 - **A `merge` attribute on `keys.json`, `chain.json` or `vault.enc` is refused by every command**,
   unless it asks for the text merge that is git's default. `-merge`, which `binary` includes, and
   `merge=binary` cause the state above, and a developer who stages the file and commits brings back
@@ -913,7 +915,9 @@ Where this does not protect:
 
 - Before the first write of schema 2 in an environment, a copied vault of schema 1 is accepted, as
   before, by `rotate` too. After the upgrade, check who made the last change to the vault, then run
-  `bitfort rotate` in each environment and commit.
+  `bitfort rotate` in each environment and commit. `rotate` names each other environment whose vault
+  still has schema 1, of those that the identity can open, and `status` gives this as its next step.
+  The other commands say nothing.
 - When every member who wrote a schema 2 vault that the identity can open has left, `rotate` accepts
   a copied vault of schema 1, with the warning. Check who made the last change to the vault before
   you commit the result.
@@ -928,7 +932,10 @@ the form must agree, so a file cannot claim schema 2 with the short form.
 - `rotate` and `env add` write schema 2 (rule 2). They are the two commands that write `config.toml`
   after `init`. The 128-bit value comes from the public keys of the member who signed roster
   version 1, so `rotate` does not need the anchor holder. Both print the value, because a person has
-  to publish it, and no other command changes what the team published.
+  to publish it, and no other command changes what the team published. So both first verify every
+  environment, on disk or in `config.toml`, and refuse when one does not verify or gives another
+  128-bit value: the 64 bits alone would accept both. A `rotate` that does not change the anchor
+  verifies its own environment only.
 - The history of `config.toml` (§5.1) takes the two forms of one anchor for the same project. It is
   that of HEAD, so a branch made before the 128-bit form was committed keeps the short one until it
   is merged or rebased. Once it holds the 128-bit form, a file with the short form is refused (rule 3), whatever the pin, and so

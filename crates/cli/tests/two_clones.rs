@@ -5,7 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::{bf, git, git_commit_all, git_try, head, invite_for, on_terminal, raw_bf};
+use crate::common::{
+    bf, git, git_commit_all, git_try, head, invite_for, json_ok, on_terminal, raw_bf,
+};
 use bitfort_core::Identity;
 use predicates::prelude::*;
 use tempfile::TempDir;
@@ -93,7 +95,7 @@ fn add_member(dir: &Path, id: &Identity, who: &Identity, name: &str) {
 /// `why`, which in a rebase reads the sides the other way round. `redo` repeats the
 /// clone's own change on that side. The rebase replays the clone's commit, so the one written
 /// for the older roster never reaches the remote. The rebase step runs the command bitfort
-/// printed, from inside the environment folder, where it names the folder by its full path.
+/// printed inside the environment folder, from a folder outside the repository.
 fn rebase_and_redo(dir: &Path, id: &Identity, refuse: &[&str], why: &str, redo: impl FnOnce()) {
     let env_dir = format!(".bitfort/environments/{ENV}");
     bf(dir, id)
@@ -120,21 +122,27 @@ fn rebase_and_redo(dir: &Path, id: &Identity, refuse: &[&str], why: &str, redo: 
     let inside = dir.join(&env_dir);
     let refused = bf(&inside, id).args(refuse).assert().failure();
     let stderr = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
-    let first = stderr
-        .lines()
-        .find_map(|line| line.trim_start().strip_prefix("> try"))
-        .expect("a try line")
-        .trim();
-    assert!(first.starts_with("git checkout HEAD -- '/"), "{first}");
+    let first = try_line(&stderr);
+    assert!(first.starts_with("git -C '/"), "{first}");
+    let elsewhere = tempfile::tempdir().unwrap();
     let ran = std::process::Command::new("sh")
         .args(["-c", first])
-        .current_dir(&inside)
+        .current_dir(elsewhere.path())
         .output()
         .unwrap();
     assert!(ran.status.success(), "{ran:?}");
     redo();
     git(dir, &["add", "-A"]);
     git(dir, &["-c", "core.editor=true", "rebase", "--continue"]);
+}
+
+/// The command that a refusal suggests.
+fn try_line(stderr: &str) -> &str {
+    stderr
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("> try"))
+        .expect("a try line")
+        .trim()
 }
 
 fn reads(dir: &Path, id: &Identity, key: &str, value: &str) {
@@ -498,4 +506,80 @@ fn member_adds_in_both_clones_collide_and_one_is_done_again() {
     reads(ada, &carol, "SHARED", "s");
     reads(ada, &dan, "SHARED", "s");
     both_verify(&t);
+}
+
+/// Both clones add a member, and bob's pull, a merge or a rebase, stops on the roster.
+fn stopped_on_two_member_adds(pull: &[&str]) -> Team {
+    let t = team();
+    let [carol, dan] = [(); 2].map(|()| Identity::generate().unwrap());
+    add_member(&t.ada_dir, &t.ada, &carol, "carol");
+    git_commit_all(&t.ada_dir, "add carol");
+    push(&t.ada_dir);
+    add_member(&t.bob_dir, &t.bob, &dan, "dan");
+    git_commit_all(&t.bob_dir, "add dan");
+    assert!(!git_try(&t.bob_dir, pull));
+    t
+}
+
+/// Regression: the next step of `status` left out the command that the other commands suggest, so
+/// in a rebase it never said how to take the remote's side.
+#[test]
+fn status_gives_the_first_command_of_the_way_out() {
+    for (pull, first) in [
+        (
+            &["pull", "-q", "--no-rebase", "--no-edit"][..],
+            "Start with `git merge --abort && git pull --rebase`.".to_string(),
+        ),
+        (
+            &["pull", "-q", "--rebase"],
+            format!("Start with `git checkout HEAD -- '.bitfort/environments/{ENV}'`."),
+        ),
+    ] {
+        let t = stopped_on_two_member_adds(pull);
+        bf(&t.bob_dir, &t.bob)
+            .arg("status")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(&first));
+        let mut on_tty = raw_bf(&t.bob_dir, &t.bob);
+        on_tty.arg("status");
+        let (_, seen) = on_terminal(on_tty);
+        assert!(seen.contains(&first), "{seen}");
+        let json = json_ok(bf(&t.bob_dir, &t.bob).args(["status", "--json"]).assert());
+        let step = json["next_step"].as_str().unwrap();
+        assert!(step.ends_with(&first), "{step}");
+    }
+}
+
+/// Regression: after a refusal with `--dir`, the printed `git merge --abort` had no `-C`, so a
+/// paste of it stopped the open merge of the repository the person was in.
+#[test]
+fn a_printed_undo_acts_on_the_repository_of_the_project() {
+    let t = stopped_on_two_member_adds(&["pull", "-q", "--no-rebase", "--no-edit"]);
+    let other = tempfile::tempdir().unwrap();
+    let other = other.path();
+    git(other, &["init", "-q", "-b", "main"]);
+    std::fs::write(other.join("f"), "a").unwrap();
+    git_commit_all(other, "a");
+    git(other, &["tag", "first"]);
+    for (branch, content) in [("side", "b"), ("main", "c")] {
+        git(other, &["checkout", "-q", "-B", branch, "first"]);
+        std::fs::write(other.join("f"), content).unwrap();
+        git_commit_all(other, content);
+    }
+    assert!(!git_try(other, &["merge", "side"]));
+
+    let refused = bf(other, &t.bob)
+        .args(["--dir", t.bob_dir.to_str().unwrap(), "member", "list"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
+    let command = try_line(&stderr);
+    std::process::Command::new("sh")
+        .args(["-c", command])
+        .current_dir(other)
+        .output()
+        .unwrap();
+    assert!(other.join(".git/MERGE_HEAD").exists(), "{command}");
+    assert!(!t.bob_dir.join(".git/MERGE_HEAD").exists(), "{command}");
 }

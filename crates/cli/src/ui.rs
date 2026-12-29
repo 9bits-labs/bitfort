@@ -68,6 +68,15 @@ impl std::fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
+/// `err` on one line, with the command that a [`Failure`] suggests, for the next step of `status`.
+pub fn one_line(err: &anyhow::Error) -> String {
+    let message = err.to_string().replace('\n', " ");
+    match err.downcast_ref::<Failure>() {
+        Some(failure) => format!("{message} Start with `{}`.", failure.try_cmd),
+        None => message,
+    }
+}
+
 /// Presentation capabilities resolved once from the real output streams.
 #[derive(Clone, Copy)]
 pub struct Ui {

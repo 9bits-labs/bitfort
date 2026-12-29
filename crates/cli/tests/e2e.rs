@@ -1220,9 +1220,12 @@ fn an_older_vault_that_lands_during_a_command_is_refused() {
         ("--stage", true),
         ("check-attr", false),
         ("check-attr", true),
+        ("rev-list", false),
     ] {
         for args in [&["get", "TOKEN"][..], &["set", "OTHER=1"]] {
             git(root, &["reset", "-q", "--hard", &start]);
+            // With no history kept from an earlier run, each run walks it, and so asks `rev-list`.
+            let _ = std::fs::remove_file(root.join(".git/bitfort/history"));
             let bin = tempfile::tempdir().unwrap();
             moving_git(bin.path(), root, &end, call, after);
             let out = bf(root, &f.id)

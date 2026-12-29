@@ -13,6 +13,8 @@ into that version's GitHub release notes.
   in place of 73 ms.
 - The check of a long roster history is faster: each member key is parsed once. In a project with 40
   members and 40 roster versions, `get` takes about 120 ms in place of 180 ms.
+- A vault that changes while a command checks it is refused, and the message says to run the command
+  again.
 
 ## 0.6.0 - 2026-12-29
 

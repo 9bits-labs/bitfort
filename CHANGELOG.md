@@ -4,7 +4,7 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
-## 0.6.2 - 2026-12-29
+## 0.6.2 - 2026-12-30
 
 - `member rm` names each other environment where the removed member still has access, with the command
   that removes them there. It changes one environment, and it said nothing about the others, so a

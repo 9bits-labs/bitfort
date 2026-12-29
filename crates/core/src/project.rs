@@ -147,7 +147,8 @@ pub struct Verified {
     /// then each that holds it as a submodule, each where its history is full. None where there
     /// is no such repository or it has no commits.
     pub(crate) vault_histories: Vec<VaultHistory>,
-    /// The environment's files as they were before the first of them was read.
+    /// The environment's files as they were before git named HEAD and before the first of them was
+    /// read.
     on_disk: EnvFiles,
 }
 
@@ -918,6 +919,49 @@ pub enum MergeBase {
     Found(Box<Vault>),
 }
 
+/// The refusal of a path that leads git to record a write somewhere else.
+fn redirected(path: &Path, what: &str, fix: &str) -> Result<()> {
+    Err(Error::Verification(format!(
+        "{} {what}, and anti-rollback may not read all of the history there. bitfort reads and \
+         writes its files only at their own path in the project's repository. {fix}",
+        dotenv::quoted_path(path)
+    )))
+}
+
+/// The git commands that move an index entry to the path bitfort uses, both relative to the
+/// work-tree root.
+fn tracked_repair(tracked: &str, exact: &str) -> String {
+    format!(
+        "Run `git rm --cached -r -- {}` and then `git add -- {}`.",
+        printed_from_top(tracked),
+        printed_from_top(exact)
+    )
+}
+
+/// What git answers about the repository as a whole, the same for every environment. A command that
+/// verifies several environments and writes nothing passes one from [`Project::view`] to
+/// [`Project::verify_roster_in`], so git is asked once. After a write, take a new one.
+/// Only an answer is kept: a question that failed is asked again, and fails for each environment.
+#[derive(Default)]
+pub struct RepoView {
+    /// The files of each environment as they were before git was asked. The answers say nothing
+    /// about later ones. `None` in a view for one environment, which is asked for its files itself.
+    files: Option<HashMap<String, EnvFiles>>,
+    /// From [`Project::indexed_files`].
+    index: OnceLock<Vec<git::IndexEntry>>,
+    /// From [`Project::repo_state`].
+    state: OnceLock<git::RepoState>,
+}
+
+/// The value in `cell`, or the one `ask` gives, which it then holds.
+fn kept<T>(cell: &OnceLock<T>, ask: impl FnOnce() -> Result<T>) -> Result<&T> {
+    if let Some(value) = cell.get() {
+        return Ok(value);
+    }
+    let value = ask()?;
+    Ok(cell.get_or_init(|| value))
+}
+
 /// A located BitFort project. `root` is the directory that *contains* `.bitfort/`
 /// (typically the repo root), so `run` finds the vault from any subdirectory.
 #[derive(Debug, Clone)]
@@ -1275,8 +1319,10 @@ impl Project {
     /// refused before the write, as [`Self::verify_roster`] refuses it before a read.
     fn create_env_dir(&self, env: &str) -> Result<()> {
         let root = self.git_root()?;
-        let index = self.indexed_files(root.as_deref())?;
-        self.refuse_redirected_paths(env, root.as_deref(), &index)?;
+        self.refuse_redirected_paths(env, root.as_deref())?;
+        if let Some(root) = &root {
+            self.refuse_redirected_entries(env, root, &self.indexed_files(Some(root))?)?;
+        }
         let dir = self.env_dir(env);
         std::fs::create_dir_all(&dir).map_err(|e| Error::file("create", &dir, e))
     }
@@ -1351,7 +1397,7 @@ impl Project {
             true,
         )?);
 
-        self.refuse_a_changed_env(env, superseded)?;
+        self.refuse_a_changed_env(env, &superseded.on_disk)?;
 
         // The directory is fsynced whatever the loop does: a rename that already landed has to
         // be durable even if a later one fails, or a partial publish could move back toward the
@@ -1717,8 +1763,15 @@ impl Project {
     /// renames the file, or a folder above it, by case leaves the index with the other
     /// spelling, so every later commit records the vault at a path the history lookup, which
     /// asks for the exact one, does not read.
-    fn history_rel(&self, env: &str, root: &Path) -> Result<String> {
+    ///
+    /// `index` is the listing from [`Self::indexed_files`]. A path in it that is the one built
+    /// here, byte for byte, needs no question to git. That holds for ASCII only, which git does not
+    /// compose; any other answer comes from git.
+    fn history_rel(&self, env: &str, root: &Path, index: &[git::IndexEntry]) -> Result<String> {
         let lexical = relativize_under_root(root, &self.vault_path(env))?;
+        if lexical.is_ascii() && index.iter().any(|entry| entry.path == lexical.as_bytes()) {
+            return Ok(lexical);
+        }
         if let Some(exact) = tracked_as(root, "literal", &lexical)? {
             return Ok(exact);
         }
@@ -1935,7 +1988,7 @@ impl Project {
     ) -> Result<()> {
         self.create_env_dir(env)?;
         let armored = vault_bytes(vault, &verified.roster, identity)?;
-        self.refuse_a_changed_env(env, verified)?;
+        self.refuse_a_changed_env(env, &verified.on_disk)?;
         write_atomic(&self.vault_path(env), armored.as_bytes())
     }
 
@@ -1966,11 +2019,11 @@ impl Project {
         .map(|path| crate::history::digest_of(&path))
     }
 
-    /// Refuse when the environment's files are not those that `verified` was read from. A command
+    /// Refuse when the environment's files are not those of `before`. A command
     /// that waits for an answer leaves time for another one to finish: its secret would be lost,
     /// or, after a removal, the vault would be encrypted to the removed member again.
-    fn refuse_a_changed_env(&self, env: &str, verified: &Verified) -> Result<()> {
-        if self.env_files(env) == verified.on_disk {
+    fn refuse_a_changed_env(&self, env: &str, before: &EnvFiles) -> Result<()> {
+        if self.env_files(env) == *before {
             return Ok(());
         }
         Err(Error::ChangedOnDisk {
@@ -2720,35 +2773,8 @@ impl Project {
     /// `Environments` by `environments`, and macOS also opens `environmentſ` or `keyſ.json` by
     /// it, folds git's own case matching does not make.
     ///
-    /// The same for the index (`index`, from [`Self::indexed_files`]): git holds those files
-    /// under the other spelling after a fresh clone of a commit that did, with the disk showing
-    /// the exact names, and `git commit -a` records every later change under that spelling. An
-    /// entry counts only when it opens one of this environment's signed files and its names from
-    /// `.bitfort` down are not the exact ones; the folders above are not compared, since git
-    /// stores a project folder composed (`é`) where the disk may keep it decomposed.
-    fn refuse_redirected_paths(
-        &self,
-        env: &str,
-        root: Option<&Path>,
-        index: &[git::IndexEntry],
-    ) -> Result<()> {
-        let refuse = |path: &Path, what: &str, fix: &str| {
-            Err(Error::Verification(format!(
-                "{} {what}, and anti-rollback may not read all of the history there. bitfort \
-                 reads and writes its files only at their own path in the project's repository. \
-                 {fix}",
-                dotenv::quoted_path(path)
-            )))
-        };
-        // The git commands that move an index entry to the path bitfort uses, both relative to
-        // the work-tree root.
-        let repair = |tracked: &str, exact: &str| {
-            format!(
-                "Run `git rm --cached -r -- {}` and then `git add -- {}`.",
-                printed_from_top(tracked),
-                printed_from_top(exact)
-            )
-        };
+    /// Asks git nothing, so that it can come before the first read of those files.
+    fn refuse_redirected_paths(&self, env: &str, root: Option<&Path>) -> Result<()> {
         // The project folder's path from the work-tree root, and a path below it from there.
         let from_root = |path: &Path| {
             root.and_then(|root| relativize_under_root(root, path).ok())
@@ -2763,7 +2789,7 @@ impl Project {
                 (Some(other), Some(_)) => format!(
                     " If git tracks it as {}, {}",
                     dotenv::quoted_path(&path.with_file_name(other)),
-                    repair(&from_root(&path.with_file_name(other)), &from_root(path))
+                    tracked_repair(&from_root(&path.with_file_name(other)), &from_root(path))
                 ),
                 _ => String::new(),
             };
@@ -2779,21 +2805,21 @@ impl Project {
             .zip(&listings)
         {
             if dir.is_symlink() {
-                return refuse(
+                return redirected(
                     dir,
                     "is a symbolic link, so git records a write through it where the link leads",
                     "Put the folder itself in place of the link",
                 );
             }
             if dir.join(".git").exists() {
-                return refuse(
+                return redirected(
                     dir,
                     "holds a .git, so git records a write into it in that other repository",
                     "Put the files themselves in place of the submodule",
                 );
             }
             if named_otherwise(listing, dir) {
-                return refuse(
+                return redirected(
                     dir,
                     "is a folder of another name on disk, so git records a write into it under \
                      that name",
@@ -2807,7 +2833,7 @@ impl Project {
             // pipe, the file made every command read forever. Git stores the link, not the file,
             // so the history the checks read holds no roster or vault there either.
             if file.is_symlink() {
-                return refuse(
+                return redirected(
                     &file,
                     "is a symbolic link, so a read follows it wherever it leads and git records the \
                      link, not the file",
@@ -2815,7 +2841,7 @@ impl Project {
                 );
             }
             if named_otherwise(&listings[3], &file) {
-                return refuse(
+                return redirected(
                     &file,
                     "is a file of another name on disk, so git records a write to it under that \
                      name",
@@ -2823,10 +2849,23 @@ impl Project {
                 );
             }
         }
-        let Some(root) = root else {
-            return Ok(());
-        };
-        let project = from_root(&self.root);
+        Ok(())
+    }
+
+    /// [`Self::refuse_redirected_paths`] for the index of the work tree at `root` (`index`, from
+    /// [`Self::indexed_files`]): git holds the signed files under the other spelling after a fresh
+    /// clone of a commit that did, with the disk showing the exact names, and `git commit -a`
+    /// records every later change under that spelling. An entry counts only when it opens one of
+    /// this environment's signed files and its names from `.bitfort` down are not the exact ones;
+    /// the folders above are not compared, since git stores a project folder composed (`é`) where
+    /// the disk may keep it decomposed.
+    fn refuse_redirected_entries(
+        &self,
+        env: &str,
+        root: &Path,
+        index: &[git::IndexEntry],
+    ) -> Result<()> {
+        let project = relativize_under_root(root, &self.root).unwrap_or_default();
         for (entry, name) in self.signed_entries(env, root, index) {
             let parts: Vec<&str> = std::str::from_utf8(&entry.path)
                 .unwrap_or_default()
@@ -2841,11 +2880,11 @@ impl Project {
             let tracked = parts[..=from + differs].join("/");
             let mut exact_path: Vec<&str> = project.split('/').filter(|p| !p.is_empty()).collect();
             exact_path.extend(&exact[..=differs]);
-            return refuse(
+            return redirected(
                 &root.join(&tracked),
                 "is the spelling git tracks for a path that the disk opens by the name bitfort \
                  uses, so git records a write there under the tracked spelling",
-                &repair(&tracked, &exact_path.join("/")),
+                &tracked_repair(&tracked, &exact_path.join("/")),
             );
         }
         Ok(())
@@ -3099,25 +3138,80 @@ impl Project {
     /// could supply one. Callers refuse on `Err`; `--strict` additionally refuses a guard
     /// that is not enforced (docs/SPEC.md §4.3, §5.5).
     pub fn verify_roster(&self, env: &str) -> Result<Verified> {
-        let verified = self.verify(env, false);
-        self.histories.flush();
-        verified
+        self.verify_roster_in(&RepoView::default(), env)
+    }
+
+    /// A view for a command that verifies each of `envs`, taken before the first of them.
+    pub fn view(&self, envs: &[String]) -> RepoView {
+        let files = envs
+            .iter()
+            // One that is refused for a link is not read. Its own check gives the reason.
+            .filter(|env| self.refuse_redirected_paths(env, None).is_ok())
+            .map(|env| (env.clone(), self.env_files(env)))
+            .collect();
+        RepoView {
+            files: Some(files),
+            ..RepoView::default()
+        }
+    }
+
+    /// [`Self::verify_roster`] with the answers about the repository in `view`.
+    pub fn verify_roster_in(&self, view: &RepoView, env: &str) -> Result<Verified> {
+        self.verify(view, env, false)
     }
 
     /// [`Self::verify_roster`] for a command that goes on to read the vault: the vault's history,
     /// which does not depend on the roster, is read at the same time as the roster's, and
     /// [`Self::vault_replaced_by`] finds it kept.
     pub fn verify_roster_for_vault(&self, env: &str) -> Result<Verified> {
-        let verified = self.verify(env, true);
+        self.verify_roster_for_vault_in(&RepoView::default(), env)
+    }
+
+    /// [`Self::verify_roster_for_vault`] with the answers about the repository in `view`.
+    pub fn verify_roster_for_vault_in(&self, view: &RepoView, env: &str) -> Result<Verified> {
+        self.verify(view, env, true)
+    }
+
+    /// [`Self::verify_roster`], reading the vault's history too where `with_vault` asks for it. What
+    /// the walks found is saved for later runs, also when the roster is refused.
+    ///
+    /// A commit can land between the answers in `view` and the read of the files. Files that are
+    /// not the ones from before those answers, and any refusal that rests on answers kept from
+    /// another environment, are checked once more with new answers. A refusal on new answers
+    /// stands, also when a change of the files between two questions to git caused it.
+    fn verify(&self, view: &RepoView, env: &str, with_vault: bool) -> Result<Verified> {
+        let reused = view.index.get().is_some();
+        let mut verified = self.verify_unsaved(view, env, with_vault);
+        if matches!(&verified, Err(e) if reused || matches!(e, Error::ChangedOnDisk { .. })) {
+            verified = self.verify_unsaved(&RepoView::default(), env, with_vault);
+        }
         self.histories.flush();
         verified
     }
 
-    /// [`Self::verify_roster`], reading the vault's history too where `with_vault` asks for it.
-    fn verify(&self, env: &str, with_vault: bool) -> Result<Verified> {
+    fn verify_unsaved(&self, view: &RepoView, env: &str, with_vault: bool) -> Result<Verified> {
         let root = self.git_root()?;
-        let index = self.indexed_files(root.as_deref())?;
-        self.refuse_redirected_paths(env, root.as_deref(), &index)?;
+        self.refuse_redirected_paths(env, root.as_deref())?;
+        // From before git names HEAD: a change of the files after this shows in the digests, and
+        // one before it in the history.
+        let on_disk = match &view.files {
+            Some(files) => files
+                .get(env)
+                .cloned()
+                .ok_or_else(|| Error::ChangedOnDisk {
+                    env: env.to_string(),
+                })?,
+            None => self.env_files(env),
+        };
+        // Each answer is used, and its failure reported, where the checks below come to it.
+        let (index, own) = git::at_once(
+            || kept(&view.index, || self.indexed_files(root.as_deref())),
+            || kept(&view.state, || self.repo_state()),
+        );
+        let index = index?;
+        if let Some(root) = &root {
+            self.refuse_redirected_entries(env, root, index)?;
+        }
         let config = self.load_config()?;
         let pin = AnchorPin::from_env()?;
         if let Some(pin) = &pin {
@@ -3125,17 +3219,21 @@ impl Project {
         }
         let outers = match &root {
             Some(root) => {
-                self.refuse_attributes(env, root, &index)?;
-                self.refuse_converted_copies(env, root, &index)?;
+                let (attributes, copies) = git::at_once(
+                    || self.refuse_attributes(env, root, index),
+                    || self.refuse_converted_copies(env, root, index),
+                );
+                attributes?;
+                copies?;
                 let outers = git::superproject_roots(root)?;
-                self.refuse_a_copy(&config, root, &index, &outers)?;
+                self.refuse_a_copy(&config, root, index, &outers)?;
                 outers
             }
             None => Vec::new(),
         };
         let own_vault = root
             .as_deref()
-            .map(|root| self.history_rel(env, root))
+            .map(|root| self.history_rel(env, root, index))
             .transpose()?;
         let side = |stage| {
             let path = own_vault.as_deref()?.as_bytes();
@@ -3143,16 +3241,15 @@ impl Project {
             Some(entry.id.clone())
         };
         let vault_sides = side(2).zip(side(3)).map(<[String; 2]>::from);
-        let on_disk = self.env_files(env);
         let roster = self.load_roster(env)?;
         let chain = self.load_chain(env)?;
-
-        let own = self.repo_state()?;
+        let own = own?;
+        self.refuse_a_changed_env(env, &on_disk)?;
         // Only a full history serves the replay check. The vault's history is read while the
         // roster's walk runs, at the paths it was last read at, which the walk finds again: those
         // of a project that moved are read after the walk only the first time. A failure here
         // is left for that check to report.
-        let vault_walk = match (with_vault, &own, &root, &own_vault) {
+        let vault_walk = match (with_vault, own, &root, &own_vault) {
             (true, git::RepoState::Full { tips, .. }, Some(root), Some(rel)) => Some((
                 root,
                 &tips.head,
@@ -3173,7 +3270,7 @@ impl Project {
                 (&roster, &chain),
                 (&config, pin.as_ref()),
                 root.as_deref().zip(own_vault.as_deref()),
-                &own,
+                own,
                 &outers,
             )
         })?;
@@ -5004,7 +5101,10 @@ mod tests {
                 &entry,
             ],
         );
-        let err = project.history_rel("development", &root).unwrap_err();
+        let index = project.indexed_files(Some(&root)).unwrap();
+        let err = project
+            .history_rel("development", &root, &index)
+            .unwrap_err();
         let commands = paste_commands(&err, &root);
         assert!(commands[0].starts_with("git mv -- "), "{commands:?}");
 

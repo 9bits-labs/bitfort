@@ -65,6 +65,45 @@ pub fn old_git(dir: &Path) {
     );
 }
 
+/// A `git` in `dir` that runs the one on `PATH` and adds a line with its arguments to the file this
+/// returns. Put `dir` first on `PATH` to use it.
+pub fn logging_git(dir: &Path) -> PathBuf {
+    let calls = dir.join("calls");
+    fake_program(
+        dir,
+        "git",
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            calls.display(),
+            real_git().display()
+        ),
+    );
+    calls
+}
+
+/// A `git` in `dir` that runs the one on `PATH`, and once moves the work tree `root` to `commit`: the
+/// first time it is asked for `call`, after that answer or before it. Put `dir` first on `PATH`.
+pub fn moving_git(dir: &Path, root: &Path, commit: &str, call: &str, after: bool) {
+    let (git, root) = (real_git(), root.display());
+    let (git, armed) = (git.display(), dir.join("armed"));
+    std::fs::write(&armed, "").unwrap();
+    let step = format!("'{git}' -C '{root}' reset -q --hard {commit} </dev/null >/dev/null");
+    let (before, then) = if after {
+        ("", &step[..])
+    } else {
+        (&step[..], "")
+    };
+    fake_program(
+        dir,
+        "git",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *{call}*) if rm '{}' 2>/dev/null; then\n{before}\n\
+             '{git}' \"$@\"\ncode=$?\n{then}\nexit $code\nfi;; esac\nexec '{git}' \"$@\"\n",
+            armed.display()
+        ),
+    );
+}
+
 /// An initialized project plus the identity it was initialized with.
 pub struct Fixture {
     pub dir: TempDir,

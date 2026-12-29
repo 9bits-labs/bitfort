@@ -7,9 +7,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use crate::common::{
-    self, bf, exit_within, fake_program, git, git_command, git_commit_all, init_git_project,
-    init_project, invite_for, mkfifo, open_pty, path_with, project, raw_bf, read_until, real_git,
-    sparse,
+    self, bf, exit_within, fake_program, git, git_command, git_commit_all, git_out,
+    init_git_project, init_project, invite_for, logging_git, mkfifo, moving_git, open_pty,
+    path_with, project, raw_bf, read_until, real_git, sparse,
 };
 use bitfort_core::Identity;
 use predicates::prelude::*;
@@ -595,6 +595,50 @@ fn a_git_that_cannot_say_whether_history_is_shallow_is_refused() {
         ));
 }
 
+/// The git calls of a roster check run at the same time where they can. Each one that fails still
+/// refuses the command with git's own reason, and never reads as an empty answer.
+/// The failing git reads its input first, as git does: one that ends before that can end bitfort
+/// with SIGPIPE, which refuses with no reason.
+#[test]
+fn every_git_call_of_a_read_that_fails_refuses_it() {
+    let f = init_git_project();
+    bf(f.dir.path(), &f.id)
+        .args(["set", "KEY=value"])
+        .assert()
+        .success();
+    git_commit_all(f.dir.path(), "a value");
+    let bin = tempfile::tempdir().unwrap();
+    fake_program(
+        bin.path(),
+        "git",
+        &format!(
+            "#!/bin/sh\nfor a do\n  if [ \"$a\" = \"$FAIL_ON\" ]; then cat >/dev/null; echo planned failure >&2; \
+             exit 128; fi\ndone\nexec '{}' \"$@\"\n",
+            real_git().display()
+        ),
+    );
+    let get = |fail_on: &str| {
+        bf(f.dir.path(), &f.id)
+            .env("PATH", path_with(bin.path()))
+            .env("FAIL_ON", fail_on)
+            .args(["get", "KEY"])
+            .assert()
+    };
+    get("nothing").success().stdout("value\n");
+    for call in [
+        "rev-parse",
+        "ls-files",
+        "--batch-check=%(objectname)",
+        "for-each-ref",
+        "check-attr",
+        "--batch",
+    ] {
+        let failed = get(call).failure().stdout("");
+        let stderr = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+        assert!(stderr.contains("planned failure"), "{call}: {stderr}");
+    }
+}
+
 #[test]
 fn init_off_tty_makes_no_git_commit() {
     // The git step is interactive-only. Off a terminal, even inside a repo, init must not
@@ -1122,16 +1166,7 @@ fn a_command_run_again_reads_the_kept_history() {
         .success();
     git_commit_all(dir, "set API_KEY");
     let bin = tempfile::tempdir().unwrap();
-    let calls = bin.path().join("calls");
-    fake_program(
-        bin.path(),
-        "git",
-        &format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
-            calls.display(),
-            real_git().display()
-        ),
-    );
+    let calls = logging_git(bin.path());
     let get = || {
         bf(dir, &f.id)
             .env("PATH", path_with(bin.path()))
@@ -1151,7 +1186,55 @@ fn a_command_run_again_reads_the_kept_history() {
     let calls = fs::read_to_string(&calls).unwrap();
     assert!(!calls.contains("rev-list"), "a walk ran again:\n{calls}");
     assert_eq!(calls.matches("--show-toplevel").count(), 1, "{calls}");
-    // Where the repository is, the index, attributes, stored copies, the vault's path, HEAD, and
-    // the default branch by its exact name.
-    assert!(calls.lines().count() <= 7, "{calls}");
+    // Where the repository is, the index, attributes, stored copies, HEAD, and the default
+    // branch by its exact name.
+    assert!(calls.lines().count() <= 6, "{calls}");
+}
+
+/// Regression: the files are read before the history they are checked against, so a commit that
+/// lands while a command runs cannot put new files beside the old history.
+#[cfg(unix)]
+#[test]
+fn an_older_vault_that_lands_during_a_command_is_refused() {
+    let f = init_git_project();
+    let root = f.dir.path();
+    let commit = |value: &str| {
+        bf(root, &f.id)
+            .args(["set", "--yes", &format!("TOKEN={value}")])
+            .assert()
+            .success();
+        git_commit_all(root, value);
+        git_out(root, &["rev-parse", "HEAD"]).trim().to_string()
+    };
+    let start = commit("value-five");
+    let older = commit("value-six");
+    commit("value-seven");
+    git(root, &["checkout", "-q", &older, "--", ".bitfort"]);
+    git_commit_all(root, "older vault");
+    let end = git_out(root, &["rev-parse", "HEAD"]).trim().to_string();
+    let vault = root.join(".bitfort/environments/development/vault.enc");
+    let put_back = std::fs::read(&vault).unwrap();
+
+    for (call, after) in [
+        ("--stage", false),
+        ("--stage", true),
+        ("check-attr", false),
+        ("check-attr", true),
+    ] {
+        for args in [&["get", "TOKEN"][..], &["set", "OTHER=1"]] {
+            git(root, &["reset", "-q", "--hard", &start]);
+            let bin = tempfile::tempdir().unwrap();
+            moving_git(bin.path(), root, &end, call, after);
+            let out = bf(root, &f.id)
+                .env("PATH", path_with(bin.path()))
+                .args(args)
+                .output()
+                .unwrap();
+            let at = format!("{args:?}, {call}, after: {after}: {out:?}");
+            assert!(!bin.path().join("armed").exists(), "did not move: {at}");
+            assert!(!out.status.success(), "{at}");
+            assert!(out.stdout.is_empty(), "{at}");
+            assert!(std::fs::read(&vault).unwrap() == put_back, "wrote: {at}");
+        }
+    }
 }

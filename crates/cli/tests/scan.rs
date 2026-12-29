@@ -189,6 +189,60 @@ fn every_environment_is_searched_unless_env_names_one() {
     assert!(out.status.success(), "{}", text(&out));
 }
 
+/// What git answers about the repository is asked once for all environments, and an environment
+/// after the first is still refused for a defect of its own.
+#[cfg(unix)]
+#[test]
+fn the_index_and_the_refs_are_read_once_for_every_environment() {
+    let f = project_with_secret();
+    for env in ["staging", "production"] {
+        bf(f.dir.path(), &f.id)
+            .args(["env", "add", env])
+            .assert()
+            .success();
+    }
+    git_commit_all(f.dir.path(), "environments");
+    stage(f.dir.path(), "notes.txt", "nothing here\n");
+    let bin = tempfile::tempdir().unwrap();
+    let log = logging_git(bin.path());
+    for args in [
+        &["scan", "--staged"][..],
+        &["env", "list"],
+        &["list", "--all"],
+    ] {
+        fs::write(&log, "").unwrap();
+        bf(f.dir.path(), &f.id)
+            .env("PATH", path_with(bin.path()))
+            .args(args)
+            .assert()
+            .success();
+        let calls = fs::read_to_string(&log).unwrap();
+        for (call, times) in [
+            ("ls-files", 1),
+            ("--batch-check", 1),
+            ("for-each-ref", 1),
+            ("check-attr", 3),
+        ] {
+            let found = calls.lines().filter(|line| line.contains(call)).count();
+            assert_eq!(found, times, "{args:?}, {call}:\n{calls}");
+        }
+    }
+
+    // `scan` reads the environments by name, so this one is not the first.
+    fs::write(
+        f.dir.path().join(".gitattributes"),
+        ".bitfort/environments/staging/* -merge\n",
+    )
+    .unwrap();
+    let out = scan(&f, &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        text(&out).contains("signed files of 'staging'"),
+        "{}",
+        text(&out)
+    );
+}
+
 /// An environment `config.toml` lists with no file on disk holds no value here: it is named and
 /// skipped, and the other environments are still scanned. It used to fail every commit.
 #[test]
@@ -745,4 +799,102 @@ fn hook_install_leaves_core_hooks_path_to_its_manager() {
     );
     assert!(!f.dir.path().join(".husky").exists());
     assert!(!f.dir.path().join(".git/hooks/pre-commit").exists());
+}
+
+/// A pull that changes a later environment while the first one is checked: the answers kept from
+/// the start do not fit its files, so it is checked with new ones and not refused.
+#[cfg(unix)]
+#[test]
+fn an_environment_that_moves_during_a_command_is_checked_with_new_answers() {
+    let f = project_with_secret();
+    let root = f.dir.path();
+    bf(root, &f.id)
+        .args(["env", "add", "staging"])
+        .assert()
+        .success();
+    git_commit_all(root, "environments");
+    let start = git_out(root, &["rev-parse", "HEAD"]);
+    bf(root, &f.id)
+        .args(["set", "--env", "staging", "ADDED=value"])
+        .assert()
+        .success();
+    git_commit_all(root, "a value");
+    let end = git_out(root, &["rev-parse", "HEAD"]);
+    for args in [
+        &["scan", "--staged"][..],
+        &["env", "list"],
+        &["list", "--all"],
+    ] {
+        git(root, &["reset", "-q", "--hard", start.trim()]);
+        stage(root, "notes.txt", "nothing here\n");
+        let bin = tempfile::tempdir().unwrap();
+        moving_git(bin.path(), root, end.trim(), "check-attr", false);
+        let out = bf(root, &f.id)
+            .env("PATH", path_with(bin.path()))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!bin.path().join("armed").exists(), "{args:?} did not move");
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+        assert!(!text(&out).contains("FAILED"), "{args:?}: {}", text(&out));
+    }
+}
+
+/// Regression: an environment that has no files when a command starts is in none of the answers kept
+/// from then, so files that arrive during the command are checked with new answers.
+#[cfg(unix)]
+#[test]
+fn an_older_vault_of_an_environment_that_arrives_during_a_command_is_refused() {
+    let f = project_with_secret();
+    let root = f.dir.path();
+    bf(root, &f.id)
+        .args(["env", "add", "staging"])
+        .assert()
+        .success();
+    let folder = root.join(".bitfort/environments/staging");
+    let aside = tempfile::tempdir().unwrap();
+    fs::rename(&folder, aside.path().join("staging")).unwrap();
+    git_commit_all(root, "listed with no files");
+    let no_files = git_out(root, &["rev-parse", "HEAD"]);
+    std::os::unix::fs::symlink("elsewhere", &folder).unwrap();
+    git_commit_all(root, "a link");
+    let link = git_out(root, &["rev-parse", "HEAD"]);
+    fs::remove_file(&folder).unwrap();
+    fs::rename(aside.path().join("staging"), &folder).unwrap();
+    let commit = |value: &str| {
+        bf(root, &f.id)
+            .args(["set", "--yes", "--env", "staging", value])
+            .assert()
+            .success();
+        git_commit_all(root, value);
+        git_out(root, &["rev-parse", "HEAD"])
+    };
+    let older = commit("TOKEN=value-one");
+    commit("TOKEN=value-two");
+    git(root, &["checkout", "-q", older.trim(), "--", ".bitfort"]);
+    git_commit_all(root, "older vault");
+    let end = git_out(root, &["rev-parse", "HEAD"]);
+    for (args, start) in [
+        (&["scan", "--staged"][..], &no_files),
+        (&["scan", "--staged"], &link),
+        (&["list", "--all"], &no_files),
+        (&["list", "--all"], &link),
+    ] {
+        git(root, &["reset", "-q", "--hard", start.trim()]);
+        stage(root, "notes.txt", "nothing here\n");
+        let bin = tempfile::tempdir().unwrap();
+        moving_git(bin.path(), root, end.trim(), "check-attr", false);
+        let out = bf(root, &f.id)
+            .env("PATH", path_with(bin.path()))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!bin.path().join("armed").exists(), "{args:?} did not move");
+        assert!(!out.status.success(), "{args:?}: {}", text(&out));
+        assert!(
+            text(&out).contains("repeats an older version"),
+            "{args:?}: {}",
+            text(&out)
+        );
+    }
 }

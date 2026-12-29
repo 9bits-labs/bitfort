@@ -4,7 +4,7 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
-## Unreleased
+## 0.6.1 - 2026-12-29
 
 - Commands are faster. Git questions that do not depend on each other are asked at the same time, so
   `run`, `get`, `list` and `verify` take about 18 ms in place of 30 ms on a Mac. `scan --staged`,

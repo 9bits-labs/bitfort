@@ -73,6 +73,9 @@ documents (`paths-ignore` lists them), and publishes them on a version tag; its 
 hand edits that `dist generate` would undo. The formula job runs only for a stable tag, so
 `formula-rehearsal.yml` runs its commit step against a branch of the tap, then installs from it, for
 each pull request that changes release.yml.
+`rerun-lost-jobs.yml` runs the failed jobs of a `ci` or `release` run again when GitHub gave them no
+runner; it never repeats a job that failed in a step. `scripts/test-rerun-lost-jobs.sh` tests its logic,
+and `lint.yml` runs that test.
 CI does not replace this loop: it does not drive the command you changed, and it runs no
 review.
 

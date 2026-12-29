@@ -1,0 +1,52 @@
+# Runs a `ci` or `release` run again when GitHub gave one of its jobs no runner. Since 2026-12-24
+# GitHub has too few macOS arm64 runners: a job waits 15 minutes, then ends as `cancelled`. No label
+# and no timeout avoids that. scripts/rerun-lost-jobs.sh decides, and its test runs in lint.yml. It
+# never repeats a job that failed in a step. When the new attempt ends, this workflow starts again,
+# up to the attempt limit in the script; at the limit it fails, because a person must act then. The
+# job summary gives each decision.
+#
+# Remove this file and the two scripts when no job was lost for two weeks; GitHub expects enough
+# runners during January and February 2027.
+#
+# Start it by hand for one run with `gh workflow run rerun-lost-jobs.yml -f run-id=<run id>`.
+name: rerun lost jobs
+
+on:
+  # This trigger gives a write token also after a run that a fork's pull request started. That is
+  # safe here: the checkout is of the default branch, never of that run, nothing is downloaded from
+  # the run, the shell gets only its id from the event, and the script leaves fork runs alone. A start
+  # by hand uses the ref it names, and needs write access to the repository.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [ci, release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: The run to check
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: rerun-lost-jobs-${{ github.event.workflow_run.id || inputs.run-id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    name: rerun lost jobs
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # read the run and its jobs, and run them again
+      checks: read # read the annotations of a job
+      contents: read # check out the script
+      pull-requests: read # read the current head of each open pull request
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/rerun-lost-jobs.sh "$RUN_ID"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run-id }}

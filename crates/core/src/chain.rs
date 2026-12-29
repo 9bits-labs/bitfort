@@ -17,6 +17,8 @@
 //! predecessor's signing bytes, so a link cannot be swapped, reordered, or dropped without
 //! breaking its successor.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -139,6 +141,7 @@ impl Chain {
         }
 
         let mut previous: Option<&Roster> = None;
+        let mut parsed = HashSet::new();
         for (index, link) in links.iter().enumerate() {
             let expected_version = index as u64 + 1;
             if link.roster_version != expected_version {
@@ -154,7 +157,7 @@ impl Chain {
                 )));
             }
             // Intermediate links carry no rollback constraint of their own.
-            link.verify(previous, anchor_fingerprint, 0, expected_env)?;
+            link.verify_with(previous, anchor_fingerprint, 0, expected_env, &mut parsed)?;
             previous = Some(link);
         }
 
@@ -163,11 +166,12 @@ impl Chain {
                 "roster belongs to a different project than config.toml pins".into(),
             ));
         }
-        current.verify(
+        current.verify_with(
             previous,
             anchor_fingerprint,
             highest_known_version,
             expected_env,
+            &mut parsed,
         )
     }
 }
@@ -330,6 +334,39 @@ mod tests {
             matches!(&err, Error::Verification(m) if m.contains("different project")),
             "expected a project mismatch, got {err:?}"
         );
+    }
+
+    /// The keys that the earlier rosters hold are parsed once, and that skips no other check: a key
+    /// that appears later is parsed, a key string counts only as the kind it was parsed as, and
+    /// each signature is checked.
+    #[test]
+    fn a_roster_after_ones_with_the_same_keys_is_checked_in_full() {
+        let alice = Identity::generate().unwrap();
+        let bob = Identity::generate().unwrap();
+        let (r1, anchor) = v1(&alice);
+        let mut chain = Chain::new();
+        let r2 = advance(&mut chain, r1, &alice, |m| {
+            m.push(member(&bob, "bob", Role::Member))
+        });
+        let refusal = |signer: &Identity, edit: &dyn Fn(&mut Vec<Member>)| {
+            let mut chain = chain.clone();
+            let r3 = advance(&mut chain, r2.clone(), signer, edit);
+            chain
+                .verify(&r3, &anchor, 0, "proj-1", "development")
+                .unwrap_err()
+                .to_string()
+        };
+
+        let err = refusal(&alice, &|m| {
+            m[1].enc_pubkey = m[1].enc_pubkey.to_uppercase()
+        });
+        assert!(err.contains("member 'bob' enc_pubkey"), "{err}");
+        let err = refusal(&alice, &|m| m[1].enc_pubkey = m[1].sign_pubkey.clone());
+        assert!(err.contains("member 'bob' enc_pubkey"), "{err}");
+        let err = refusal(&alice, &|m| m[1].sign_pubkey = m[1].enc_pubkey.clone());
+        assert!(err.contains("member 'bob' sign_pubkey"), "{err}");
+        let err = refusal(&bob, &|_| {});
+        assert!(err.contains("no valid signature"), "{err}");
     }
 
     #[test]

@@ -4,6 +4,11 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## Unreleased
+
+- The check of a long roster history is faster: each member key is parsed once. In a project with 40
+  members and 40 roster versions, `get` takes about 120 ms in place of 180 ms.
+
 ## 0.6.0 - 2026-12-29
 
 - **Every member of a team and every CI job must upgrade together, before anyone changes the

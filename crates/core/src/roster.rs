@@ -527,6 +527,26 @@ impl Roster {
         highest_known_version: u64,
         expected_env: &str,
     ) -> Result<()> {
+        self.verify_with(
+            previous,
+            anchor_fingerprint,
+            highest_known_version,
+            expected_env,
+            &mut HashSet::new(),
+        )
+    }
+
+    /// [`Self::verify`], which skips the parse of each member key in `parsed` and adds each key
+    /// that passes it. Whether a key string parses depends on the string alone, and the rosters of
+    /// a chain repeat the keys of the ones before them. No signature check is skipped.
+    pub(crate) fn verify_with<'a>(
+        &'a self,
+        previous: Option<&Roster>,
+        anchor_fingerprint: &str,
+        highest_known_version: u64,
+        expected_env: &str,
+        parsed: &mut HashSet<MemberKey<'a>>,
+    ) -> Result<()> {
         if self.env != expected_env {
             return Err(Error::Verification(format!(
                 "env mismatch: roster says '{}', loaded from '{}'",
@@ -562,10 +582,19 @@ impl Roster {
         // Every check that compares keys compares strings, so each key may have one encoding.
         for m in &self.members {
             let name = display_name(&m.name);
-            parse_enc_pubkey(&m.enc_pubkey)
-                .map_err(|e| Error::Verification(format!("member '{name}' enc_pubkey: {e}")))?;
-            verifying_key(&m.sign_pubkey)
-                .map_err(|e| Error::Verification(format!("member '{name}' sign_pubkey: {e}")))?;
+            let enc = MemberKey::Enc(&m.enc_pubkey);
+            if !parsed.contains(&enc) {
+                parse_enc_pubkey(&m.enc_pubkey)
+                    .map_err(|e| Error::Verification(format!("member '{name}' enc_pubkey: {e}")))?;
+                parsed.insert(enc);
+            }
+            let sign = MemberKey::Sign(&m.sign_pubkey);
+            if !parsed.contains(&sign) {
+                verifying_key(&m.sign_pubkey).map_err(|e| {
+                    Error::Verification(format!("member '{name}' sign_pubkey: {e}"))
+                })?;
+                parsed.insert(sign);
+            }
         }
 
         // The set of signing keys allowed to authorize *this* roster.
@@ -646,6 +675,14 @@ impl Roster {
             ))
         }
     }
+}
+
+/// A public key of a member, as the roster spells it, that [`Roster::verify_with`] has parsed. The
+/// two kinds have different parsers, so a string that passed as one is no answer for the other.
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum MemberKey<'a> {
+    Enc(&'a str),
+    Sign(&'a str),
 }
 
 /// 2^255 - 19, the X25519 field prime, as 32 little-endian bytes.

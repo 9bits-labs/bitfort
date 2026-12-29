@@ -3,7 +3,7 @@
 # workflows and the Dependabot config. Both tools are release binaries pinned to their SHA-256;
 # nothing updates those pins, so bump them by hand. Each action is pinned to a commit SHA, and
 # Dependabot (.github/dependabot.yml) moves those pins.
-# It also tests the script behind rerun-lost-jobs.yml.
+# It also tests the scripts behind rerun-lost-jobs.yml and the build matrix of release.yml.
 name: lint
 
 on:
@@ -49,3 +49,5 @@ jobs:
       # The decision logic of rerun-lost-jobs.yml, on recorded API answers. Its workflow_run
       # trigger uses only main, so nothing else tests it in a pull request.
       - run: scripts/test-rerun-lost-jobs.sh
+      # Which pull requests build the macOS archives. A pull request takes only one of the paths.
+      - run: scripts/test-release-matrix.sh

@@ -1,7 +1,8 @@
 # The AGENTS.md verification loop, on every push to main and every pull request. Linux runs
 # step 1, and is the platform invariant 5 is about. macOS runs the tests and check-heap-wipe.sh
-# (invariant 6), which interposes the macOS allocator and runs nowhere else. Both run
-# check-keyring.sh, the OS keyring path that every other test avoids.
+# (invariant 6), which interposes the macOS allocator and runs nowhere else, and builds the
+# x86_64 macOS target. Both run check-keyring.sh, the OS keyring path that every other test
+# avoids.
 #
 # Two more Linux jobs, `coverage report` and `e2e release`, are not required checks; the comment
 # on each says why it runs.
@@ -63,14 +64,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install stable --profile minimal --target x86_64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # rust-cache does not see which targets a job builds. Change this with them, or the
+          # cache never holds the added one.
+          key: x86_64
       - run: cargo test --workspace
       # A keychain dialog would wait for a click that never comes; the timeout ends the job.
       - run: scripts/check-keyring.sh
         timeout-minutes: 10
       - run: cargo build --workspace
       - run: scripts/check-heap-wipe.sh
+      # The other macOS target of a release, a cross build there too. release.yml builds it on a
+      # pull request only when a release file changed.
+      - run: cargo build -p bitfort --target x86_64-apple-darwin
 
   # Coverage of the workspace suite, as a report only: no threshold fails the job, a failing
   # test does. The bitfort binary that the e2e tests start is built instrumented too, so its

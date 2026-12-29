@@ -1,9 +1,11 @@
 # Builds the release archives and the Homebrew formula with dist (dist-workspace.toml).
 #
-# A pull request to main builds every target and keeps the archives, checksums and formula as
-# workflow artifacts, unless it changes only the documents in `paths-ignore`. A pushed version
-# tag (`v0.1.0`) also creates the GitHub Release and commits the formula to the tap, which needs
-# the HOMEBREW_TAP_TOKEN secret: a token that can push to that repository.
+# A pull request to main builds the Linux targets, and the macOS targets too when it changes a
+# release file (scripts/release-matrix.sh lists them). It keeps the archives, checksums and
+# formula as workflow artifacts; without the macOS archives, the formula has no checksum for them.
+# A pull request that changes only the documents in `paths-ignore` builds nothing. A pushed
+# version tag (`v0.1.0`) builds every target, creates the GitHub Release and commits the formula to
+# the tap, which needs the HOMEBREW_TAP_TOKEN secret: a token that can push to that repository.
 #
 # Derived from the workflow that `dist generate` writes for dist 0.33.1 (Copyright 2022-2024,
 # axodotdev; SPDX-License-Identifier: MIT or Apache-2.0), then edited by hand so that
@@ -24,6 +26,9 @@
 #   musl-gcc (add the step back with the first C dependency);
 # - pull requests to main only, not those that change only documents, and a newer push to a pull
 #   request cancels the older run;
+# - on a pull request, `plan` fetches the merge commit with its parents, and
+#   scripts/release-matrix.sh takes the macOS targets out of the matrix when no release file
+#   changed;
 # - the macOS jobs sign and notarize the binaries with scripts/sign-macos.sh and
 #   scripts/notarize-macos.sh, between `dist build` and the upload. dist-workspace.toml does not
 #   set `macos-sign`: dist 0.33.1 does not pass `--timestamp`, and notarization needs a secure
@@ -34,7 +39,8 @@
 # and for notarization an App Store Connect API key: NOTARY_KEY (the .p8 file, base64),
 # NOTARY_KEY_ID and NOTARY_ISSUER. A pre-release tag (`v0.1.0-rc.3`) without them keeps the
 # linker's ad-hoc signature; a stable tag without them fails before anything is released. A pull
-# request signs with a throwaway identity instead, so each of its builds runs the signing steps.
+# request signs with a throwaway identity instead, so each of its macOS builds runs the signing
+# steps.
 name: release
 
 on:
@@ -77,6 +83,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The merge commit of a pull request and its parents, for release-matrix.sh.
+          fetch-depth: 2
       - name: Install dist
         run: |
           scripts/install-dist.sh "$RUNNER_TEMP/bin"
@@ -87,11 +95,13 @@ jobs:
         run: |
           if [ -n "$TAG" ]; then
             dist host --steps=create --tag="$TAG" --output-format=json > plan-dist-manifest.json
+            manifest=$(jq -c . plan-dist-manifest.json)
           else
             dist plan --output-format=json > plan-dist-manifest.json
+            manifest=$(scripts/release-matrix.sh plan-dist-manifest.json)
           fi
           cat plan-dist-manifest.json
-          echo "manifest=$(jq -c . plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
       - name: Upload dist-manifest.json
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

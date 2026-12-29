@@ -737,7 +737,9 @@ the usual sense. The v1 stance:
   while the index has an unmerged `vault.enc` of this environment at another path where this project
   was committed. A conflict of another project in the repository does not count. `resolve` does not
   merge across two paths: when both sides have the folder in one place, the ordinary conflict
-  follows. The paths come from the history, so a shallow clone does not see this state.
+  follows. The paths come from the history, so a shallow clone cannot tell this state from a conflict
+  of another project. There the commands that open a vault, `verify` and `status` warn when the
+  index has an unmerged `vault.enc` of an environment of this name at another path, and do not refuse.
 - **A `merge` attribute on `keys.json`, `chain.json` or `vault.enc` is refused by every command**,
   unless it asks for the text merge that is git's default. `-merge`, which `binary` includes, and
   `merge=binary` cause the state above, and a developer who stages the file and commits brings back

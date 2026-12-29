@@ -2251,6 +2251,57 @@ fn a_conflict_in_the_vault_of_another_project_is_not_a_moved_one() {
         .stdout("v\n");
 }
 
+/// Regression: a shallow clone read the vault in the new folder with no word about the merge that
+/// stopped in the old one, where a full clone refuses.
+#[test]
+fn a_shallow_clone_warns_of_a_merge_open_in_the_old_folder() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    git(dir, &["branch", "-M", "main"]);
+    // One commit more, so that the clone is cut.
+    std::fs::write(dir.join("pad"), "").unwrap();
+    git_commit_all(dir, "second");
+    git(dir, &["checkout", "-q", "-b", "side"]);
+    bf(dir, &f.id).args(["set", "SIDE=v"]).assert().success();
+    git_commit_all(dir, "a value on the side");
+    git(dir, &["checkout", "-q", "main"]);
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    git(dir, &["mv", ".bitfort", "sub/.bitfort"]);
+    let set = ["set", "MAIN=v"];
+    bf(&dir.join("sub"), &f.id).args(set).assert().success();
+    git_commit_all(dir, "move the project");
+
+    let warning = "a shallow clone cannot show that";
+    let cut = clone(dir, &["--no-single-branch", "--depth", "2"]);
+    let sub = cut.path().join("sub");
+    let warned = |args: &[&str], open: bool| {
+        let out = bf(&sub, &f.id).args(args).assert();
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        assert_eq!(stderr.contains(warning), open, "{args:?}: {stderr}");
+        stderr
+    };
+    warned(&["list"], false);
+    assert!(!git_try(cut.path(), &["merge", "origin/side"]));
+    for args in [&["get", "MAIN"][..], &["status"], &["verify"]] {
+        warned(args, true);
+    }
+    // The command that the warning names.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let out = bf(elsewhere.path(), &f.id)
+        .args(["--dir", sub.to_str().unwrap(), "list"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    run_printed(&stderr, " fetch --unshallow", elsewhere.path());
+    bf(&sub, &f.id)
+        .arg("list")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "one side moved the project folder",
+        ));
+}
+
 /// A commit can plant the files of a bare repository in the project folder. A git command that
 /// starts there takes that folder as the repository and runs the program its `config` names, so a
 /// printed command starts in the top folder, where git finds the real one first.

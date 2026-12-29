@@ -143,6 +143,9 @@ pub struct Verified {
     /// side moved the project folder and git did not see a rename. Known only where the history
     /// is full.
     unmerged_elsewhere: Option<Vec<u8>>,
+    /// In a shallow clone, the path of another unmerged vault of an environment with this name:
+    /// the history that would show whether it is this project's is cut.
+    unmerged_unknown: Option<Vec<u8>>,
     /// Where git can witness the vault's history: the repository that holds the project first,
     /// then each that holds it as a submodule, each where its history is full. None where there
     /// is no such repository or it has no commits.
@@ -160,6 +163,20 @@ impl Verified {
         before
             .unwrap_or(&self.roster)
             .member_by_sign_pubkey(self.roster.signed_by.as_deref()?)
+    }
+
+    /// What a shallow clone cannot check while a merge is open: whether an unmerged vault at
+    /// another path is this one, from before the project folder moved. A full clone refuses then.
+    pub fn open_merge_warning(&self, project: &Project) -> Option<String> {
+        let path = self.unmerged_unknown.as_deref()?;
+        Some(format!(
+            "git has an open merge conflict in a '{}' vault at {}. If the project folder moved from \
+             there, the vault here does not hold the changes of the other side, and a shallow clone \
+             cannot show that. Run `{} fetch --unshallow` before you commit the merge",
+            self.roster.env,
+            dotenv::quoted_path(git::path_from_bytes(path)),
+            project.printed_git()
+        ))
     }
 
     /// Refuse while git has the vault unmerged at another path: the file at this one holds the
@@ -789,6 +806,13 @@ fn read_small_text(path: &Path) -> std::io::Result<String> {
         return Err(std::io::Error::other("it is not a regular file"));
     }
     read_capped_text(path, TEXT_LIMIT)
+}
+
+/// Whether a tracked path names the vault of an environment `env`, in any project folder.
+fn is_vault_of(env: &str, path: &[u8]) -> bool {
+    let vault = format!("{DIR_NAME}/{ENVIRONMENTS}/{env}/{VAULT_FILE}");
+    path.strip_suffix(vault.as_bytes())
+        .is_some_and(|above| above.is_empty() || above.ends_with(b"/"))
 }
 
 /// Whether a tracked path names a `config.toml` directly in a `.bitfort` folder, each name
@@ -3309,20 +3333,23 @@ impl Project {
                 &outers,
             )
         })?;
+        let unmerged_elsewhere = |counts: &dyn Fn(&Vec<u8>) -> bool| {
+            let own = own_vault.as_deref().map(str::as_bytes);
+            let mut unmerged = index.iter().filter(|entry| entry.stage != 0);
+            unmerged
+                .find(|entry| Some(entry.path.as_slice()) != own && counts(&entry.path))
+                .map(|entry| entry.path.clone())
+        };
+        let unmerged_unknown = match own {
+            git::RepoState::Shallow { .. } => unmerged_elsewhere(&|path| is_vault_of(env, path)),
+            _ => None,
+        };
         // A repository can hold another project with a conflict of its own, so only the paths of
         // this one count.
         let unmerged_elsewhere = vault_histories
             .iter()
             .find(|history| Some(&history.repo) == root.as_ref())
-            .and_then(|history| {
-                let own = own_vault.as_deref().map(str::as_bytes);
-                index.iter().find(|entry| {
-                    entry.stage != 0
-                        && Some(entry.path.as_slice()) != own
-                        && history.paths.contains(&entry.path)
-                })
-            })
-            .map(|entry| entry.path.clone());
+            .and_then(|history| unmerged_elsewhere(&|path| history.paths.contains(path)));
         // A 128-bit pin is compared in full, whatever form `config.toml` has.
         let anchor = pin
             .as_ref()
@@ -3349,6 +3376,7 @@ impl Project {
             own_vault,
             vault_sides,
             unmerged_elsewhere,
+            unmerged_unknown,
             vault_histories,
             on_disk,
         })
@@ -5175,6 +5203,19 @@ mod tests {
             // `h` is the tag of a file with the mark, `H` of one with none.
             let tags = run_git(root, &["ls-files", "-v", "--", &path]);
             assert!(tags.starts_with("H "), "{tags}");
+        }
+    }
+
+    #[test]
+    fn a_vault_path_is_one_of_the_environment_it_names() {
+        for (path, is) in [
+            (".bitfort/environments/dev/vault.enc", true),
+            ("old/.bitfort/environments/dev/vault.enc", true),
+            ("old/.bitfort/environments/prod/vault.enc", false),
+            ("old/.bitfort/environments/dev/keys.json", false),
+            ("old.bitfort/environments/dev/vault.enc", false),
+        ] {
+            assert_eq!(is_vault_of("dev", path.as_bytes()), is, "{path}");
         }
     }
 
@@ -7021,6 +7062,7 @@ mod tests {
             own_vault: None,
             vault_sides: None,
             unmerged_elsewhere: None,
+            unmerged_unknown: None,
             vault_histories: Vec::new(),
             on_disk: EnvFiles::default(),
         };
@@ -7068,6 +7110,7 @@ mod tests {
             own_vault: None,
             vault_sides: None,
             unmerged_elsewhere: None,
+            unmerged_unknown: None,
             vault_histories: Vec::new(),
             on_disk: EnvFiles::default(),
         };

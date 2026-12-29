@@ -20,6 +20,9 @@ into that version's GitHub release notes.
 - `rotate` checks the roster of every environment before it writes the 128-bit trust anchor, as
   `env add` does, and refuses when one does not verify. It checked its own environment only, and
   printed the anchor to publish.
+- In a shallow clone, a command warns when Git has an open merge conflict in a vault of the same
+  environment at another path. After a move of the project folder, the vault in the new folder does
+  not hold the changes of the other side. A full clone already refuses.
 - The Git commands in a message start with `git -C <folder>` when you are not in that folder. After a
   refusal with `--dir`, a pasted `git merge --abort` stopped the open merge of the repository you
   were in.

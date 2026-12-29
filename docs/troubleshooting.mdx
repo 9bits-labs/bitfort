@@ -396,6 +396,10 @@ To keep only the vault in the new folder, run the `git rm` command that the mess
 values that were changed at the old path are then lost, also when they are your own, so set them again
 with `bitfort set`.
 
+A shallow clone does not have the history that shows where the folder was, so there the commands do
+not refuse. They warn that Git has an open merge conflict in a vault at another path. Run
+`git fetch --unshallow`, then run the command again before you commit the merge.
+
 ## A Git attributes rule stops the merge
 
 The message says that a Git attributes rule gives a file `merge: unset`, or another `merge`

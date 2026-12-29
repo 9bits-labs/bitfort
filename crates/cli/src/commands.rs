@@ -1341,6 +1341,9 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
     let (project, env, config) = (&opened.project, opened.env.as_str(), &opened.config);
 
     let verified = project.verify_roster_for_vault(env);
+    if let Ok(verified) = &verified {
+        warn_open_merge(project, verified);
+    }
     // The one check that can still be unavailable: anti-rollback needs git history.
     let guard = verified.as_ref().ok().map(|v| v.guard);
     let enforced = guard.is_some_and(|g| g.is_enforced());
@@ -3186,6 +3189,9 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     // payload render from the same source (and `verify_roster` for this environment, the
     // load-bearing and expensive call, runs a single time).
     let roster = project.verify_roster_for_vault(env);
+    if let Ok(verified) = &roster {
+        warn_open_merge(project, verified);
+    }
     // Listed before any key is looked up: with no `.env*` file in the root, the plaintext
     // check needs no key and decrypts nothing.
     let dotenv_files = project.dotenv_files()?;
@@ -4203,7 +4209,15 @@ fn verify_or_refuse_in(
     if let Some(why) = verified.guard.warning() {
         eprintln!("warning: {why}");
     }
+    warn_open_merge(project, &verified);
     Ok(verified)
+}
+
+/// Warn about an open merge that a shallow clone cannot check ([`Verified::open_merge_warning`]).
+fn warn_open_merge(project: &bitfort_core::Project, verified: &Verified) {
+    if let Some(why) = verified.open_merge_warning(project) {
+        eprintln!("warning: {why}");
+    }
 }
 
 /// [`verify_or_refuse`] without the rollback warning, for the `init` wizard, which gives it after

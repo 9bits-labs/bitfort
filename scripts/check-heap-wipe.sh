@@ -130,8 +130,9 @@ rm .env
 
 # A second member, so that both membership commands re-encrypt the vault.
 invite=$("$bin" identity new --force --name second 2>/dev/null |
-  sed -n 's/^# \(bfinvite1:.*\)/\1/p')
+  sed -n 's/^# \(bfinvite2:.*\)/\1/p')
 watch "member add" 0 "" member add --yes "$invite"
+watch "member mark" 0 "" member mark person second
 watch "member rm" 0 "" member rm --yes second
 watch "member add --agent" 0 "" member add --agent bot
 watch "member add --agent --read-write" 0 "" member add --agent writer --read-write

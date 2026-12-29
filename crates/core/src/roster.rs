@@ -3,23 +3,25 @@
 //! RFC 8785 (JCS) canonicalization with a domain tag, and verified against a
 //! maintainer chain rooted at the pinned trust anchor. See docs/SPEC.md §4.3, §5.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use base64::Engine;
 use ed25519_dalek::VerifyingKey;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::clock;
 use crate::error::{Error, Result};
 use crate::identity::{
     anchor_of, anchors_agree, fingerprint_of, short_anchor, Identity, B64, SIGN_PUBKEY_PREFIX,
 };
 
 /// Current `keys.json` schema (mirrors `config`/`vault`; checked on every load).
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 /// Domain-separation tag prepended to the JCS bytes before signing, so a roster
 /// signature can never be confused with a signature over any other BitFort payload.
-const SIGNING_DOMAIN: &[u8] = b"bitfort-roster-v1\n";
+pub(crate) const SIGNING_DOMAIN: &[u8] = b"bitfort-roster-v1\n";
 
 /// A member's authority within an environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +29,60 @@ const SIGNING_DOMAIN: &[u8] = b"bitfort-roster-v1\n";
 pub enum Role {
     Member,
     Maintainer,
+}
+
+/// What holds a member's key, as a maintainer says (docs/SPEC.md §4.3). It decides nothing.
+///
+/// Any word of 1 to 32 letters a-z is one, so that a kind of a later build is read, signed again as
+/// it is, and shown. Commands let a user choose only the first three below.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Kind(Cow<'static, str>);
+
+impl Kind {
+    pub const PERSON: Self = Self(Cow::Borrowed("person"));
+    pub const AGENT: Self = Self(Cow::Borrowed("agent"));
+    pub const SERVICE: Self = Self(Cow::Borrowed("service"));
+    /// No maintainer has said.
+    pub const UNKNOWN: Self = Self(Cow::Borrowed("unknown"));
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(&self.0)
+    }
+}
+
+impl From<Kind> for String {
+    fn from(kind: Kind) -> Self {
+        kind.0.into_owned()
+    }
+}
+
+impl TryFrom<String> for Kind {
+    type Error = &'static str;
+
+    /// The error does not quote the value, which anyone who can write the file or the invite chose.
+    fn try_from(word: String) -> std::result::Result<Self, Self::Error> {
+        let letters = word.bytes().all(|b| b.is_ascii_lowercase());
+        if letters && (1..=32).contains(&word.len()) {
+            Ok(Self(Cow::Owned(word)))
+        } else {
+            Err("a kind is 1 to 32 lowercase letters")
+        }
+    }
+}
+
+/// Read a field that some schemas do not have. With `#[serde(default)]` a missing one is `None`,
+/// and `null`, which an `Option` alone reads as missing too, is an error.
+pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    field: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(field).map(Some)
 }
 
 /// One authorized identity (public keys only).
@@ -37,11 +93,23 @@ pub struct Member {
     pub enc_pubkey: String,
     pub sign_pubkey: String,
     pub role: Role,
+    /// `None` in a roster of schema 1, and only there ([`Roster::check_shape`]).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kind: Option<Kind>,
     pub added_by: String,
     pub added_at: String,
 }
 
 impl Member {
+    /// What holds the key: [`Kind::UNKNOWN`] for a member of a schema 1 roster.
+    pub fn kind(&self) -> Kind {
+        self.kind.clone().unwrap_or(Kind::UNKNOWN)
+    }
+
     /// The trust anchor that this member's keys give ([`anchor_of`]).
     pub(crate) fn anchor(&self) -> String {
         anchor_of(&self.enc_pubkey, &self.sign_pubkey)
@@ -194,6 +262,22 @@ pub struct Roster {
     /// This is what makes the chain in `chain.json` tamper-evident: a link cannot be
     /// swapped or dropped without breaking the successor's digest (docs/SPEC.md §4.3).
     pub prev_digest: Option<String>,
+    /// When this version was signed, by the clock of the signer. A claim: nothing checks it, and no
+    /// rule may order two rosters by it. `None` in schema 1, and in one not signed yet.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub signed_at: Option<String>,
+    /// The `sign_pubkey` of the maintainer who signed this version. Only a signature by this key
+    /// verifies, so no other maintainer can take the place of the signer. `None` as `signed_at` is.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub signed_by: Option<String>,
     pub members: Vec<Member>,
     #[serde(default)]
     pub signatures: Vec<Signature>,
@@ -205,7 +289,9 @@ pub struct Roster {
 /// `schema_version` is inside the signed set: leaving it out let a repo-write attacker
 /// rewrite it while keeping the signature valid. `prev_digest` is always serialized, as
 /// `null` at version 1 - never elided by `skip_serializing_if`, because signing bytes that
-/// depend on whether a field is present are not deterministic (invariant 4).
+/// depend on whether a field is present are not deterministic (invariant 4). `signed_at`,
+/// `signed_by` and the `kind` of a member are there in schema 2 and not in schema 1, so the signed
+/// `schema_version` decides on them, never a value: [`Roster::check_shape`] refuses any other mix.
 #[derive(Serialize)]
 struct SigningView<'a> {
     schema_version: u32,
@@ -213,6 +299,10 @@ struct SigningView<'a> {
     env: &'a str,
     roster_version: u64,
     prev_digest: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed_by: Option<&'a str>,
     members: &'a [Member],
 }
 
@@ -230,6 +320,8 @@ impl Roster {
             env: env.into(),
             roster_version: 1,
             prev_digest: None,
+            signed_at: None,
+            signed_by: None,
             members: initial_members,
             signatures: Vec::new(),
         }
@@ -240,12 +332,54 @@ impl Roster {
     /// [`crate::config::Config::from_toml`] and [`crate::vault::Vault::decrypt`], so every
     /// load path validates the schema without repeating the check.
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
-        crate::error::from_json("roster", bytes, SCHEMA_VERSION)
+        let roster: Self = crate::error::from_json("roster", bytes, SCHEMA_VERSION)?;
+        roster.check_shape()?;
+        Ok(roster)
+    }
+
+    /// Refuse a roster that does not have exactly the fields of its schema, each in its form: a
+    /// field of schema 2 in schema 1 is one that the signature does not cover (docs/SPEC.md §4.3).
+    pub(crate) fn check_shape(&self) -> Result<()> {
+        crate::error::check_schema("roster", self.schema_version, SCHEMA_VERSION)?;
+        let refuse = |why: &str| {
+            Err(Error::Serde(format!(
+                "a roster of schema v{} {why}",
+                self.schema_version
+            )))
+        };
+        match self.schema_version {
+            0 => refuse("is not valid; schemas start at 1"),
+            1 if self.signed_at.is_some()
+                || self.signed_by.is_some()
+                || self.members.iter().any(|m| m.kind.is_some()) =>
+            {
+                refuse("has no `kind`, `signed_at` or `signed_by`")
+            }
+            1 => Ok(()),
+            _ => {
+                if !self.signed_at.as_deref().is_some_and(clock::is_rfc3339) {
+                    return refuse("needs `signed_at` in the form YYYY-MM-DDThh:mm:ssZ");
+                }
+                if !self
+                    .signed_by
+                    .as_deref()
+                    .is_some_and(|key| verifying_key(key).is_ok())
+                {
+                    return refuse("needs the signing key of the signer in `signed_by`");
+                }
+                if self.members.iter().any(|m| m.kind.is_none()) {
+                    return refuse("needs a `kind` for each member");
+                }
+                Ok(())
+            }
+        }
     }
 
     /// The exact bytes signed and verified: domain tag followed by JCS of the
-    /// signing view (everything except `signatures`).
+    /// signing view (everything except `signatures`). An error for a roster without the fields of
+    /// its schema, such as one of schema 2 that is not signed yet.
     pub fn signing_bytes(&self) -> Result<Vec<u8>> {
+        self.check_shape()?;
         signing_bytes(
             SIGNING_DOMAIN,
             &SigningView {
@@ -254,6 +388,8 @@ impl Roster {
                 env: &self.env,
                 roster_version: self.roster_version,
                 prev_digest: self.prev_digest.as_deref(),
+                signed_at: self.signed_at.as_deref(),
+                signed_by: self.signed_by.as_deref(),
                 members: &self.members,
             },
         )
@@ -265,33 +401,55 @@ impl Roster {
         Ok(hex::encode(Sha256::digest(self.signing_bytes()?)))
     }
 
-    /// Append a signature from `identity`. Does not remove existing signatures.
+    /// Sign this version as `identity`, now. The signed bytes name the signer and the time, so this
+    /// replaces a signature that is there.
     pub fn sign(&mut self, identity: &Identity, signer_name: impl Into<String>) -> Result<()> {
+        self.signed_at = Some(clock::now_rfc3339());
+        self.signed_by = Some(identity.sign_pubkey());
         let bytes = self.signing_bytes()?;
-        self.signatures
-            .push(Signature::create(identity, signer_name, &bytes));
+        self.signatures = vec![Signature::create(identity, signer_name, &bytes)];
         Ok(())
     }
 
-    /// Begin an amendment: a clone at the next `roster_version`, pinning this roster as its
-    /// predecessor and clearing the stale signatures, ready for the caller to edit `members`
-    /// and re-sign. Bumping the version, pinning the digest, and dropping old signatures
-    /// together keep a mutation from ever producing a roster that reuses a version, skips a
-    /// predecessor, or carries a signature over different bytes (docs/SPEC.md §5.2).
+    /// Begin an amendment: a clone at the next `roster_version` in the present schema, pinning this
+    /// roster as its predecessor and clearing the stale signatures, ready for the caller to edit
+    /// `members` and re-sign. A member of a schema 1 roster becomes [`Kind::UNKNOWN`]. Bumping the
+    /// version, pinning the digest, and dropping old signatures together keep a mutation from ever
+    /// producing a roster that reuses a version, skips a predecessor, or carries a signature over
+    /// different bytes (docs/SPEC.md §5.2).
     pub fn amend(&self) -> Result<Roster> {
-        Ok(Roster {
+        let mut next = Roster {
+            schema_version: SCHEMA_VERSION,
             roster_version: self.roster_version.checked_add(1).ok_or_else(|| {
                 Error::Verification("roster version would overflow; cannot amend".into())
             })?,
             prev_digest: Some(self.digest()?),
+            signed_at: None,
+            signed_by: None,
             signatures: Vec::new(),
             ..self.clone()
-        })
+        };
+        for member in &mut next.members {
+            member.kind.get_or_insert(Kind::UNKNOWN);
+        }
+        Ok(next)
     }
 
     /// Maintainer members.
     pub fn maintainers(&self) -> impl Iterator<Item = &Member> {
         self.members.iter().filter(|m| m.role == Role::Maintainer)
+    }
+
+    /// The maintainers of this roster whose signature makes one at `version` valid. This is the
+    /// roster before that one, or for version 1 that roster itself, where only the holder of the
+    /// trust anchor counts.
+    pub(crate) fn authors_of<'a>(
+        &'a self,
+        version: u64,
+        anchor: &'a str,
+    ) -> impl Iterator<Item = &'a Member> {
+        self.maintainers()
+            .filter(move |m| version != 1 || anchors_agree(&m.anchor(), anchor))
     }
 
     /// The member holding this signing public key, if any. The canonical "who is this
@@ -329,12 +487,16 @@ impl Roster {
     /// bytes". The anti-rollback ceiling uses it to decide whether a committed revision is
     /// worth counting, without reconstructing a chain for a version it may have no
     /// predecessors for (see [`crate::project`]).
-    pub fn is_signed_by_any(&self, keys: &HashSet<String>) -> Result<bool> {
+    pub fn is_signed_by_any(&self, keys: &HashSet<&str>) -> Result<bool> {
         let bytes = self.signing_bytes()?;
-        Ok(self
-            .signatures
-            .iter()
-            .any(|s| keys.contains(&s.sign_pubkey) && s.verifies(&bytes)))
+        Ok(self.signatures.iter().any(|s| {
+            keys.contains(s.sign_pubkey.as_str())
+                && self
+                    .signed_by
+                    .as_ref()
+                    .is_none_or(|by| *by == s.sign_pubkey)
+                && s.verifies(&bytes)
+        }))
     }
 
     /// The 128-bit anchors that this roster verifies against as a version 1 and whose short form is
@@ -418,8 +580,7 @@ impl Roster {
                 ));
             }
             let anchored: HashSet<&str> = self
-                .maintainers()
-                .filter(|m| anchors_agree(&m.anchor(), anchor_fingerprint))
+                .authors_of(1, anchor_fingerprint)
                 .map(|m| m.sign_pubkey.as_str())
                 .collect();
             if anchored.is_empty() {
@@ -459,21 +620,25 @@ impl Roster {
                     self.roster_version
                 ))
             })?;
+            // Read as schema 1, a roster shows no kinds and no signer, so the line may not go back.
+            if self.schema_version < prev.schema_version {
+                return Err(Error::Verification(format!(
+                    "roster v{} has schema v{}, older than schema v{} of the roster before it",
+                    self.roster_version, self.schema_version, prev.schema_version
+                )));
+            }
             if pinned != prev.digest()? {
                 return Err(Error::Verification(format!(
                     "roster v{} pins a different v{} than the chain holds",
                     self.roster_version, prev.roster_version
                 )));
             }
-            prev.maintainers().map(|m| m.sign_pubkey.as_str()).collect()
+            prev.authors_of(self.roster_version, anchor_fingerprint)
+                .map(|m| m.sign_pubkey.as_str())
+                .collect()
         };
 
-        let bytes = self.signing_bytes()?;
-        let ok = self
-            .signatures
-            .iter()
-            .any(|s| authorized.contains(s.sign_pubkey.as_str()) && s.verifies(&bytes));
-        if ok {
+        if self.is_signed_by_any(&authorized)? {
             Ok(())
         } else {
             Err(Error::Verification(
@@ -582,7 +747,7 @@ pub(crate) fn verifying_key(sign_pubkey: &str) -> Result<VerifyingKey> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The name is signed and printed back by `member list`. A newline forges a row nobody
@@ -639,13 +804,14 @@ mod tests {
             enc_pubkey: id.enc_pubkey(),
             sign_pubkey: id.sign_pubkey(),
             role,
+            kind: Some(Kind::PERSON),
             added_by: "test".to_string(),
             added_at: "2026-07-03T00:00:00Z".to_string(),
         }
     }
 
     /// Build a signed v1 roster and return it alongside the pinned anchor.
-    fn anchored_v1(alice: &Identity) -> (Roster, String) {
+    pub(crate) fn anchored_v1(alice: &Identity) -> (Roster, String) {
         let mut r = Roster::new_v1(
             "proj-1",
             "development",
@@ -691,7 +857,7 @@ mod tests {
         let bytes = serde_json::to_vec(&future).unwrap();
         assert!(matches!(
             Roster::from_json(&bytes),
-            Err(Error::UnsupportedSchema("roster", 2, 1))
+            Err(Error::UnsupportedSchema("roster", 3, 2))
         ));
     }
 
@@ -864,7 +1030,9 @@ mod tests {
         // so a removed maintainer can't be resurrected via an old snapshot.
         let alice = Identity::generate().unwrap();
         let (v1, anchor) = anchored_v1(&alice);
-        let mut v3 = v1.amend().unwrap().amend().unwrap();
+        let mut v2 = v1.amend().unwrap();
+        v2.sign(&alice, "alice").unwrap();
+        let mut v3 = v2.amend().unwrap();
         v3.sign(&alice, "alice").unwrap();
         assert!(v3.verify(Some(&v1), &anchor, 3, "development").is_err());
     }
@@ -901,6 +1069,7 @@ mod tests {
         let next = v1.amend().unwrap();
         assert_eq!(next.roster_version, 2);
         assert!(next.signatures.is_empty());
+        assert_eq!((next.signed_at, next.signed_by), (None, None));
         assert_eq!(next.prev_digest, Some(v1.digest().unwrap()));
         assert_eq!(next.members, v1.members);
         assert_eq!(next.project_id, v1.project_id);
@@ -943,14 +1112,159 @@ mod tests {
         );
     }
 
+    /// `roster` as schema 1, signed again by `by`.
+    fn of_schema_1(roster: &Roster, by: &Identity) -> Roster {
+        let mut old = Roster {
+            schema_version: 1,
+            signed_at: None,
+            signed_by: None,
+            ..roster.clone()
+        };
+        for member in &mut old.members {
+            member.kind = None;
+        }
+        let bytes = old.signing_bytes().unwrap();
+        old.signatures = vec![Signature::create(by, "alice", &bytes)];
+        old
+    }
+
     #[test]
     fn schema_version_is_covered_by_the_signature() {
         // Regression: `schema_version` sat outside the signing view, so a repo-write
         // attacker could rewrite it and keep the signature valid.
         let alice = Identity::generate().unwrap();
-        let (mut r, anchor) = anchored_v1(&alice);
-        r.schema_version = 0;
-        assert!(r.verify(None, &anchor, 0, "development").is_err());
+        let (r, anchor) = anchored_v1(&alice);
+        let mut old = of_schema_1(&r, &alice);
+        assert!(old.verify(None, &anchor, 0, "development").is_ok());
+        old.signatures = r.signatures;
+        assert!(old.verify(None, &anchor, 0, "development").is_err());
+    }
+
+    /// The JSON of `roster` after `edit`.
+    fn edited_json(roster: &Roster, edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+        let mut json = serde_json::to_value(roster).unwrap();
+        edit(&mut json);
+        serde_json::to_vec(&json).unwrap()
+    }
+
+    /// Each schema has exactly its own fields: the signature of schema 1 does not cover the ones of
+    /// schema 2, and a reader of schema 2 must not take a missing one for a value.
+    #[test]
+    fn a_roster_has_exactly_the_fields_of_its_schema() {
+        let alice = Identity::generate().unwrap();
+        let (new, _) = anchored_v1(&alice);
+        let old = of_schema_1(&new, &alice);
+        for roster in [&new, &old] {
+            assert_eq!(
+                &Roster::from_json(&edited_json(roster, |_| {})).unwrap(),
+                roster
+            );
+        }
+
+        let places = [
+            ("/members/0", "kind", vec!["", "Agent", "a b", "x\n", "a1"]),
+            ("", "signed_at", vec!["", "now", "10000-01-01T00:00:00Z"]),
+            ("", "signed_by", vec!["", "alice", "ed25519:AAAA"]),
+        ];
+        for (place, field, malformed) in places {
+            let refused = |roster: &Roster, value: Option<serde_json::Value>| {
+                let json = edited_json(roster, |json| {
+                    let object = json.pointer_mut(place).unwrap().as_object_mut().unwrap();
+                    match value.clone() {
+                        Some(value) => object.insert(field.into(), value),
+                        None => object.remove(field),
+                    };
+                });
+                assert!(Roster::from_json(&json).is_err(), "{field}: {value:?}");
+                // A chain refuses the same entry.
+                let json = String::from_utf8(json).unwrap();
+                let chain = format!(r#"{{"schema_version":1,"rosters":[{json}]}}"#);
+                assert!(crate::Chain::from_json(chain.as_bytes()).is_err());
+            };
+            let good = serde_json::to_value(&new).unwrap();
+            let good = good.pointer(&format!("{place}/{field}")).unwrap().clone();
+            refused(&old, Some(good));
+            refused(&old, Some(serde_json::Value::Null));
+            refused(&new, None);
+            refused(&new, Some(serde_json::Value::Null));
+            for value in malformed {
+                refused(&new, Some(value.into()));
+            }
+            refused(&new, Some("a".repeat(33).into()));
+        }
+
+        for roster in [&old, &new] {
+            let zero = edited_json(roster, |json| json["schema_version"] = 0.into());
+            assert!(Roster::from_json(&zero).is_err());
+        }
+    }
+
+    /// A kind that a later build adds is read, shown and signed again as it is.
+    #[test]
+    fn a_kind_this_build_does_not_know_survives_an_amendment() {
+        let alice = Identity::generate().unwrap();
+        let (v1, _) = anchored_v1(&alice);
+        let json = edited_json(&v1, |json| json["members"][0]["kind"] = "robot".into());
+        let next = Roster::from_json(&json).unwrap().amend().unwrap();
+        assert_eq!(next.members[0].kind().as_str(), "robot");
+    }
+
+    #[test]
+    fn amending_schema_1_gives_schema_2_with_unknown_kinds() {
+        let alice = Identity::generate().unwrap();
+        let (r, anchor) = anchored_v1(&alice);
+        let v1 = of_schema_1(&r, &alice);
+        assert_eq!(v1.members[0].kind(), Kind::UNKNOWN);
+
+        let mut v2 = v1.amend().unwrap();
+        v2.sign(&alice, "alice").unwrap();
+        assert_eq!(v2.schema_version, 2);
+        assert_eq!(v2.members[0].kind, Some(Kind::UNKNOWN));
+        assert_eq!(v2.prev_digest, Some(v1.digest().unwrap()));
+        assert!(v2.verify(Some(&v1), &anchor, 0, "development").is_ok());
+    }
+
+    #[test]
+    fn a_roster_of_an_older_schema_than_the_one_before_it_is_refused() {
+        let alice = Identity::generate().unwrap();
+        let (v1, anchor) = anchored_v1(&alice);
+        let mut v2 = v1.amend().unwrap();
+        v2.sign(&alice, "alice").unwrap();
+        let old = of_schema_1(&v2, &alice);
+        let err = old
+            .verify(Some(&v1), &anchor, 0, "development")
+            .unwrap_err();
+        assert!(err.to_string().contains("older than schema v2"), "{err}");
+        // After one of its own schema the same change is good.
+        let before = of_schema_1(&v1, &alice);
+        let mut old = Roster {
+            prev_digest: Some(before.digest().unwrap()),
+            ..old
+        };
+        old = of_schema_1(&old, &alice);
+        assert!(old.verify(Some(&before), &anchor, 0, "development").is_ok());
+    }
+
+    /// The signed bytes name the signer, so another maintainer cannot take their place in
+    /// `signatures`, as they can in schema 1.
+    #[test]
+    fn only_the_signer_that_a_roster_names_can_sign_it() {
+        let [alice, bob] = std::array::from_fn(|_| Identity::generate().unwrap());
+        let (mut v1, anchor) = anchored_v1(&alice);
+        v1.members.push(member(&bob, "bob", Role::Maintainer));
+        v1.sign(&alice, "alice").unwrap();
+        let mut v2 = v1.amend().unwrap();
+        v2.sign(&alice, "alice").unwrap();
+        assert_eq!(v2.signed_by, Some(alice.sign_pubkey()));
+        assert!(v2.verify(Some(&v1), &anchor, 0, "development").is_ok());
+
+        let bytes = v2.signing_bytes().unwrap();
+        let bobs = Signature::create(&bob, "bob", &bytes);
+        let genuine = std::mem::replace(&mut v2.signatures, vec![bobs]);
+        assert!(v2.verify(Some(&v1), &anchor, 0, "development").is_err());
+        // Beside the genuine one it changes nothing.
+        v2.signatures.extend(genuine);
+        assert!(v2.verify(Some(&v1), &anchor, 0, "development").is_ok());
     }
 
     #[test]
@@ -960,10 +1274,10 @@ mod tests {
         let (r, _anchor) = anchored_v1(&alice);
 
         assert!(r
-            .is_signed_by_any(&HashSet::from([alice.sign_pubkey()]))
+            .is_signed_by_any(&HashSet::from([alice.sign_pubkey().as_str()]))
             .unwrap());
         assert!(!r
-            .is_signed_by_any(&HashSet::from([stranger.sign_pubkey()]))
+            .is_signed_by_any(&HashSet::from([stranger.sign_pubkey().as_str()]))
             .unwrap());
         assert!(!r.is_signed_by_any(&HashSet::new()).unwrap());
     }
@@ -975,7 +1289,7 @@ mod tests {
         let (mut r, _anchor) = anchored_v1(&alice);
         r.members[0].name = "renamed after signing".into();
         assert!(!r
-            .is_signed_by_any(&HashSet::from([alice.sign_pubkey()]))
+            .is_signed_by_any(&HashSet::from([alice.sign_pubkey().as_str()]))
             .unwrap());
     }
 

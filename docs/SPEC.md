@@ -214,17 +214,20 @@ with.
 ### 4.3 `keys.json` (signed roster, per environment)
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "project_id": "b3f1c2...",
   "env": "development",
   "roster_version": 7,
   "prev_digest": "sha256 hex of v6's signing bytes, null at version 1",
+  "signed_at": "2027-01-15T09:30:00Z",
+  "signed_by": "ed25519:MCowBQ...",
   "members": [
     {
       "name": "alice",
       "enc_pubkey":  "age1pq1qxy...",
       "sign_pubkey": "ed25519:MCowBQ...",
       "role": "maintainer",
+      "kind": "person",
       "added_by": "alice",
       "added_at": "2026-07-03T00:00:00Z"
     }
@@ -242,11 +245,51 @@ with.
 **Signing bytes (must be exact and implementation-independent).** Do not "sort keys and strip
 whitespace" ad hoc - that under-specifies number formatting, unicode escaping, and duplicate
 keys, and a byte-for-byte disagreement silently breaks verification. The signed payload is the
-**RFC 8785 JSON Canonicalization Scheme (JCS)** serialization of
-`{schema_version, project_id, env, roster_version, prev_digest, members}` (the object without
-`signatures`), prefixed with a domain-separation tag `"bitfort-roster-v1\n"` before signing.
-`signatures` is never part of the signed bytes. `prev_digest` is always serialized, as `null` at
-version 1: signing bytes whose shape depends on a value are not deterministic.
+**RFC 8785 JSON Canonicalization Scheme (JCS)** serialization of `{schema_version, project_id, env,
+roster_version, prev_digest, signed_at, signed_by, members}` (the object without `signatures`),
+prefixed with a domain-separation tag `"bitfort-roster-v1\n"` before signing. `signatures` is never
+part of the signed bytes. `prev_digest` is always serialized, as `null` at version 1: signing bytes
+whose shape depends on a value are not deterministic.
+
+**`kind` says what holds the key.** It is a field of its own, next to `role`: `role` decides what a
+member may sign, and `kind` decides nothing (§7.2). A member of any kind can have either role.
+
+| `kind` | Meaning |
+|---|---|
+| `person` | A person holds the key. |
+| `agent` | An AI agent holds the key. |
+| `service` | Another program holds the key: a CI job, a server, a deploy. |
+| `unknown` | No maintainer has said. No command sets it on purpose: a member gets it from a roster of schema 1 (§4.6), from an invite that does not say, or from the rosters that `env add` reads (§5.2). |
+
+**`signed_at` and `signed_by` say when and by whom this version was signed.** The rosters in
+`chain.json` then say who added, marked or removed a member, and when. Both are set when the version
+is made, and both are in the digest, so nobody can change them later without making another roster.
+
+`signed_at` is in UTC and in exactly the form `YYYY-MM-DDThh:mm:ssZ`. No command signs another form.
+The clock of the signer gives it and no check uses it, so it is a claim, as `added_at` and the time
+in the vault are. No rule may order two rosters by it (§4.5).
+
+`signed_by` is the `sign_pubkey` of the maintainer who signed. A roster of schema 2 verifies only
+with a signature by that key, and the validity rules below apply to that key. In schema 1 the signer
+is only in `signatures`, which nothing signs: another maintainer of the roster before it, one whom
+this version removes included, can sign the same bytes and take the place of the real signer, and
+every check passes. The name to show is the one that this key has in the roster before it, or at
+version 1 in the roster itself.
+
+Every roster of schema 2 has these two fields, and every member in it has `kind`, `unknown`
+included, so whether a field is present never depends on its value. A roster of schema 1 has none of
+the three, and its signing bytes are what they were. The schema version is signed, so it decides
+which of the two shapes applies. Any of the three in schema 1, where the signature would not cover
+it, is refused, also as `null`. So is a roster of schema 2 where one of them is missing, is `null`
+or has another form. The file is refused when it is parsed, and that holds for each roster in
+`chain.json` too.
+
+No command lets a user choose a kind outside the table. One that copies a kind copies any (§5.2). A
+reader accepts any `kind` of 1 to 32 lowercase letters (a-z), signs it again as it is, and shows it,
+so a kind that a later build adds does not change the format (§4.6). That is safe because the kind
+decides nothing. Any other form is refused, so a value cannot change what a terminal shows. Whoever
+counts the members that are not people counts a kind they do not know as one of them, and lists
+`unknown` apart.
 
 **The chain lives in the tree, not in Git history.** `chain.json` next to `keys.json` holds every
 predecessor - versions 1..N-1, signed, in order - and `keys.json` holds version N. History is a
@@ -746,6 +789,13 @@ the usual sense. The v1 stance:
     unpushed change is to take the remote's branch and make the change again. For a pushed merge it
     is to reset the branch to the commit before the merge and force-push. A removed maintainer who
     can still push can cause this state, so remove their push access too.
+  - The same change made on two branches gives two rosters, because `signed_at` differs. (In schema
+    1 that held for an addition, and for a removal by two maintainers.) So make it on one branch, and
+    carry it to the other one: there, `git checkout <branch> -- <file>` for `keys.json` and
+    `chain.json` of the environment, then `bitfort rotate`, and commit. That branch keeps its own
+    secrets, and both hold the same roster, so a later merge has only the vault to merge. It needs a
+    branch with no member change of its own. A `git cherry-pick` of the commit works only where both
+    branches have the same vault: `resolve` refuses our side, which is written for the older roster.
 
   While a merge that would join two such rosters is open, every command refuses already and names the
   way out below. The commit that a rebase or a cherry-pick replays, and those that a squash joins,
@@ -791,6 +841,52 @@ change to an on-disk format follows these rules:
 4. **The previous build need not read the new format.** It refuses the file by its
    `schema_version`, or as one with an unknown field (0.3.1 and older). So every member of a team,
    and every CI job, upgrades together.
+5. **A signed roster of a schema that the build does not know counts in the history checks**
+   (0.6.0). Without this rule, a build that was not upgraded passes over the newer rosters, and
+   accepts an older one that someone puts back, or one that a removed maintainer signs.
+
+Rule 5 reads such a roster as a JSON object, and takes `schema_version`, `project_id`, `env`,
+`roster_version`, `prev_digest` and `signatures` from one parse of it. Its signing bytes are the
+object without `signatures`, as §4.3 says, and its digest is their SHA-256. Then it counts as any
+other roster of the project and environment does:
+
+- toward the highest version, when a maintainer of the roster being verified signed it (§4.3);
+- as the next roster, when it also pins the digest of the roster being verified (§4.3);
+- as a competitor, when it pins the digest of an earlier roster of the verified line and a maintainer
+  of that roster signed it. The order of the commits then decides (§4.5). A removed maintainer
+  chooses the maintainers of the roster they sign, so the signature of a maintainer of the verified
+  roster alone is not enough to see the team's;
+- as a competitor at version 1, when its `prev_digest` is `null` and the anchor holder signed it: the
+  signing key is that of the maintainer in the verified version 1 whose two keys give the trust
+  anchor. The order of the commits decides here too. Without this, an anchor holder who was removed
+  from an environment could replace all of it.
+
+The rosters in a `chain.json` are read one at a time, whatever the schema of the file or of another
+roster in it is, so one that the build knows still counts beside one that it does not know. Where a
+check refuses because of a roster of an unknown schema, the message names the commit, the file and
+the signer, gives the way out that the same refusal has for a known schema, and says that this build
+is older than the roster: a newer build refuses the same files. The name of the signer comes from the
+verified line, by the signing key, never from `signatures`, where whoever pushes chooses it.
+
+A file in the history stays there after a revert, so an unsigned one must not count: whoever can push
+could stop every command for good with one commit. A roster that no such maintainer signed is passed
+over, and a removed maintainer's that came later changes nothing (§4.5). A present maintainer can
+stop the commands with a roster that is signed and then taken out, as with one of a known schema. So
+can a removed maintainer who can still push, with a merge that joins the two lines (§4.5). An anchor
+holder with another key pair of the same first 64 bits is not seen in a version 1 of an unknown
+schema.
+
+Every later roster format therefore keeps these. A format that has to change one of them needs
+another way to make older builds refuse.
+
+- The file names `keys.json` and `chain.json`, and their folder `.bitfort/environments/<env>/`.
+- The fields that rule 5 reads, with their JSON types, and the list `rosters` in a `chain.json` of any
+  schema. That list holds every roster before the present one, whole, from version 1 on.
+- A maintainer of the roster before it signs each roster, and the anchor holder signs version 1.
+- The signing bytes: RFC 8785 over every field but `signatures`, after the same domain tag.
+- At least one entry of `signatures` in the present shape, with Ed25519 and the present form of
+  `sign_pubkey`. Rule 5 reads each entry alone and passes over one that it cannot read.
+- SHA-256 over the signing bytes as the digest.
 
 **The vault, schema 2 (0.4.0).** Schema 1 has no `roster_digest` (§4.4), so it is weaker, and rule 3
 applies. The history is that of HEAD, as for an older vault put back (§4.4), and in `resolve` that
@@ -866,6 +962,55 @@ Ways to stop the commands of a project, with no other anchor accepted:
 - With such a key pair they can also sign a roster version 1 for an environment name that is not in use
   yet. After a revert, an environment that `env add` makes with that name is refused, because its
   roster came later (§4.5). Another name works.
+
+**The roster, schema 2 (0.6.0).** Schema 1 has no `kind`, `signed_at` or `signed_by` (§4.3), so it
+cannot show which members are not people, and its signer can be replaced. It is weaker, and rule 3
+applies.
+
+- A roster of schema 1 verifies as before, in `keys.json` and in `chain.json`. Its digest does not
+  change, so the `prev_digest` of the roster after it and the `roster_digest` of a vault still match.
+  Its members show as `unknown`.
+- The commands that sign a roster write schema 2 (rule 2): `member add`, `member rm` and
+  `member mark` sign the next one, and `init` and `env add` the first one of an environment (§5.2
+  says with which kind). The members of a roster of schema 1 become `unknown` in the next one. The
+  command does not ask for their kinds, so an urgent `member rm` does not wait. `rotate` signs no
+  roster, so it converts none.
+- `chain.json` keeps its own schema 1. The rosters in it can have both schemas.
+- A roster with a lower `schema_version` than the one before it is refused (rule 3), and so is
+  `schema_version` 0. The check is part of verifying one roster against its predecessor, so it needs
+  no git, and in the history such a roster is no competitor and no next roster. It still counts toward
+  the highest version when a maintainer of the roster being verified signed it. It guarantees that
+  every roster after the first one of schema 2 has a `kind` for each member. It stops almost no
+  attack: only a maintainer can sign such a roster, and a maintainer can sign a false `kind` in
+  schema 2 as well. Two other checks do the protecting: an older roster put back is a lower version,
+  which anti-rollback refuses (§4.3), and one that a removed maintainer signs is a competitor
+  (§4.5).
+- The invite changes with it: `bfinvite2:` holds the `kind`, and `bfinvite1:` does not. A build of
+  0.6 reads both and writes the second. 0.5 and older refuse a `bfinvite2:` invite.
+
+Where this does not protect:
+
+- A maintainer can sign any kind for any member, a false one included.
+- A build of 0.5 or older refuses a `keys.json` of schema 2, but its history checks pass over one,
+  because it cannot read it. When someone puts back the last roster of schema 1, that build does not
+  refuse it as a downgrade, and a member removed since then is on it again: that member can sign a
+  vault for it, and the old build gives out its values. A maintainer removed since then can also sign
+  another roster from the last one of schema 1, and that build does not see that the team's came
+  first. In an environment that 0.6 made, a removed anchor holder can do the same from version 1.
+  `verify --strict` of that build passes all of these. Rule 5 closes this from 0.6.0 on, not in the
+  builds before it. So every member and every CI job upgrades before the first roster of schema 2 is
+  committed.
+- A build of 0.5 or older also does not see a roster of schema 2 that a maintainer commits before the
+  team upgrades, at any path. When that maintainer is removed later with such a build, their roster
+  came first (§4.5), and 0.6 refuses the team's. When that person then pushes their own files over the
+  team's, 0.6 accepts them, `verify --strict` included, and gives out the values in their vault. The
+  history shows that their roster came first, and nothing in it shows that the team did not see it. So
+  run `verify --strict` of 0.6 in each environment before you remove a maintainer, and before the first
+  member change with 0.6, and compare the name, the role and the key fingerprint of each member in
+  `member list` with the ones that the team expects. The names alone show nothing: whoever signs a
+  roster chooses them. Nor does the mark of the own entry (`you`), which compares only the encryption
+  key, and that one is public. The way out is to take that commit out of the history and force-push.
+  `git revert` does not help.
 
 ---
 
@@ -943,10 +1088,31 @@ update. BitFort signs the roster.
 
 ### 5.2 Adding a member
 1. New dev runs `bitfort keygen`, which prints an invite blob containing their `enc_pubkey` +
-   `sign_pubkey`, and sends it to a maintainer.
+   `sign_pubkey`, a name and a `kind` (§4.3), and sends it to a maintainer. The `kind` comes from
+   where the key is kept: `person` for one in the OS keyring, and `service` for one that `identity
+   new` prints or that `keygen` finds in a variable or an identity file (§3.1). `--kind` on either
+   command replaces it: whoever makes the key knows what it is for, and a person who works on a
+   machine with no keyring would else be proposed as a `service`. The opposite default would hide a
+   CI key among the people.
 2. A maintainer runs `bitfort member add <invite>`, which appends the member, bumps
-   `roster_version`, re-signs, and re-encrypts `vault.enc` to include the new recipient.
+   `roster_version`, re-signs, and re-encrypts `vault.enc` to include the new recipient. Nothing
+   signs the invite, so its `kind` is a proposal, as its name is: the command prints the kind it
+   signed, and `--kind` replaces it. An invite of an older build (`bfinvite1:`) has none, and
+   without `--kind` the member is `unknown`; the command then names `member mark`. A `bfinvite2:`
+   invite with a kind other than `person`, `agent` and `service` is refused without `--kind`: a
+   signed roster with such a kind has to open, but here the maintainer can say it. The kind in an
+   invite has the form of §4.3. An invite with another form, or a `bfinvite2:` with no kind, is
+   malformed, also with `--kind`, and the message does not quote the value.
 3. The change lands via normal PR. Reviewers see a signed roster bump.
+
+The two commands that sign the first roster of an environment have no invite. `init` signs the kind
+that `keygen` would propose for the same key, or the one that `--kind` gives: a person who works on a
+machine with no keyring has no maintainer to correct it. `env add` takes the kind of the anchor
+holder from the verified rosters of the other environments, as it takes the name: the first kind
+other than `person` and `unknown`, in the order in which `env list` shows the environments, also one
+that this build does not know; else `person` if one has it; else `unknown`. With a fixed `person`,
+an anchor holder marked as a `service` would become a person in the next environment. Both commands
+print the kind they signed, and name `member mark` when it is not `person`.
 
 **How the three files land.** `chain.json`, `keys.json` and `vault.enc` are written to staging
 paths and fsynced before any of them is renamed into place, so everything that can fail - the
@@ -994,13 +1160,29 @@ signed by a member of the roster it is written for (§4.4), and a departing memb
 Revocation is someone else's action - a member who is leaving should not be the last person to
 write the vault.
 
+The `kind` of a member (§4.3) can change: `bitfort member mark <kind> <name>...` signs a roster at
+the next version with that field changed for each member named, and re-encrypts the vault, as each
+roster change does. Keys, role and the other fields stay, so a maintainer can mark themselves and the
+last maintainer. It takes `person`, `agent` or `service`.
+
+- It takes several names because `chain.json` keeps every version of the roster whole, about 2.3 KB
+  for each member: after the move to schema 2 a team marks all of its members (§4.6). The kind comes
+  first because a name can hold any printable character.
+- A name is matched exactly, as in `member rm`, and one given twice counts once. When one of the names
+  is not a member, it changes nothing and says which.
+- When some of the members have that kind already, it signs one version, and the output names the ones
+  that changed.
+- When every member named has that kind already, it writes nothing. It opens the vault before it
+  compares, so after an interrupted change (§5.2) it refuses and names `rotate`, and does not report
+  a success beside a vault that no command reads.
+
 ### 5.5 What verification does and does not protect
 **Every path verifies the roster, and refuses on failure - reads included.** There is no
 warn-and-continue tier. It existed because the chain was reconstructed from Git history, which is
 unavailable in a shallow clone or outside a repository; the chain lives in `chain.json` now
 (§4.3), so verification always works and there is nothing left to degrade to.
 
-- **Write paths** (`set`, `unset`, `member add/rm`, `rotate`, `env add`, `import`, `resolve`)
+- **Write paths** (`set`, `unset`, `member add/rm/mark`, `rotate`, `env add`, `import`, `resolve`)
   verify before re-encrypting. This is where trust matters most: it stops secrets being encrypted
   to a rogue or re-added key. They also report an anti-rollback witness that could not run, the
   way read paths do: a write in a shallow clone or outside a repository is exactly where a
@@ -1040,9 +1222,9 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 | Command | Purpose |
 |---|---|
 | `bitfort status` | One-screen readout of the environment's security posture (roster, vault, git/gitignore state, plaintext `.env*` files in the project root) and the next step. Git says whether `.env`, `.env.local` and each `.env*` file in the project root that is not a template are ignored (`git check-ignore --no-index`, so a rule in a parent `.gitignore`, `.git/info/exclude` or `core.excludesFile` counts, a later `!` rule undoes an earlier one, and a tracked file a rule matches counts as ignored: it is reported as tracked); the line names each one git does not ignore. Outside a git repository nothing commits a file, so it is not checked, and `dotenv_gitignored` in `--json` is null. Read path (see "Plaintext `.env` files in `status`" below). |
-| `bitfort init [--name <n>] [--no-agents-md]` | Create `.bitfort/`, generate initializer identity, pin anchor fingerprint, write `development` roster v1 + empty vault. Ensures `.env*` is gitignored: it adds the line `.env*` to the root `.gitignore` when the line is missing, or, in a git repository, when git still does not ignore `.env` or `.env.local` (a later `!.env`, say; the line added last wins). A root `.gitignore` that is a link, or not a regular file, stops it, because git does not follow such a link and a read of a pipe would hang. Writes the block for coding agents into `AGENTS.md` and an existing `CLAUDE.md` (§7.2) unless `--no-agents-md`; a file larger than 16 MiB is left alone. On a TTY it is a guided wizard (prompts name/first env, offers to import a discovered `.env` and to `git init`+commit); off a TTY it stays fully non-interactive with defaults. |
-| `bitfort keygen [--name <n>] [--invite]` | Generate a local identity if none exists (idempotent); print public keys / invite blob. `--name` is the display name embedded in the invite. `--invite` prints only the blob on stdout. |
-| `bitfort identity new [--name <n>] [--force]` | Mint a fresh identity for a machine with no keyring (CI, containers) and print both secrets plus its invite blob (§7.1); never touches the keyring. Refuses a terminal without `--force`. `--json` prints one object with the keys `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY` and `invite`; that form is not an identity file. |
+| `bitfort init [--name <n>] [--kind person\|agent\|service] [--no-agents-md]` | Create `.bitfort/`, generate initializer identity, pin anchor fingerprint, write `development` roster v1 + empty vault. Ensures `.env*` is gitignored: it adds the line `.env*` to the root `.gitignore` when the line is missing, or, in a git repository, when git still does not ignore `.env` or `.env.local` (a later `!.env`, say; the line added last wins). A root `.gitignore` that is a link, or not a regular file, stops it, because git does not follow such a link and a read of a pipe would hang. Writes the block for coding agents into `AGENTS.md` and an existing `CLAUDE.md` (§7.2) unless `--no-agents-md`; a file larger than 16 MiB is left alone. On a TTY it is a guided wizard (prompts name/first env, offers to import a discovered `.env` and to `git init`+commit); off a TTY it stays fully non-interactive with defaults. |
+| `bitfort keygen [--name <n>] [--kind person\|agent\|service] [--invite]` | Generate a local identity if none exists (idempotent); print public keys / invite blob. `--name` is the display name embedded in the invite, and `--kind` the kind (§5.2), which is not stored. `--invite` prints only the blob on stdout. |
+| `bitfort identity new [--name <n>] [--kind person\|agent\|service] [--force]` | Mint a fresh identity for a machine with no keyring (CI, containers) and print both secrets plus its invite blob (§7.1), of kind `service` without `--kind` (§5.2); never touches the keyring. Refuses a terminal without `--force`. `--json` prints one object with the keys `BITFORT_IDENTITY`, `BITFORT_SIGN_IDENTITY` and `invite`; that form is not an identity file. |
 | `bitfort import <path> [--env <name>] [--from dotenvx] [--delete-source]` | Migrate an existing `.env` (or dotenv-format file) into the vault. A file larger than 16 MiB stops it, so a link to a file that does not end (`/proc/self/pagemap` on Linux) cannot make it read forever; a pipe such as `<(command)` is read to its end. The adoption on-ramp; advises deleting the source `.env` (or deletes it with `--delete-source`). A value that starts with `encrypted:` stops it: that is a file dotenvx encrypted, and the value is ciphertext. `--from dotenvx` reads such a file through `dotenvx get --format json --strict --overload`, so it stores the values `dotenvx run` gives the app (decrypted, `${VAR}` expanded, `$(...)` run), through a pipe and never a file. dotenvx runs each `$(...)` as it reads the file, even without the key, so a `$(` on any line stops the import before dotenvx starts (a line that starts with `#` too: inside a double-quoted value that spans lines, dotenvx reads it as part of the value): `status` suggests this import for a file that a cloned repository chooses. Ciphertext is base64 and holds none. A command inside an encrypted value runs when dotenvx holds its key, and dotenvx reads `.env.keys` beside the file, so a `.env.keys` that git tracks stops the import too: it came with the repository, which then chose both the command and its key. Every repository whose work tree holds the file's folder is asked, from its top, where git uses that `.git` and never a bare repository planted below it; tracked files and their folders are compared with the key file and its folder by identity, not by name, because a file system that ignores case puts a committed `app/.env.keys`, or a superproject's file, into the folder `App` of the file or of a submodule. Where a `.git` exists above the file and git cannot answer (a repository that another user owns), the import stops too. The file is named by its real folder and its own name, and the `$(` check, the key-file check and dotenvx all read that path (dotenvx resolves `..` as text); dotenvx runs in an empty folder that `import` makes for it (mode 0700, in the temp folder, removed after), never in the file's folder: dotenvx 1.30 to 1.72 run a program or module from their working folder as they read a file (`node_modules/.bin/dotenvx-pro`, `dotenvx-ops`, `dotenvx-vlt`, `dotenvx-armor`, or `@dotenvx/dotenvx-pro`), and with a `DOTENV_PRIVATE_KEY*` variable set dotenvx also reads `.env.keys` from there. dotenvx before 1.55.0 puts the `-f` path into a shell command line, where a folder name can run a command, and dotenvx 1.55 asks a `dotenvx-ops` on `PATH` for the private key whatever the environment says, so `import` first asks `dotenvx --version` in that folder and stops on a version below 1.56.0 or one it cannot read. A file or a `.env.keys` that is a symbolic link stops the import: dotenvx would follow it on its own (one through `/proc/self/cwd` follows each process's working folder), and resolving the file here would move the key file to wherever the link points. A path that has a comma, ends in white space or is not UTF-8 stops it as well, because dotenvx 2.x splits `-f` at commas and trims each piece, and so would read files that no check read; and dotenvx does not get `DOTENV_CONVENTION` or `DOTENV_CONFIG_CONVENTION`, which make dotenvx 2.x also read `.env.local` and the like. A key file that git does not track may still not be the user's: a tool such as a package manager can write one, and the repository decides what git ignores, so nothing in git tells the two apart. So `import` shows the key file's path and asks whether it is the user's before dotenvx starts; off a terminal it needs `--yes`. A failed `dotenvx` run or a value still encrypted stops it, and the `dotenvx` child does not get the identity variables. dotenvx 2.x reads an `op://` value from the user's 1Password (`op read`) and a `bw://` value from Bitwarden (`bw get`), so a value a repository wrote would copy one of the user's secrets into the vault: dotenvx gets `DOTENVX_NO_1PASSWORD` and `DOTENVX_NO_BITWARDEN` set to `true`, which leave such a value as text (dotenvx 1.x reads neither), and such a value stops the import. dotenvx 2.x also finds a private key by the public key a file names, in the user's OS keychain, 1Password, Bitwarden or dotenvx Armor; such a key serves every folder and the public key is public, so a repository could ship a file encrypted to it with a `$(...)` in a value, and no question would come. dotenvx 1.56 to 1.72 kept keys in dotenvx Ops, through a `dotenvx-ops`, `dotenvx-vlt` or `dotenvx-armor` program. dotenvx gets `DOTENVX_NO_NATIVE`, `DOTENVX_NO_ARMOR`, `DOTENVX_NO_OPS`, `DOTENVX_NO_VLT` and `DOTENVX_OPS_OFF` set to `true` too, which with the two above turn every store off: only the `.env.keys` beside the file, asked about as above, or a `DOTENV_PRIVATE_KEY*` variable the user sets, decrypts. When dotenvx fails with no `.env.keys` there, the error says to set that variable. Both forms skip `DOTENV_PUBLIC_KEY*`, dotenvx's public key, and stop on a `DOTENV_PRIVATE_KEY*` name, which means the file is `.env.keys`. |
 | `bitfort anchor [--share]` | Print the trust anchor (hex + 12-word phrase) to publish out-of-band; `--share` emits a plain paste block. |
 | `bitfort verify [--strict]` | Verify roster: signature chain, anti-rollback vs git history, anchor vs git history and `BITFORT_ANCHOR`, env match. Exits non-zero on any hard failure; `--strict` also fails when protection is best-effort (e.g. outside a git repo), for CI. |
@@ -1056,9 +1238,10 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 | `bitfort hook install` | Write a git pre-commit hook that runs `bitfort scan --staged`. Never edits a hook it did not write; where one exists, or `core.hooksPath` is set, it prints the line to add. |
 | `bitfort env add <name>` | Create a new environment (own roster + vault), rooted at the same trust anchor. Anchor-holder only. |
 | `bitfort env list` | List environments and per-env roster/verification status. As in `list --all`, an environment with files on disk that the unsigned `config.toml` does not list is shown and marked. |
-| `bitfort member add <invite>\|- [--maintainer] [--name <n>]` / `bitfort member add --agent <name> [--read-write] [--force]` | (maintainer) Add recipient to the target env, bump+sign roster, re-encrypt. With `--agent`, mint the recipient's identity, add it as a plain member, and print its `BITFORT_IDENTITY`, which reads only; `--read-write` also prints its `BITFORT_SIGN_IDENTITY` (§7.2). Works on a roster that is not committed yet, because its predecessor is in `chain.json`; until `.bitfort` is committed, git cannot witness the version, so the command warns and `verify --strict` fails (§4.3). A display name must be printable ASCII (U+0020 to U+007E) of at most 64 characters, so it cannot forge a row in `member list` nor impersonate another member with an invisible character. |
+| `bitfort member add <invite>\|- [--maintainer] [--name <n>] [--kind person\|agent\|service]` / `bitfort member add --agent <name> [--read-write] [--force]` | (maintainer) Add recipient to the target env, bump+sign roster, re-encrypt. The invite proposes the member's `kind` (§4.3), and `--kind` replaces it. With `--agent`, mint the recipient's identity, add it as a plain member of kind `agent` (`--kind` is refused there), and print its `BITFORT_IDENTITY`, which reads only; `--read-write` also prints its `BITFORT_SIGN_IDENTITY` (§7.2). Works on a roster that is not committed yet, because its predecessor is in `chain.json`; until `.bitfort` is committed, git cannot witness the version, so the command warns and `verify --strict` fails (§4.3). A display name must be printable ASCII (U+0020 to U+007E) of at most 64 characters, so it cannot forge a row in `member list` nor impersonate another member with an invisible character. |
 | `bitfort member rm <name>` | (maintainer) Remove recipient, bump+sign roster, re-encrypt (see rotate). Refuses the last maintainer. Confirms first (skip with `-y`). |
-| `bitfort member list` | Show the target env's verified roster. Refuses a roster that does not verify (§5.5). |
+| `bitfort member mark <kind> <name>...` | (maintainer) Say what holds the key of each member named: `person`, `agent` or `service`. Bump+sign roster, re-encrypt (§5.4). |
+| `bitfort member list` | Show the target env's verified roster, with the role and the `kind` of each member. `--json` has `kind` too, and `signed_at` and the name for `signed_by` of the roster, both null for one of schema 1. A piped line is `fingerprint  role  kind  name`; the name comes last because it can hold spaces. Refuses a roster that does not verify (§5.5). |
 | `bitfort rotate` | Re-encrypt vault to current roster with fresh ciphertext; advises rotating the upstream values via `bitfort set`. |
 | `bitfort resolve [--ours\|--theirs]` | After a merge/rebase conflict, merge both vault sides and re-encrypt cleanly; a key changed on both sides needs `--ours`/`--theirs`, or an answer for each such key on a terminal (see §4.5). |
 | `bitfort completions <shell>` | Print a shell completion script (bash/zsh/fish/…) to stdout. |
@@ -1376,9 +1559,9 @@ reviewer could not see in a diff. `bitfort member add --agent <name>` makes that
 step:
 
 1. It mints a fresh identity, as `identity new` does, and never touches the keyring.
-2. It adds that identity to the target environment (`--env`) as a plain member, signed by the
-   maintainer who runs it, and re-encrypts the vault. No other environment changes, so the agent
-   is a recipient of that environment only (§4.1).
+2. It adds that identity to the target environment (`--env`) as a plain member of kind `agent`
+   (§4.3), signed by the maintainer who runs it, and re-encrypts the vault. No other environment
+   changes, so the agent is a recipient of that environment only (§4.1).
 3. It prints `BITFORT_IDENTITY` to stdout: an identity file with a comment that names the agent,
    its environment, that the key reads only, and the `member rm` command that revokes it, or
    under `--json` one object with `BITFORT_IDENTITY`, `name`, `env`, `roster_version` and
@@ -1414,8 +1597,25 @@ makes a file that no commit holds. Every reader that opens the vault refuses tha
 it compares the signed payloads in the history (§4.4). A check with no identity cannot, so a CI
 gate that must see it needs an identity that opens the vault. An agent added with `--read-write` is a member that writes, as any other: each vault
 revision it writes carries its signature, and a reader resolves the author from the roster
-(§4.4). The roster records no read-only role; read-only is which keys the holder has, so the
-roster format does not change.
+(§4.4). The roster records no read-only role; read-only is which keys the holder has.
+
+**What the mark of an agent says, and what it does not.** The roster marks each member as a
+`person`, an `agent` or a `service` (§4.3), and `member list` shows it. `status`, `verify` and the
+question of `resolve` show it after the name of the vault's signer, as in `signed by bot (agent)`.
+The `--json` of `status` and `verify` gives it as `written_by_kind`, beside `written_by`. It comes
+from the roster the vault was written for, as the name does. It is always shown there, `unknown`
+included, and always right after the name: a name can hold parentheses, and without the kind a
+member named `ada (person)` would show as a person.
+
+- It is what a maintainer claims. The key does not prove it, and bitfort cannot check it: a person
+  can use an agent's key, and an agent on a developer's machine uses the developer's key and shows
+  as that person.
+- It limits nothing. A marked key opens and signs what any other key of its role does, and no
+  command refuses one for its kind. The environment and the keys that the holder has are the limits.
+- Each environment has its own roster, so one key can have different marks in two environments.
+- The signer line names who wrote the vault file last, not who last changed a value: a change of the
+  members and `rotate` sign the vault again. The signature is inside the ciphertext, so with no key
+  that opens the vault there is no signer to show.
 
 If the secrets cannot be written after the roster changed, the command fails, says that the
 agent is now a member whose key was not printed, and names the `member rm` command that removes
@@ -1520,7 +1720,7 @@ Resolved in v0.2:
   least privilege (§4.1).
 - ~~Where the trust anchor is pinned~~ -> **`trust_anchor_fingerprint` in `config.toml`**, verified
   against roster v1 and published out-of-band + optional signed Git tag (§5.1).
-- ~~Invite exchange format~~ -> **copy/paste `bfinvite1:` blob** (`keygen`/`member add`).
+- ~~Invite exchange format~~ -> **copy/paste invite blob** (`keygen`/`member add`), `bfinvite2:` since 0.6.0 (§4.6).
 
 Still open:
 1. Custom Git **merge driver** for vaults: v1 ships `bitfort resolve` (manual); the `.gitattributes`

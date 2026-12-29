@@ -25,7 +25,7 @@ $ bitfort import more.env --delete-source
 --- exit 0
 
 $ bitfort member add [invite]
-  ␛[32m✓␛[0m added       eve to 'development' as a member · roster v3
+  ␛[32m✓␛[0m added       eve (service) to 'development' as a member · roster v3
 ␛[2m→ commit the change and open a pull request, so others see the new roster␛[0m
 --- exit 0
 
@@ -43,7 +43,8 @@ $ bitfort rotate
 --- exit 0
 
 $ bitfort env add staging
-  ␛[32m✓␛[0m created     environment 'staging' · maintainer ada
+  ␛[32m✓␛[0m created     environment 'staging' · maintainer ada (service)
+␛[2m→ to say what holds the key:  bitfort --env staging member mark <kind> ada␛[0m
 ␛[2m→ add members to it:  bitfort --env staging member add <invite>␛[0m
 --- exit 0
 

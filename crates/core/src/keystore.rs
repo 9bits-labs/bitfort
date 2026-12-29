@@ -128,6 +128,18 @@ fn key_from_env(var: impl Fn(&str) -> Option<OsString>) -> Result<Option<LocalKe
     }
 }
 
+/// Whether [`find_key`] takes the key from a variable or an identity file, not from the OS keyring.
+pub fn key_is_from_env() -> bool {
+    names_a_key(|var| std::env::var_os(var))
+}
+
+/// [`key_is_from_env`] over `var`, the reader [`key_from_env`] takes.
+fn names_a_key(var: impl Fn(&str) -> Option<OsString>) -> bool {
+    [ENV_ENC, ENV_FILE]
+        .into_iter()
+        .any(|name| var(name).is_some_and(|value| !value.is_empty()))
+}
+
 /// The variables of [`IDENTITY_VARS`] that are set to an empty string, which
 /// [`key_from_env`] counts as unset. The CLI names them in its advice to set the
 /// variables, so that advice does not read as already followed.
@@ -465,6 +477,10 @@ mod tests {
         let err = key_from_env(lookup(&no_enc)).err().unwrap().to_string();
         assert!(err.contains(&format!("{ENV_ENC} must be set")), "{err}");
         assert!(empty_vars(lookup(&[])).is_empty());
+        assert!(!names_a_key(lookup(&empty)));
+        for name in [ENV_ENC, ENV_FILE] {
+            assert!(names_a_key(lookup(&[(name, "x")])), "{name}");
+        }
     }
 
     /// An entry that exists but does not load is a broken source, not a keyring that cannot be

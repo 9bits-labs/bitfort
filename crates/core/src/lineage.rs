@@ -10,22 +10,23 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::chain::Chain;
+use crate::committed::Committed;
 use crate::error::{Error, Result};
 use crate::git::{self, Parents};
 use crate::identity::short_anchor;
-use crate::roster::Roster;
+use crate::roster::{self, display_name, Member, Roster};
 
 /// A roster that a `keys.json` or a `chain.json` holds in one repository's history.
 pub(crate) struct Link<'a> {
-    pub roster: Roster,
+    pub roster: Committed,
     pub digest: String,
-    /// The commits that wrote a file holding it: every one that has no ancestor holding the same
-    /// file, and maybe others.
-    pub commits: BTreeSet<&'a str>,
+    /// The commits that wrote a file holding it, each with the path of one such file: every commit
+    /// that has no ancestor holding the same file, and maybe others.
+    pub commits: BTreeMap<&'a str, &'a [u8]>,
 }
 
 impl<'a> Link<'a> {
-    pub fn new(roster: Roster, commits: BTreeSet<&'a str>) -> Result<Self> {
+    pub fn new(roster: Committed, commits: BTreeMap<&'a str, &'a [u8]>) -> Result<Self> {
         let digest = roster.digest()?;
         Ok(Self {
             roster,
@@ -66,21 +67,113 @@ impl<'a> Line<'a> {
 
     /// Whether `link` holds a roster that a maintainer of `current` signed as the next one.
     pub fn is_superseded_by(&self, link: &Link) -> bool {
-        link.roster.prev_digest.as_ref() == self.digests.last() && self.fits(link)
+        link.roster.prev_digest() == self.digests.last().map(String::as_str) && self.fits(link)
     }
 
     /// Whether a maintainer of the roster before `link`'s version in this line signed `link` as the
     /// one that follows it. For version 1, whether the trust anchor did.
     fn fits(&self, link: &Link) -> bool {
-        let before = link.roster.roster_version.saturating_sub(1);
-        let previous = if before == self.current.roster_version {
+        match &link.roster {
+            Committed::Known(roster) => roster
+                .verify(
+                    self.before(roster.roster_version),
+                    &self.anchor,
+                    0,
+                    &self.current.env,
+                )
+                .is_ok(),
+            Committed::Newer(newer) => {
+                // Version 1 has none before it, so it must pin none.
+                let before = self.digest_at(newer.roster_version.saturating_sub(1));
+                newer.prev_digest.as_ref() == before
+                    && self
+                        .authors(newer.roster_version)
+                        .any(|m| newer.is_signed_by(&m.sign_pubkey))
+            }
+        }
+    }
+
+    /// The roster in this line before `version`.
+    fn before(&self, version: u64) -> Option<&Roster> {
+        self.at(version.checked_sub(1)?)
+    }
+
+    fn at(&self, version: u64) -> Option<&Roster> {
+        if version == self.current.roster_version {
             Some(self.current)
         } else {
-            self.chain.roster_at(before)
+            self.chain.roster_at(version)
+        }
+    }
+
+    /// The members of this line whose signature makes a roster at `version` valid.
+    fn authors(&self, version: u64) -> impl Iterator<Item = &Member> {
+        let from = match version {
+            1 => self.at(1),
+            _ => self.before(version),
         };
-        link.roster
-            .verify(previous, &self.anchor, 0, &self.current.env)
+        from.into_iter()
+            .flat_map(move |roster| roster.authors_of(version, &self.anchor))
+    }
+
+    /// Whether this line verifies from the trust anchor on. One that does not is refused for that,
+    /// and its versions and names mean nothing.
+    fn verifies(&self) -> bool {
+        self.chain
+            .verify(
+                self.current,
+                &self.anchor,
+                0,
+                &self.current.project_id,
+                &self.current.env,
+            )
             .is_ok()
+    }
+
+    /// Refuse this line for `link`, a roster that a maintainer of `current` signed at a later
+    /// version, when it has a schema that this build does not know. For any other one, and in a
+    /// line that does not verify, [`Chain::verify`] has the refusal.
+    pub fn refuse_a_newer_schema(&self, link: &Link) -> Result<()> {
+        let Committed::Newer(newer) = &link.roster else {
+            return Ok(());
+        };
+        if !self.verifies() {
+            return Ok(());
+        }
+        let commit = link.commits.keys().next().copied().unwrap_or_default();
+        Err(Error::Verification(format!(
+            "downgrade rejected: version {} is below version {}, which commit {} holds.{} If your \
+             team did not put this older roster back, take the newer `keys.json`, `chain.json` and \
+             `vault.enc` from the history.",
+            self.current.roster_version,
+            newer.roster_version,
+            git::short(commit),
+            self.about(link, commit),
+        )))
+    }
+
+    /// What the refusal for `link`, which `commit` holds, says about a roster of a schema that this
+    /// build does not know. The name of the signer comes from this line, by the key: whoever pushes
+    /// chooses the one in the file.
+    fn about(&self, link: &Link, commit: &str) -> String {
+        let Committed::Newer(newer) = &link.roster else {
+            return String::new();
+        };
+        let file = link.commits.get(commit).copied().unwrap_or_default();
+        let signer = self
+            .authors(newer.roster_version)
+            .chain(self.current.maintainers())
+            .find(|m| newer.is_signed_by(&m.sign_pubkey))
+            .map_or_else(String::new, |m| {
+                format!(", and '{}' signed it", display_name(&m.name))
+            });
+        format!(
+            " That roster is in {}{signer}. It has schema v{} and this bitfort reads up to v{}, so \
+             this bitfort is older than the roster: a newer one refuses the same files.",
+            crate::dotenv::escaped(file),
+            newer.schema_version,
+            roster::SCHEMA_VERSION,
+        )
     }
 
     fn digest_at(&self, version: u64) -> Option<&String> {
@@ -102,31 +195,19 @@ impl<'a> Line<'a> {
         merging: bool,
         ancestry: impl FnOnce() -> Result<Vec<Parents>>,
     ) -> Result<Vec<String>> {
-        // The commits that hold each competitor, by its version and digest.
-        let mut competitors: BTreeMap<(u64, &String), BTreeSet<&str>> = BTreeMap::new();
+        // The files that hold each competitor, by its version and digest.
+        let mut competitors: BTreeMap<(u64, &String), Vec<&Link>> = BTreeMap::new();
         for link in links {
-            let version = link.roster.roster_version;
+            let version = link.roster.version();
             let own = self.digest_at(version);
             if own.is_some_and(|own| *own != link.digest) && self.fits(link) {
                 competitors
                     .entry((version, &link.digest))
                     .or_default()
-                    .extend(&link.commits);
+                    .push(link);
             }
         }
-        // A line that does not verify is refused for that, and its versions mean nothing.
-        let verifies = || {
-            self.chain
-                .verify(
-                    self.current,
-                    &self.anchor,
-                    0,
-                    &self.current.project_id,
-                    &self.current.env,
-                )
-                .is_ok()
-        };
-        if competitors.is_empty() || !verifies() {
+        if competitors.is_empty() || !self.verifies() {
             return Ok(Vec::new());
         }
 
@@ -136,10 +217,14 @@ impl<'a> Line<'a> {
             let own: BTreeSet<&str> = links
                 .iter()
                 .filter(|link| Some(&link.digest) == self.digest_at(version) && self.fits(link))
-                .flat_map(|link| link.commits.iter().copied())
+                .flat_map(|link| link.commits.keys().copied())
                 .collect();
-            if !all_after(&ancestry, &theirs, &own) {
-                return Err(self.refusal(version, merging, &ancestry, &own, &theirs));
+            let commits = theirs
+                .iter()
+                .flat_map(|link| link.commits.keys().copied())
+                .collect();
+            if !all_after(&ancestry, &commits, &own) {
+                return Err(self.refusal(version, merging, &ancestry, &own, &theirs, &commits));
             }
             later.push(digest.clone());
         }
@@ -147,22 +232,28 @@ impl<'a> Line<'a> {
     }
 
     /// The refusal of this line for a competitor of its roster at `version`. The commits `own` hold
-    /// that roster, and `theirs` the competitor.
+    /// that roster, `theirs` hold the competitor, and `links` are the files with it.
     fn refusal(
         &self,
         version: u64,
         merging: bool,
         ancestry: &[Parents],
         own: &BTreeSet<&str>,
+        links: &[&Link],
         theirs: &BTreeSet<&str>,
     ) -> Error {
         let current = self.current.roster_version;
         // The oldest one, which no commit that holds the same roster comes before.
         let first = |of: &BTreeSet<&str>| {
             let oldest = ancestry.iter().rev().find(|(id, _)| of.contains(&**id));
-            oldest.map_or("", |(id, _)| git::short(id))
+            oldest.map_or("", |(id, _)| id.as_str())
         };
-        let their_first = first(theirs);
+        let their_commit = first(theirs);
+        let their_first = git::short(their_commit);
+        let about = links
+            .iter()
+            .find(|link| link.commits.contains_key(their_commit))
+            .map_or_else(String::new, |link| self.about(link, their_commit));
         let (what, way_out) = if all_after(ancestry, own, theirs) {
             (
                 format!(
@@ -181,7 +272,7 @@ impl<'a> Line<'a> {
                      holds the one that this roster v{current} follows, and commit {their_first} \
                      holds the other. Two maintainers changed the members at the same time, or \
                      someone added a roster of their own.",
-                    first(own)
+                    git::short(first(own))
                 ),
                 "If your change is not on the remote yet, take the remote's branch and make the \
                  change again. If a merge joined the two, reset the branch to the commit before \
@@ -189,9 +280,9 @@ impl<'a> Line<'a> {
             )
         };
         if merging {
-            Error::CompetingMerge(what)
+            Error::CompetingMerge(format!("{what}{about}"))
         } else {
-            Error::Verification(format!("{what} {way_out}"))
+            Error::Verification(format!("{what}{about} {way_out}"))
         }
     }
 }
@@ -236,18 +327,19 @@ pub(crate) fn none_before(
 pub(crate) fn follows_one_of(
     digest: &str,
     among: &HashSet<String>,
-    by_digest: &HashMap<&str, &Roster>,
+    by_digest: &HashMap<&str, &Committed>,
 ) -> bool {
     // A digest covers the one before it, so the line cannot come back to a roster.
-    std::iter::successors(Some(digest), |at| by_digest.get(at)?.prev_digest.as_deref())
+    std::iter::successors(Some(digest), |at| by_digest.get(at)?.prev_digest())
         .any(|at| among.contains(at))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::committed::tests::{self as committed, read};
     use crate::identity::Identity;
-    use crate::roster::{Member, Role};
+    use crate::roster::{Kind, Role};
 
     const ENV: &str = "development";
 
@@ -257,6 +349,7 @@ mod tests {
             enc_pubkey: id.enc_pubkey(),
             sign_pubkey: id.sign_pubkey(),
             role: Role::Maintainer,
+            kind: Some(Kind::PERSON),
             added_by: "alice".into(),
             added_at: "2026-07-03T00:00:00Z".into(),
         }
@@ -274,6 +367,8 @@ mod tests {
     struct Fork {
         chain: Chain,
         anchor: String,
+        alice: Identity,
+        mallory: Identity,
         team: Roster,
         mallorys: Roster,
     }
@@ -290,34 +385,45 @@ mod tests {
         Fork {
             chain,
             anchor: alice.anchor(),
+            alice,
+            mallory,
             team,
             mallorys,
         }
     }
 
+    /// The file that each commit of [`judge`] writes.
+    const FILE: &[u8] = b".bitfort/environments/development/keys.json";
+
     /// A commit, its parents, and the rosters it holds.
-    type Commit<'a> = (&'a str, &'a [&'a str], &'a [&'a Roster]);
+    type Commit<'a, R = Roster> = (&'a str, &'a [&'a str], &'a [&'a R]);
 
     /// Judge `current` in the history `commits`, children first.
-    fn judge(
+    fn judge<R: Clone + Into<Committed>>(
         f: &Fork,
         current: &Roster,
-        commits: &[Commit],
+        commits: &[Commit<R>],
     ) -> std::result::Result<Vec<String>, String> {
         judge_with(f, current, commits, false).map_err(|err| err.to_string())
     }
 
+    fn link<'a>(roster: &Committed, commit: &'a str) -> Link<'a> {
+        Link::new(roster.clone(), BTreeMap::from([(commit, FILE)])).unwrap()
+    }
+
     /// The same, in the history that an open merge would leave when `merging`.
-    fn judge_with(
+    fn judge_with<R: Clone + Into<Committed>>(
         f: &Fork,
         current: &Roster,
-        commits: &[Commit],
+        commits: &[Commit<R>],
         merging: bool,
     ) -> Result<Vec<String>> {
         let links: Vec<Link> = commits
             .iter()
-            .flat_map(|(id, _, held)| held.iter().map(|r| ((*r).clone(), BTreeSet::from([*id]))))
-            .map(|(roster, commits)| Link::new(roster, commits).unwrap())
+            .flat_map(|(id, _, held)| {
+                held.iter()
+                    .map(|roster| link(&(*roster).clone().into(), id))
+            })
             .collect();
         let ancestry = commits
             .iter()
@@ -460,9 +566,9 @@ mod tests {
         let f = fork();
         let v1 = &f.chain.rosters[0];
         let third = next(&f.mallorys, &Identity::generate().unwrap(), "");
-        let link = |roster: &Roster| Link::new(roster.clone(), BTreeSet::new()).unwrap();
-        let links = [link(&third), link(&f.mallorys), link(&f.team)];
-        let by_digest: HashMap<&str, &Roster> = links
+        let links = [&third, &f.mallorys, &f.team]
+            .map(|roster| link(&Committed::Known(roster.clone()), "a"));
+        let by_digest: HashMap<&str, &Committed> = links
             .iter()
             .map(|link| (link.digest.as_str(), &link.roster))
             .collect();
@@ -474,5 +580,108 @@ mod tests {
         // With the one between them unknown, nothing shows the line.
         let alone = HashMap::from([(third, &links[0].roster)]);
         assert!(!follows_one_of(third, &among(v1), &alone));
+    }
+
+    fn newer(roster: &Roster, by: &Identity) -> Committed {
+        read(&committed::newer(roster, by)).unwrap()
+    }
+
+    /// A removed maintainer signs a second roster in the schema an older build knows. That build
+    /// cannot read the team's, and still counts it.
+    #[test]
+    fn a_roster_of_an_unknown_schema_that_came_first_counts() {
+        let f = fork();
+        let team = newer(&f.team, &f.alice);
+        let mallorys = Committed::Known(f.mallorys.clone());
+        let commits: [Commit<Committed>; 2] = [("b", &["a"], &[&mallorys]), ("a", &[], &[&team])];
+        let err = judge(&f, &f.mallorys, &commits).unwrap_err();
+        for part in [
+            "another roster v2 came first",
+            "commit a holds it",
+            ".bitfort/environments/development/keys.json",
+            "'alice' signed it",
+            "schema v3",
+            "older than the roster",
+            "git revert",
+        ] {
+            assert!(err.contains(part), "no {part:?} in: {err}");
+        }
+
+        // Mallory's own, later than the team's, changes nothing.
+        let team = Committed::Known(f.team.clone());
+        let mallorys = newer(&f.mallorys, &f.mallory);
+        let commits: [Commit<Committed>; 2] = [("b", &["a"], &[&mallorys]), ("a", &[], &[&team])];
+        let later = judge(&f, &f.team, &commits).unwrap();
+        assert_eq!(later, [mallorys.digest().unwrap()]);
+        // With no order both are refused.
+        let commits: [Commit<Committed>; 1] = [("a", &[], &[&team, &mallorys])];
+        let err = judge(&f, &f.team, &commits).unwrap_err();
+        assert!(
+            err.contains("neither came first") && err.contains("'mallory' signed it"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_roster_of_an_unknown_schema_counts_only_when_signed_for_its_place() {
+        let f = fork();
+        let team = Committed::Known(f.team.clone());
+        let stranger = Identity::generate().unwrap();
+        let mut unsigned = committed::newer(&f.mallorys, &f.mallory);
+        unsigned["signatures"] = serde_json::json!([]);
+        let mut elsewhere = committed::newer(&f.mallorys, &f.mallory);
+        elsewhere["prev_digest"] = "00".repeat(32).into();
+        committed::sign(&mut elsewhere, &f.mallory);
+        // A null digest is the mark of version 1 alone.
+        let mut unpinned = committed::newer(&f.mallorys, &f.mallory);
+        unpinned["prev_digest"] = serde_json::Value::Null;
+        committed::sign(&mut unpinned, &f.mallory);
+        for other in [
+            read(&unsigned).unwrap(),
+            read(&elsewhere).unwrap(),
+            read(&unpinned).unwrap(),
+            newer(&f.mallorys, &stranger),
+        ] {
+            let commits: [Commit<Committed>; 2] = [("b", &["a"], &[&team]), ("a", &[], &[&other])];
+            assert!(judge(&f, &f.team, &commits).unwrap().is_empty());
+        }
+    }
+
+    /// The anchor holder can sign a second version 1, and nobody else can.
+    #[test]
+    fn a_version_1_of_an_unknown_schema_counts_when_the_anchor_holder_signed_it() {
+        let f = fork();
+        let v1 = Committed::Known(f.chain.rosters[0].clone());
+        for (by, refused) in [(&f.alice, true), (&f.mallory, false)] {
+            let other = newer(&f.chain.rosters[0], by);
+            let commits: [Commit<Committed>; 2] = [("b", &["a"], &[&v1]), ("a", &[], &[&other])];
+            let judged = judge(&f, &f.team, &commits);
+            assert_eq!(judged.is_err(), refused, "{judged:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_signed_next_roster_of_an_unknown_schema_supersedes() {
+        let f = fork();
+        let v1 = &f.chain.rosters[0];
+        let empty = Chain::new();
+        let line = Line::new(v1, &empty, &f.anchor).unwrap();
+        let team = newer(&f.team, &f.alice);
+        let signed = link(&team, "a");
+        assert!(line.is_superseded_by(&signed));
+        let err = line.refuse_a_newer_schema(&signed).unwrap_err().to_string();
+        assert!(
+            err.contains("downgrade rejected") && err.contains("'alice' signed it"),
+            "{err}"
+        );
+        let stranger = Identity::generate().unwrap();
+        assert!(!line.is_superseded_by(&link(&newer(&f.team, &stranger), "a")));
+        // One of a known schema is left to the check of the chain.
+        let known = Committed::Known(f.team.clone());
+        assert!(line.refuse_a_newer_schema(&link(&known, "a")).is_ok());
+        // So is a line that does not verify, here from the anchor of someone else.
+        let anchor = stranger.anchor();
+        let line = Line::new(v1, &empty, &anchor).unwrap();
+        assert!(line.refuse_a_newer_schema(&signed).is_ok());
     }
 }

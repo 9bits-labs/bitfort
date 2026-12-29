@@ -145,6 +145,12 @@ fn cases(invite: &str) -> Vec<Case> {
             Refuse,
             &["member", "rm", "bob", "--yes"],
         ),
+        case(
+            "member mark",
+            RosterAndVault,
+            Refuse,
+            &["member", "mark", "agent", "bob"],
+        ),
         case("member list", Roster, Refuse, &["member", "list"]),
         // Reads the existing rosters for the name the anchor holder already uses.
         case("env add", Roster, Refuse, &["env", "add", "production"]),
@@ -202,6 +208,25 @@ fn tampers() -> Vec<Tamper> {
                 edit_json(&project(dir).roster_path(ENV), |r| {
                     assert_eq!(r["members"][1]["name"], "bob");
                     r["members"][1]["role"] = json!("maintainer");
+                })
+            },
+        },
+        Tamper {
+            name: "keys.json member marked as a person without a signature",
+            hits: Roster,
+            apply: |dir, _| {
+                edit_json(&project(dir).roster_path(ENV), |r| {
+                    assert_eq!(r["members"][0]["kind"], "service");
+                    r["members"][0]["kind"] = json!("person");
+                })
+            },
+        },
+        Tamper {
+            name: "keys.json signer replaced",
+            hits: Roster,
+            apply: |dir, _| {
+                edit_json(&project(dir).roster_path(ENV), |r| {
+                    r["signed_by"] = r["members"][1]["sign_pubkey"].clone();
                 })
             },
         },

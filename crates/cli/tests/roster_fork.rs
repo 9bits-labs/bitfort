@@ -16,16 +16,16 @@ const LATER: &str = "came first in this history";
 const NO_ORDER: &str = "neither came first";
 
 /// alice and dave are maintainers and bob is a member. mallory was a maintainer until roster v5.
-struct Team {
-    alice: Identity,
-    mallory: Identity,
-    dave: Identity,
-    bob: Identity,
+pub struct Team {
+    pub alice: Identity,
+    pub mallory: Identity,
+    pub dave: Identity,
+    pub bob: Identity,
     /// The repository with roster v4, from before the removal, on `main`.
-    origin: TempDir,
+    pub origin: TempDir,
 }
 
-fn run(dir: &Path, by: &Identity, args: &[&str]) {
+pub fn run(dir: &Path, by: &Identity, args: &[&str]) {
     bf(dir, by).arg("--yes").args(args).assert().success();
 }
 
@@ -52,7 +52,7 @@ fn repository() -> TempDir {
     dir
 }
 
-fn team() -> Team {
+pub fn team() -> Team {
     let [alice, mallory, dave, bob] = std::array::from_fn(|_| Identity::generate().unwrap());
     let origin = repository();
     let dir = origin.path();
@@ -101,14 +101,14 @@ impl Team {
 }
 
 /// The project in `dir`, in a folder with no history to check.
-fn copy(dir: &Path) -> TempDir {
+pub fn copy(dir: &Path) -> TempDir {
     let to = tempfile::tempdir().unwrap();
     copy_tree(&dir.join(".bitfort"), &to.path().join(".bitfort"));
     to
 }
 
 /// Put the environments in `from` in place of those in `dir`.
-fn put(from: &Path, dir: &Path) {
+pub fn put(from: &Path, dir: &Path) {
     let environments = Path::new(".bitfort/environments");
     fs::remove_dir_all(dir.join(environments)).unwrap();
     copy_tree(&from.join(environments), &dir.join(environments));

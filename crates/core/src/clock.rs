@@ -43,6 +43,16 @@ pub fn format_rfc3339(secs: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
+/// Whether `time` has exactly the form that [`format_rfc3339`] gives a year of four digits.
+pub fn is_rfc3339(time: &str) -> bool {
+    let shape = "0000-00-00T00:00:00Z";
+    time.len() == shape.len()
+        && time.bytes().zip(shape.bytes()).all(|(c, s)| match s {
+            b'0' => c.is_ascii_digit(),
+            _ => c == s,
+        })
+}
+
 /// Convert days-since-1970-01-01 to a `(year, month, day)` civil date.
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -86,6 +96,22 @@ mod tests {
         assert_eq!(format_rfc3339(4_102_444_799), "2099-12-31T23:59:59Z");
         // Before the epoch: div_euclid/rem_euclid must not skew the date.
         assert_eq!(format_rfc3339(-86_400), "1969-12-31T00:00:00Z");
+    }
+
+    #[test]
+    fn only_the_form_with_a_year_of_four_digits_is_accepted() {
+        assert!(is_rfc3339(&format_rfc3339(0)));
+        for other in [
+            &format_rfc3339(253_402_300_800), // the year 10000
+            "",
+            "2026-07-03T00:00:00+00:00",
+            "2026-07-03T00:00:00.0Z",
+            "2026-07-03t00:00:00z",
+            "2026-07-03 00:00:00Z",
+            "2026-07-0\u{663}T00:00:0Z",
+        ] {
+            assert!(!is_rfc3339(other), "{other}");
+        }
     }
 
     #[test]

@@ -73,7 +73,7 @@ fn settings() -> insta::Settings {
         r#""signature": "[A-Za-z0-9+/]{86}==""#,
         r#""signature": "[signature]""#,
     );
-    s.add_filter(r"bfinvite1:[A-Za-z0-9_=-]+", "[invite]");
+    s.add_filter(r"bfinvite2:[A-Za-z0-9_=-]+", "[invite]");
     s.add_filter(r"\b[0-9a-f]{64}\b", "[digest]");
     // Not after a colon: an anchor and a key fingerprint have as many digits as a project id.
     s.add_filter(r"(^|[^:\w])[0-9a-f]{32}\b", "${1}[project id]");

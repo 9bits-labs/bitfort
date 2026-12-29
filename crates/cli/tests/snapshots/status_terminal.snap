@@ -7,7 +7,7 @@ $ bitfort status
     words       real language execute attend subway rookie
                 stool express daughter exchange change own
   ␛[32m✓␛[0m roster      v2 verified · 2 members
-  ␛[32m✓␛[0m vault       2 secrets · signed by ada · [minute]
+  ␛[32m✓␛[0m vault       2 secrets · signed by ada (service) · [minute]
   ␛[32m✓␛[0m rollback    enforced against committed history
   ␛[32m✓␛[0m .env        gitignored
   ␛[32m✓␛[0m plaintext   no .env file in the project root

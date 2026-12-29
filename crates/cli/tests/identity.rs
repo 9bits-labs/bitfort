@@ -7,7 +7,7 @@
 //! `BITFORT_SIGN_IDENTITY` pair a CI runner needs, because `keygen` is idempotent and never
 //! reveals a secret.
 
-use crate::common::{self, bf, init_project, on_terminal, raw_bf, Fixture};
+use crate::common::{self, bf, init_project, on_terminal, raw_bf, roster_version, Fixture};
 use predicates::prelude::*;
 
 /// Run `bitfort <args>` with stdout on a real terminal, so the scrollback guard is exercised.
@@ -84,8 +84,8 @@ fn a_minted_identity_can_read_the_vault_once_a_maintainer_adds_it() {
             enc = Some(v.to_string());
         } else if let Some(v) = line.strip_prefix("BITFORT_SIGN_IDENTITY=") {
             sign = Some(v.to_string());
-        } else if let Some(v) = line.strip_prefix("# bfinvite1:") {
-            invite = Some(format!("bfinvite1:{v}"));
+        } else if let Some(v) = line.strip_prefix("# bfinvite2:") {
+            invite = Some(format!("bfinvite2:{v}"));
         }
     }
     assert_pair_reads_the_vault(&f, &enc.unwrap(), &sign.unwrap(), &invite.unwrap());
@@ -108,8 +108,8 @@ fn the_printed_block_is_a_valid_identity_file() {
     let printed = String::from_utf8(minted.stdout).unwrap();
     let invite = printed
         .lines()
-        .find_map(|l| l.strip_prefix("# bfinvite1:"))
-        .map(|v| format!("bfinvite1:{v}"))
+        .find_map(|l| l.strip_prefix("# bfinvite2:"))
+        .map(|v| format!("bfinvite2:{v}"))
         .unwrap();
     bf(f.dir.path(), &f.id)
         .args(["member", "add", &invite])
@@ -312,7 +312,7 @@ fn json_force_prints_the_object_on_a_terminal() {
         .unwrap()
         .starts_with("AGE-SECRET-KEY-"));
     assert!(!v["BITFORT_SIGN_IDENTITY"].as_str().unwrap().is_empty());
-    assert!(v["invite"].as_str().unwrap().starts_with("bfinvite1:"));
+    assert!(v["invite"].as_str().unwrap().starts_with("bfinvite2:"));
 }
 
 /// The printed pair is the only copy of the minted key, so a write that fails must fail the
@@ -498,14 +498,6 @@ fn printed_value<'a>(printed: &'a str, key: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no {key} line in:\n{printed}"))
 }
 
-fn roster_version(f: &Fixture, env: &str) -> u64 {
-    bitfort_core::Project::discover(f.dir.path())
-        .unwrap()
-        .load_roster(env)
-        .unwrap()
-        .roster_version
-}
-
 /// The whole flow: one command adds the agent, and the key it prints reads the vault on a
 /// machine that holds nothing else. Stdout is the key file, so the status lines and the warning
 /// go to stderr. The signing key is not printed: the agent reads only.
@@ -585,7 +577,7 @@ fn a_read_only_agent_cannot_write() {
         std::fs::read(common::vault_path(f.dir.path(), "development")).unwrap(),
         vault
     );
-    assert_eq!(roster_version(&f, "development"), 2);
+    assert_eq!(roster_version(f.dir.path(), "development"), 2);
 
     let verify = with_key(&f, enc, None, &["verify", "--strict"]);
     let stdout = String::from_utf8_lossy(&verify.stdout);
@@ -689,8 +681,8 @@ fn the_agent_is_a_recipient_of_its_environment_only() {
     );
     assert!(!prod.status.success(), "the agent read production");
     assert!(!String::from_utf8_lossy(&prod.stdout).contains('p'));
-    assert_eq!(roster_version(&f, "production"), 1);
-    assert_eq!(roster_version(&f, "development"), 2);
+    assert_eq!(roster_version(f.dir.path(), "production"), 1);
+    assert_eq!(roster_version(f.dir.path(), "development"), 2);
 }
 
 /// Revocation is the ordinary `member rm`, under the name the agent was added with.
@@ -784,7 +776,7 @@ fn agent_refuses_a_terminal_and_changes_nothing() {
         seen.contains("bitfort member add --agent 'bot' > ~/agent.key"),
         "wrong try command:\n{seen}"
     );
-    assert_eq!(roster_version(&f, "development"), 1);
+    assert_eq!(roster_version(f.dir.path(), "development"), 1);
 }
 
 #[test]
@@ -798,7 +790,7 @@ fn agent_force_prints_on_a_terminal() {
     assert_eq!(code, 0, "expected success with --force:\n{seen}");
     assert!(seen.contains("BITFORT_IDENTITY="), "{seen}");
     assert!(!seen.contains("BITFORT_SIGN_IDENTITY="), "{seen}");
-    assert_eq!(roster_version(&f, "development"), 2);
+    assert_eq!(roster_version(f.dir.path(), "development"), 2);
 }
 
 /// Adding an agent changes membership, so a plain member cannot do it, and no key is printed.
@@ -833,7 +825,7 @@ fn a_taken_agent_name_is_refused_before_a_key_is_printed() {
         "a key was printed for a refused add"
     );
     assert!(String::from_utf8_lossy(&again.stderr).contains("already exists"));
-    assert_eq!(roster_version(&f, "development"), 2);
+    assert_eq!(roster_version(f.dir.path(), "development"), 2);
 }
 
 /// `--agent` takes no invite and makes a plain member, so the invite and the flags that shape
@@ -854,7 +846,7 @@ fn agent_conflicts_with_an_invite_and_its_flags() {
     ] {
         bf(f.dir.path(), &f.id).args(args).assert().code(2);
     }
-    assert_eq!(roster_version(&f, "development"), 1);
+    assert_eq!(roster_version(f.dir.path(), "development"), 1);
 }
 
 /// When the key cannot be written after the roster changed, the error says that the agent is a

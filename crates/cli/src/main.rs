@@ -187,7 +187,7 @@ enum MemberCommand {
     /// Add the identity from an invite blob to the environment's roster, or mint one for an AI
     /// agent with `--agent`.
     Add {
-        /// The `bfinvite1:...` blob produced by the new developer's `keygen`.
+        /// The `bfinvite2:...` blob produced by the new developer's `keygen`.
         #[arg(required_unless_present = "agent")]
         invite: Option<String>,
         /// Add as a maintainer (can sign roster changes) instead of a plain member.
@@ -196,6 +196,9 @@ enum MemberCommand {
         /// Override the display name suggested in the invite.
         #[arg(long, conflicts_with = "agent")]
         name: Option<String>,
+        /// What holds the key (default: what the invite says).
+        #[arg(long, value_enum, conflicts_with = "agent")]
+        kind: Option<commands::MemberKind>,
         /// Mint an identity for an AI agent, add it to this environment only, and print its
         /// `BITFORT_IDENTITY`, which reads and cannot write.
         #[arg(long, value_name = "NAME", conflicts_with = "invite")]
@@ -214,6 +217,17 @@ enum MemberCommand {
         /// Display name of the member to remove.
         name: String,
     },
+    /// Say what holds the key of a member: a person, an AI agent or another program.
+    ///
+    /// The mark is shown, and it limits nothing.
+    Mark {
+        /// What holds the key.
+        #[arg(value_enum)]
+        kind: commands::MemberKind,
+        /// Display name of each member to mark.
+        #[arg(required = true, value_name = "NAME")]
+        names: Vec<String>,
+    },
     /// List the environment's roster and verification status.
     List,
 }
@@ -225,6 +239,9 @@ enum IdentityCommand {
         /// Display name embedded in the invite blob.
         #[arg(long)]
         name: Option<String>,
+        /// What will hold the key, embedded in the invite blob (default: service).
+        #[arg(long, value_enum)]
+        kind: Option<commands::MemberKind>,
         /// Print to a terminal anyway (default: refuse, to avoid scrollback exposure).
         #[arg(long)]
         force: bool,
@@ -249,6 +266,9 @@ enum Command {
         /// Display name recorded for the initializer in the roster.
         #[arg(long)]
         name: Option<String>,
+        /// What holds your key (default: person for a key in the OS keyring, else service).
+        #[arg(long, value_enum)]
+        kind: Option<commands::MemberKind>,
         /// Do not write the BitFort block for coding agents into AGENTS.md and CLAUDE.md.
         #[arg(long)]
         no_agents_md: bool,
@@ -258,6 +278,10 @@ enum Command {
         /// Suggested display name embedded in the invite.
         #[arg(long)]
         name: Option<String>,
+        /// What holds your key, embedded in the invite (default: person for a key in the OS
+        /// keyring, else service).
+        #[arg(long, value_enum)]
+        kind: Option<commands::MemberKind>,
         /// Print only the invite, for a pipe (`bitfort keygen --invite | pbcopy`).
         #[arg(long)]
         invite: bool,
@@ -419,13 +443,17 @@ fn main() -> ExitCode {
 
     let result = match cli.command {
         Command::Status => commands::status(&ui, start.as_deref(), env.as_deref()).map(|_| 0),
-        Command::Init { name, no_agents_md } => {
-            commands::init(&ui, start.as_deref(), name, !no_agents_md).map(|_| 0)
+        Command::Init {
+            name,
+            kind,
+            no_agents_md,
+        } => commands::init(&ui, start.as_deref(), name, kind, !no_agents_md).map(|_| 0),
+        Command::Keygen { name, kind, invite } => {
+            commands::keygen(&ui, name, kind, invite).map(|_| 0)
         }
-        Command::Keygen { name, invite } => commands::keygen(&ui, name, invite).map(|_| 0),
         Command::Identity { action } => match action {
-            IdentityCommand::New { name, force } => {
-                commands::identity_new(&ui, name, force).map(|_| 0)
+            IdentityCommand::New { name, kind, force } => {
+                commands::identity_new(&ui, name, kind, force).map(|_| 0)
             }
         },
         Command::Import {
@@ -472,6 +500,7 @@ fn main() -> ExitCode {
                 invite,
                 maintainer,
                 name,
+                kind,
                 agent,
                 read_write,
                 force,
@@ -491,12 +520,17 @@ fn main() -> ExitCode {
                     &invite,
                     maintainer,
                     name,
+                    kind,
                 ),
                 (None, None) => unreachable!("clap requires INVITE unless --agent is present"),
             }
             .map(|_| 0),
             MemberCommand::Rm { name } => {
                 commands::member_rm(&ui, start.as_deref(), env.as_deref(), &name, yes).map(|_| 0)
+            }
+            MemberCommand::Mark { kind, names } => {
+                commands::member_mark(&ui, start.as_deref(), env.as_deref(), kind, &names)
+                    .map(|_| 0)
             }
             MemberCommand::List => {
                 commands::member_list(&ui, start.as_deref(), env.as_deref()).map(|_| 0)

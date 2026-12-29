@@ -32,5 +32,7 @@ New inputs go to `fuzz/corpus/<target>`, and an input that fails goes to
 
 `seeds/` holds a project that the CLI made with the throwaway test identities `ada` and `bob`
 from the format vectors in `crates/core/src/vault.rs`: `ada` ran `init`, set two sample secrets
-and added `bob`. That CLI was older than 0.4.0, so the vault has the format of schema 1. The `roster`, `chain` and `vault` targets read the same files, so a seed vault
+and added `bob`. That CLI was older than 0.4.0, so the vault and the roster have the format of schema 1.
+`roster/keys-schema-2.json` is the next roster of that project, after `member mark agent bob`, and
+`invite/invite-2.txt` is a `bfinvite2:` invite of `ada`. The `roster`, `chain` and `vault` targets read the same files, so a seed vault
 decrypts, and a failing input stays reproducible.

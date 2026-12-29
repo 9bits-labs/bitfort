@@ -359,7 +359,7 @@ fn check(ops: &[Planned]) -> Result<(), TestCaseError> {
         .lines()
         .map(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
-            (fields[1].to_string(), fields[2].to_string())
+            (fields[1].to_string(), fields[3].to_string())
         })
         .collect();
     prop_assert_eq!(roster, model.roster());

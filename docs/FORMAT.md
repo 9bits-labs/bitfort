@@ -52,8 +52,8 @@ re-split, and so a valid version-1 signature requires the matching signing priva
 - **Objects are closed.** Every JSON object here is parsed with unknown fields rejected. An
   implementation that adds an extension field writes a file this one refuses.
 - **`schema_version` is a ceiling, not a hint.** Each file carries one, and a value above the
-  version the reader knows (2 for `vault.enc` and `config.toml`, 1 for the other files) is refused rather than parsed
-  on a best-effort basis. [`SPEC.md`](SPEC.md) §4.6 has the rules for reading an older one.
+  version the reader knows (1 for `chain.json`, 2 for the other files) is refused rather than
+  parsed on a best-effort basis. [`SPEC.md`](SPEC.md) §4.6 has the rules for reading an older one.
 - **Signatures are verified strictly.** Ed25519 verification rejects small-order keys and
   non-canonical encodings. An implementation using a permissive verifier would accept
   signatures this one refuses.
@@ -106,17 +106,20 @@ A field list, not a byte layout:
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "project_id": "00112233445566778899aabbccddeeff",
   "env": "development",
   "roster_version": 1,
   "prev_digest": null,
+  "signed_at": "2026-01-02T03:04:05Z",
+  "signed_by": "ed25519:...",
   "members": [
     {
       "name": "ada",
       "enc_pubkey": "age1pq1...",
       "sign_pubkey": "ed25519:...",
       "role": "maintainer",
+      "kind": "person",
       "added_by": "ada",
       "added_at": "2026-01-02T03:04:05Z"
     }
@@ -128,6 +131,12 @@ A field list, not a byte layout:
 ```
 
 - `role` is `member` or `maintainer`, lowercase.
+- `kind` says what holds the key: `person`, `agent`, `service` or `unknown`. A reader accepts any
+  1 to 32 lowercase letters (a-z), and signs a kind it does not know again as it is.
+- `signed_at` has exactly the form in the table above. It is a claim of the signer, and no check
+  uses it.
+- `signed_by` is the `sign_pubkey` of the maintainer who signed. Only a signature by this key
+  verifies the roster.
 - `name` is printable ASCII (U+0020 to U+007E), at most 64 characters. It travels inside the
   signed bytes and is printed back, so a control character in it would forge a row in a listing.
 - `prev_digest` is `null` at version 1 and the predecessor's roster digest afterwards.
@@ -135,6 +144,11 @@ A field list, not a byte layout:
   without invalidating the others. `signer` is a display label; verification uses `sign_pubkey`.
 
 The signing view is every field except `signatures`.
+
+A roster of schema 1 has no `kind`, `signed_at` or `signed_by`, and any maintainer of its
+predecessor may have signed it. It is read and no longer written. A file is refused when a schema 1
+roster has one of the three, also as `null`, when a schema 2 roster lacks one, and when a roster has
+a lower schema than its predecessor.
 
 ## `chain.json`
 
@@ -258,8 +272,9 @@ itself:
 
 ## Invite blob
 
-`bfinvite1:` + standard base64 of `{"name":..,"enc_pubkey":..,"sign_pubkey":..}`, carrying
-public key material only. With a post-quantum key, a blob is about 2,750 characters; the exact
+`bfinvite2:` + standard base64 of `{"name":..,"enc_pubkey":..,"sign_pubkey":..,"kind":..}`,
+carrying public key material only. `kind` has the form it has in a roster. The older `bfinvite1:`
+has the same object without `kind`; it is read and no longer written. With a post-quantum key, a blob is about 2,750 characters; the exact
 length depends on the name. Decoding checks the name against the roster-name rule; the two
 public keys are validated separately, before anything is written. Encoding applies neither
 check, so a writer validates before it hands a blob to anyone.
@@ -298,6 +313,32 @@ With `project_id` `00112233445566778899aabbccddeeff`, env `development`, and eve
 
 ### Roster v1, one maintainer (A)
 
+Signing bytes, 2404 bytes, newline after the tag:
+
+```
+bitfort-roster-v1
+{"env":"development","members":[{"added_at":"2026-01-02T03:04:05Z","added_by":"ada","enc_pubkey":"<A enc_pubkey>","kind":"person","name":"ada","role":"maintainer","sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="}],"prev_digest":null,"project_id":"00112233445566778899aabbccddeeff","roster_version":1,"schema_version":2,"signed_at":"2026-01-02T03:04:05Z","signed_by":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="}
+```
+
+- digest: `372cdaa1cfa07ecec813adda8d09f6a83e9f768067753cc912da17566b73f0b4`
+- signature by A: `QTKfx59kqzPKXsZIvdJKfuJYdRZRRCoRBfHYB8NjKw7VoUI94paLFS6h5aNywNld1Qo44e8a+KtU62hrlqbrBA==`
+
+### Roster v2 after a v1 of schema 1, adding B as a member, signed by A
+
+It follows the roster v1 of schema 1 below, so A is `unknown`. Signing bytes, 4608 bytes:
+
+```
+bitfort-roster-v1
+{"env":"development","members":[{"added_at":"2026-01-02T03:04:05Z","added_by":"ada","enc_pubkey":"<A enc_pubkey>","kind":"unknown","name":"ada","role":"maintainer","sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="},{"added_at":"2026-01-02T03:04:05Z","added_by":"ada","enc_pubkey":"<B enc_pubkey>","kind":"agent","name":"bob","role":"member","sign_pubkey":"ed25519:XrfzFm7LaChQRjaOEPk1d8zCmIhrhPMA01oq6oK6uTw="}],"prev_digest":"942b87eff581d52e535fb418af569d04b5a8226d805a72ab22b4b0669c87a674","project_id":"00112233445566778899aabbccddeeff","roster_version":2,"schema_version":2,"signed_at":"2026-01-02T03:04:05Z","signed_by":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="}
+```
+
+- digest: `45aa492e2b87f35a5c986f22ea9db0724354233bf0a65b721b2048a3171c795b`
+- signature by A: `kgB35LRKaf3rupvpUTh5Ap57XKmXKWGoI5QpA7PlGDx71tTBCC1gJjATJQ0k86yKPfyjoy0wN1P0q8lTz61aDQ==`
+
+### Roster v1 of schema 1, one maintainer (A)
+
+Schema 1 is read and no longer written.
+
 Signing bytes, 2286 bytes, newline after the tag:
 
 ```
@@ -308,7 +349,7 @@ bitfort-roster-v1
 - digest: `942b87eff581d52e535fb418af569d04b5a8226d805a72ab22b4b0669c87a674`
 - signature by A: `BuhODcfAWTegS7TsCZffKDN9GhyJJFC3kIUZfNR5MWim5saj2KRicymaCWnErze2OZy8bitmAKHHoU3weylhCQ==`
 
-### Roster v2, adding B as a member, signed by A
+### Roster v2 of schema 1, adding B as a member, signed by A
 
 Signing bytes, 4474 bytes:
 
@@ -321,6 +362,8 @@ bitfort-roster-v1
 - signature by A: `Hs3bTQ4GNTsljDeMK1RgPiwCrFb7Sx6YQFfYQC0raOymp2Uy3Nz90/IycfkRtQMYKWuN12ce8Ls2vHaDFtbWCg==`
 
 ### Vault payload, two secrets, roster version 1
+
+It names the roster v1 of schema 1.
 
 Signing bytes, 318 bytes:
 
@@ -346,14 +389,14 @@ canonicalization.
 
 ### Invite blob for A
 
-`bfinvite1:` + standard base64 (with padding) of this JSON, with the fields in this order:
+`bfinvite2:` + standard base64 (with padding) of this JSON, with the fields in this order:
 
 ```
-{"name":"ada","enc_pubkey":"<A enc_pubkey>","sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="}
+{"name":"ada","enc_pubkey":"<A enc_pubkey>","sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI=","kind":"person"}
 ```
 
-- blob length: 2754 characters
-- SHA-256 of the blob: `b6ea8fb79dfe320c75f1d2acc2b589f85be92417f30a5bccd90aa849baf6fc2d`
+- blob length: 2778 characters
+- SHA-256 of the blob: `26b1c2c74bbaf263b7c9dedab4abc2e62c588572f19d000cbab277c446f128fe`
 
 ### What the vectors do not cover
 

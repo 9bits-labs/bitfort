@@ -17,7 +17,7 @@ use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
-use bitfort_core::{dotenv, Chain, Identity, Member, Role, Roster, Vault};
+use bitfort_core::{dotenv, Chain, Identity, Kind, Member, Role, Roster, Vault};
 use zeroize::Zeroize;
 
 const SELF_CHECK: &[u8] = b"zeroize-check-0b5e";
@@ -152,10 +152,12 @@ fn decrypt_wipes_a_payload_it_refuses() {
         enc_pubkey: alice.enc_pubkey(),
         sign_pubkey: alice.sign_pubkey(),
         role: Role::Maintainer,
+        kind: Some(Kind::PERSON),
         added_by: "test".to_string(),
         added_at: "2026-10-29T00:00:00Z".to_string(),
     };
-    let roster = Roster::new_v1("proj-1", "development", vec![member]);
+    let mut roster = Roster::new_v1("proj-1", "development", vec![member]);
+    roster.sign(&alice, "alice").unwrap();
     let mut vault = Vault::new("development");
     vault
         .set("A", String::from("zeroize-decrypt-e6a0"))

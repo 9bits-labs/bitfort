@@ -6,6 +6,7 @@
 
 pub mod chain;
 pub mod clock;
+mod committed;
 pub mod config;
 pub mod dotenv;
 pub mod error;
@@ -31,7 +32,7 @@ pub use identity::{
 };
 pub use invite::Invite;
 pub use project::Project;
-pub use roster::{Member, Role, Roster, Signature};
+pub use roster::{Kind, Member, Role, Roster, Signature};
 pub use vault::Vault;
 
 /// Crate version, surfaced by the CLI's `--version`.

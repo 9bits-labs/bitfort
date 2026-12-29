@@ -800,3 +800,42 @@ fn hook_install_leaves_core_hooks_path_to_its_manager() {
     assert!(!f.dir.path().join(".husky").exists());
     assert!(!f.dir.path().join(".git/hooks/pre-commit").exists());
 }
+
+/// A pull that changes a later environment while the first one is checked: the answers kept from
+/// the start do not fit its files, so it is checked with new ones and not refused.
+#[cfg(unix)]
+#[test]
+fn an_environment_that_moves_during_a_command_is_checked_with_new_answers() {
+    let f = project_with_secret();
+    let root = f.dir.path();
+    bf(root, &f.id)
+        .args(["env", "add", "staging"])
+        .assert()
+        .success();
+    git_commit_all(root, "environments");
+    let start = git_out(root, &["rev-parse", "HEAD"]);
+    bf(root, &f.id)
+        .args(["set", "--env", "staging", "ADDED=value"])
+        .assert()
+        .success();
+    git_commit_all(root, "a value");
+    let end = git_out(root, &["rev-parse", "HEAD"]);
+    for args in [
+        &["scan", "--staged"][..],
+        &["env", "list"],
+        &["list", "--all"],
+    ] {
+        git(root, &["reset", "-q", "--hard", start.trim()]);
+        stage(root, "notes.txt", "nothing here\n");
+        let bin = tempfile::tempdir().unwrap();
+        moving_git(bin.path(), root, end.trim(), "check-attr", false);
+        let out = bf(root, &f.id)
+            .env("PATH", path_with(bin.path()))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!bin.path().join("armed").exists(), "{args:?} did not move");
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+        assert!(!text(&out).contains("FAILED"), "{args:?}: {}", text(&out));
+    }
+}

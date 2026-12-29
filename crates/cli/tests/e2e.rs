@@ -7,9 +7,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use crate::common::{
-    self, bf, exit_within, fake_program, git, git_command, git_commit_all, init_git_project,
-    init_project, invite_for, logging_git, mkfifo, open_pty, path_with, project, raw_bf,
-    read_until, real_git, sparse,
+    self, bf, exit_within, fake_program, git, git_command, git_commit_all, git_out,
+    init_git_project, init_project, invite_for, logging_git, mkfifo, moving_git, open_pty,
+    path_with, project, raw_bf, read_until, real_git, sparse,
 };
 use bitfort_core::Identity;
 use predicates::prelude::*;
@@ -1189,4 +1189,52 @@ fn a_command_run_again_reads_the_kept_history() {
     // Where the repository is, the index, attributes, stored copies, HEAD, and the default
     // branch by its exact name.
     assert!(calls.lines().count() <= 6, "{calls}");
+}
+
+/// Regression: the files are read before the history they are checked against, so a commit that
+/// lands while a command runs cannot put new files beside the old history.
+#[cfg(unix)]
+#[test]
+fn an_older_vault_that_lands_during_a_command_is_refused() {
+    let f = init_git_project();
+    let root = f.dir.path();
+    let commit = |value: &str| {
+        bf(root, &f.id)
+            .args(["set", "--yes", &format!("TOKEN={value}")])
+            .assert()
+            .success();
+        git_commit_all(root, value);
+        git_out(root, &["rev-parse", "HEAD"]).trim().to_string()
+    };
+    let start = commit("value-five");
+    let older = commit("value-six");
+    commit("value-seven");
+    git(root, &["checkout", "-q", &older, "--", ".bitfort"]);
+    git_commit_all(root, "older vault");
+    let end = git_out(root, &["rev-parse", "HEAD"]).trim().to_string();
+    let vault = root.join(".bitfort/environments/development/vault.enc");
+    let put_back = std::fs::read(&vault).unwrap();
+
+    for (call, after) in [
+        ("--stage", false),
+        ("--stage", true),
+        ("check-attr", false),
+        ("check-attr", true),
+    ] {
+        for args in [&["get", "TOKEN"][..], &["set", "OTHER=1"]] {
+            git(root, &["reset", "-q", "--hard", &start]);
+            let bin = tempfile::tempdir().unwrap();
+            moving_git(bin.path(), root, &end, call, after);
+            let out = bf(root, &f.id)
+                .env("PATH", path_with(bin.path()))
+                .args(args)
+                .output()
+                .unwrap();
+            let at = format!("{args:?}, {call}, after: {after}: {out:?}");
+            assert!(!bin.path().join("armed").exists(), "did not move: {at}");
+            assert!(!out.status.success(), "{at}");
+            assert!(out.stdout.is_empty(), "{at}");
+            assert!(std::fs::read(&vault).unwrap() == put_back, "wrote: {at}");
+        }
+    }
 }

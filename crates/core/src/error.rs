@@ -82,7 +82,8 @@ pub enum Error {
     )]
     MovedInMerge { env: String, path: PathBuf },
 
-    /// The environment's files changed between the read and the write of one command.
+    /// The environment's files changed while one command read them, or between its read and its
+    /// write.
     #[error(
         "the files of '{env}' changed while this command ran, so it wrote nothing\nAnother command, \
          or git, wrote them after this one read them. Run this command again."

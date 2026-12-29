@@ -4,7 +4,7 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
-## Unreleased
+## 0.6.0 - 2026-12-29
 
 - **Every member of a team and every CI job must upgrade together, before anyone changes the
   members.** The format of the roster changed. This version reads a roster of 0.5, and `member add`,
@@ -14,14 +14,16 @@ into that version's GitHub release notes.
   both. A removed maintainer can also sign a roster of their own from the last one of 0.5, and that
   version accepts it.
 - **When you upgrade, and before you remove a maintainer, run `bitfort verify --strict` and
-  `bitfort member list` of this version in each environment, and compare the name, the role
-  and the key fingerprint of each member with the ones you expect.** Whoever signed a roster chose the names in it. A maintainer can have committed a roster of the new format that 0.5 did not see. If the team
-  removed them with 0.5 since then, their roster counts as the first one. This version then refuses the
-  team's roster, and accepts theirs if they push it.
+  `bitfort member list` of this version in each environment, and compare the name, the role and the key
+  fingerprint of each member with the ones you expect.** Whoever signed a roster chose the names in it.
+  A maintainer can have committed a roster of the new format that 0.5 did not see. If the team removed
+  them with 0.5 since then, their roster counts as the first one. This version then refuses the team's
+  roster, and accepts theirs if they push it.
 - The roster says what holds the key of each member: `person`, `agent`, `service` or `unknown`. A
   maintainer signs it. `member list` shows it, and `status`, `verify` and `resolve` show it after the
   name of the member who signed the vault, as in `signed by bot (agent)`. It limits nothing, and
   bitfort cannot check it. Members of an existing project are `unknown` until a maintainer marks them.
+  `init`, `env add` and `member add` print the kind that they signed.
 - `bitfort member mark <kind> <name>...` says what holds the key of one or more members.
 - An invite says what holds its key, and starts with `bfinvite2:`. It says `person` for a key in the
   keyring, and `service` for one from `identity new`, a variable or an identity file. `--kind` on

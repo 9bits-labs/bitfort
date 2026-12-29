@@ -7,12 +7,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::identity::{Identity, B64};
-use crate::roster::display_name;
+use crate::roster::{display_name, present, Kind};
 
 /// Human-visible tag so a pasted blob is recognizable and versioned.
-const INVITE_PREFIX: &str = "bfinvite1:";
+const INVITE_PREFIX: &str = "bfinvite2:";
+/// The tag up to 0.5, whose invites hold no kind.
+const INVITE_PREFIX_V1: &str = "bfinvite1:";
 
-/// The public halves of an identity, plus a self-suggested display name the maintainer
+/// The public halves of an identity, plus a self-suggested display name and kind the maintainer
 /// may override when adding the member.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,32 +22,50 @@ pub struct Invite {
     pub name: String,
     pub enc_pubkey: String,
     pub sign_pubkey: String,
+    /// `None` in an invite of 0.5 or older, and only there.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kind: Option<Kind>,
 }
 
 impl Invite {
-    /// Build an invite from a local identity and a suggested name.
-    pub fn from_identity(identity: &Identity, name: impl Into<String>) -> Self {
+    /// Build an invite from a local identity, a suggested name and what holds the key.
+    pub fn from_identity(identity: &Identity, name: impl Into<String>, kind: Kind) -> Self {
         Self {
             name: name.into(),
             enc_pubkey: identity.enc_pubkey(),
             sign_pubkey: identity.sign_pubkey(),
+            kind: Some(kind),
         }
     }
 
-    /// Encode as `bfinvite1:<base64(json)>`.
+    /// Encode as `bfinvite2:<base64(json)>`, or as `bfinvite1:` with no kind.
     pub fn encode(&self) -> Result<String> {
         let json = serde_json::to_vec(self).map_err(Error::serde)?;
-        Ok(format!("{INVITE_PREFIX}{}", B64.encode(json)))
+        let prefix = if self.kind.is_some() {
+            INVITE_PREFIX
+        } else {
+            INVITE_PREFIX_V1
+        };
+        Ok(format!("{prefix}{}", B64.encode(json)))
     }
 
-    /// Decode a `bfinvite1:...` blob, rejecting a missing/incorrect prefix. The key material
-    /// inside is still untrusted at this point; [`Invite::validate_keys`] checks it.
+    /// Decode a `bfinvite2:...` or `bfinvite1:...` blob, rejecting a missing/incorrect prefix. The
+    /// key material inside is still untrusted at this point; [`Invite::validate_keys`] checks it.
     pub fn decode(blob: &str) -> Result<Self> {
         // A chat, a mail or a terminal pane can break the line; base64 holds no white space.
         let blob: String = blob.split_whitespace().collect();
-        let b64 = blob.strip_prefix(INVITE_PREFIX).ok_or_else(|| {
-            Error::InvalidKey(format!("invite must start with `{INVITE_PREFIX}`"))
-        })?;
+        let with_kind = blob.strip_prefix(INVITE_PREFIX);
+        let b64 = with_kind
+            .or_else(|| blob.strip_prefix(INVITE_PREFIX_V1))
+            .ok_or_else(|| {
+                Error::InvalidKey(format!(
+                    "invite must start with `{INVITE_PREFIX}` or `{INVITE_PREFIX_V1}`"
+                ))
+            })?;
         let incomplete = || {
             Error::InvalidKey("the invite is not complete: a part of it was not copied".to_string())
         };
@@ -63,6 +83,12 @@ impl Invite {
                 Error::InvalidKey(format!("invite payload is malformed: {why}"))
             }
         })?;
+        if invite.kind.is_some() != with_kind.is_some() {
+            return Err(Error::InvalidKey(format!(
+                "invite payload is malformed: `{INVITE_PREFIX}` holds a `kind`, and \
+                 `{INVITE_PREFIX_V1}` does not"
+            )));
+        }
         // The name reaches the signed roster and `member list` from here, so this is the
         // boundary that has to refuse a name carrying a newline or a bidi character.
         crate::roster::validate_member_name(&invite.name)?;
@@ -89,7 +115,9 @@ mod tests {
     #[test]
     fn a_blob_with_line_breaks_decodes_and_a_cut_one_says_so() {
         let id = Identity::generate().unwrap();
-        let blob = Invite::from_identity(&id, "ada").encode().unwrap();
+        let blob = Invite::from_identity(&id, "ada", Kind::PERSON)
+            .encode()
+            .unwrap();
         let rows: Vec<&str> = blob
             .as_bytes()
             .chunks(80)
@@ -115,7 +143,7 @@ mod tests {
     #[test]
     fn roundtrips_public_material() {
         let id = Identity::generate().unwrap();
-        let invite = Invite::from_identity(&id, "alice");
+        let invite = Invite::from_identity(&id, "alice", Kind::PERSON);
         let blob = invite.encode().unwrap();
         assert!(blob.starts_with(INVITE_PREFIX));
 
@@ -126,9 +154,40 @@ mod tests {
     }
 
     #[test]
+    fn an_invite_holds_a_kind_as_its_prefix_says() {
+        let id = Identity::generate().unwrap();
+        let mut invite = Invite::from_identity(&id, "ada", Kind::SERVICE);
+        let second = invite.encode().unwrap();
+        assert_eq!(Invite::decode(&second).unwrap().kind, Some(Kind::SERVICE));
+        invite.kind = None;
+        let first = invite.encode().unwrap();
+        assert!(first.starts_with(INVITE_PREFIX_V1));
+        assert_eq!(Invite::decode(&first).unwrap(), invite);
+
+        // Each payload under the prefix of the other.
+        for swapped in [
+            first.replace(INVITE_PREFIX_V1, INVITE_PREFIX),
+            second.replace(INVITE_PREFIX, INVITE_PREFIX_V1),
+        ] {
+            let err = Invite::decode(&swapped).unwrap_err().to_string();
+            assert!(err.contains("malformed"), "{err}");
+        }
+        let json = serde_json::to_string(&Invite::from_identity(&id, "ada", Kind::AGENT)).unwrap();
+        for bad in [r#""""#, r#""Agent""#, r#""evil\nrow""#, "null"] {
+            let json = json.replace(r#""agent""#, bad);
+            let err = Invite::decode(&format!("{INVITE_PREFIX}{}", B64.encode(json)))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("malformed") && !err.contains("evil"), "{err}");
+        }
+    }
+
+    #[test]
     fn carries_no_secret_material() {
         let id = Identity::generate().unwrap();
-        let blob = Invite::from_identity(&id, "alice").encode().unwrap();
+        let blob = Invite::from_identity(&id, "alice", Kind::PERSON)
+            .encode()
+            .unwrap();
         // The secret encryption key is `AGE-SECRET-KEY-...`; it must never appear.
         assert!(!blob.contains("SECRET"));
     }
@@ -139,13 +198,15 @@ mod tests {
     fn rejects_a_name_that_is_not_printable_text() {
         let id = Identity::generate().unwrap();
         for name in ["ci\nAAAA  maintainer", "ci\u{202E}x", "", " ci"] {
-            let blob = Invite::from_identity(&id, name).encode().unwrap();
+            let blob = Invite::from_identity(&id, name, Kind::PERSON)
+                .encode()
+                .unwrap();
             assert!(
                 Invite::decode(&blob).is_err(),
                 "decoded an invite named {name:?}"
             );
         }
-        let blob = Invite::from_identity(&id, "ci bot (contractor)")
+        let blob = Invite::from_identity(&id, "ci bot (contractor)", Kind::PERSON)
             .encode()
             .unwrap();
         assert!(Invite::decode(&blob).is_ok());
@@ -161,7 +222,7 @@ mod tests {
     #[test]
     fn validate_keys_refuses_another_encoding_of_an_enc_pubkey() {
         let id = Identity::generate().unwrap();
-        let mut invite = Invite::from_identity(&id, "bob");
+        let mut invite = Invite::from_identity(&id, "bob", Kind::PERSON);
         assert!(invite.validate_keys().is_ok());
         invite.enc_pubkey = invite.enc_pubkey.to_uppercase();
         let err = invite.validate_keys().unwrap_err().to_string();

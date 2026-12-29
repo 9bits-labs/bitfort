@@ -26,7 +26,7 @@ plus X25519). A teammate joins by sending an invite blob:
 
 ```bash
 bitfort keygen                    # on their machine: print an invite
-bitfort member add bfinvite1:...  # a maintainer adds them and re-encrypts
+bitfort member add bfinvite2:...  # a maintainer adds them and re-encrypts
 bitfort verify                    # anyone: the roster verifies against the pinned anchor
 ```
 

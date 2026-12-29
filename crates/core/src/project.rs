@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use crate::chain::Chain;
+use crate::committed::Committed;
 use crate::config::{AnchorPin, Config, ProjectKey, ENV_ANCHOR};
 use crate::dotenv;
 use crate::error::{Error, Result};
@@ -18,7 +19,7 @@ use crate::git;
 use crate::history::VaultListing;
 use crate::identity::{is_full_anchor, short_anchor, DecryptionKey, Identity};
 use crate::lineage::{follows_one_of, none_before, Line, Link};
-use crate::roster::Roster;
+use crate::roster::{Member, Roster};
 use crate::vault::{NamedRoster, Vault, VaultFile};
 
 /// Whether Git could serve as the anti-rollback witness for a verification, and with what
@@ -151,6 +152,15 @@ pub struct Verified {
 }
 
 impl Verified {
+    /// The maintainer who signed the roster, as the roster before it lists them, or version 1
+    /// itself. `None` for one of schema 1, which does not say (docs/SPEC.md §4.3).
+    pub fn signer(&self) -> Option<&Member> {
+        let before = self.chain.roster_at(self.roster.roster_version - 1);
+        before
+            .unwrap_or(&self.roster)
+            .member_by_sign_pubkey(self.roster.signed_by.as_deref()?)
+    }
+
     /// Refuse while git has the vault unmerged at another path: the file at this one holds the
     /// changes of one side only, and the unmerged entry holds those of the other.
     fn refuse_a_moved_side(&self, env: &str) -> Result<()> {
@@ -678,8 +688,8 @@ fn signed_name(path: &[u8]) -> Option<(String, &'static str)> {
 }
 
 /// Whether a roster is one of the project and the environment that `current` names.
-fn of_env(current: &Roster) -> impl Fn(&Roster) -> bool + '_ {
-    |roster| roster.project_id == current.project_id && roster.env == current.env
+fn of_env(current: &Roster) -> impl Fn(&Committed) -> bool + '_ {
+    |roster| roster.project_id() == current.project_id && roster.env() == current.env
 }
 
 /// The refusal of a `config.toml` that names `current`, where the history names `first`.
@@ -704,7 +714,8 @@ fn another_project(first: &ProjectKey, current: &ProjectKey) -> Error {
 #[derive(Default)]
 struct Places<'a> {
     paths: BTreeSet<&'a [u8]>,
-    commits: BTreeSet<&'a str>,
+    /// Each commit, with one of the paths it wrote.
+    commits: BTreeMap<&'a str, &'a [u8]>,
 }
 
 /// The rosters of one project and environment in the history of a repository.
@@ -2251,7 +2262,7 @@ impl Project {
         repository: &Path,
         files: &'a [git::Written],
         env: Option<&str>,
-        wanted: impl Fn(&Roster) -> bool,
+        wanted: impl Fn(&Committed) -> bool,
     ) -> Result<CommittedRosters<'a>> {
         let folded_env = env.map(fold_name);
         // The files named `file`, by blob id, so each is read once.
@@ -2263,7 +2274,7 @@ impl Project {
                 }) {
                     let places = found.entry(id).or_default();
                     places.paths.insert(path);
-                    places.commits.insert(commit);
+                    places.commits.insert(commit, path);
                 }
             }
             let ids: Vec<String> = found.keys().map(|id| id.to_string()).collect();
@@ -2274,7 +2285,7 @@ impl Project {
         let mut vaults = BTreeSet::new();
         let (ids, places) = committed(ROSTER_FILE);
         for (places, bytes) in places.zip(self.histories.blobs(repository, &ids)?) {
-            let Some(roster) = Roster::from_json(&bytes).ok().filter(&wanted) else {
+            let Some(roster) = Committed::from_json(&bytes).filter(&wanted) else {
                 continue;
             };
             // `signed_name` found the folders above the file, so its path has a `/`.
@@ -2289,7 +2300,7 @@ impl Project {
         // only the last of several rosters as `keys.json`, and can commit the two files apart.
         let (ids, places) = committed(CHAIN_FILE);
         let read = self.histories.chain_links(repository, &ids)?;
-        let mut commits: BTreeMap<&String, BTreeSet<&str>> = BTreeMap::new();
+        let mut commits: BTreeMap<&String, BTreeMap<&str, &[u8]>> = BTreeMap::new();
         for (places, chain) in places.zip(&read.chains) {
             for link in chain {
                 commits.entry(link).or_default().extend(&places.commits);
@@ -2411,28 +2422,33 @@ impl Project {
             }
         }
 
-        let authorized: HashSet<String> = current
+        let authorized: HashSet<&str> = current
             .maintainers()
-            .map(|m| m.sign_pubkey.clone())
+            .map(|m| m.sign_pubkey.as_str())
             .collect();
         let all = || committed.iter().flat_map(CommittedRosters::all);
-        let by_digest: HashMap<&str, &Roster> = all()
+        let by_digest: HashMap<&str, &Committed> = all()
             .map(|link| (link.digest.as_str(), &link.roster))
             .collect();
         let mut highest = 0u64;
+        let mut newest = None;
         for link in committed.iter().flat_map(|rosters| &rosters.keys) {
             // One at or below `highest` cannot change the result, so its signature is not
             // checked.
-            if link.roster.roster_version > highest
+            if link.roster.version() > highest
                 && link.roster.is_signed_by_any(&authorized)?
                 && !follows_one_of(&link.digest, &later, &by_digest)
             {
-                highest = link.roster.roster_version;
+                highest = link.roster.version();
+                newest = Some(link);
             }
         }
         // A successor counts as `current` + 1, whatever number a longer chain carries.
-        if highest <= current.roster_version && all().any(|link| line.is_superseded_by(link)) {
-            highest = current.roster_version + 1;
+        if highest <= current.roster_version {
+            newest = all().find(|link| line.is_superseded_by(link));
+            if newest.is_some() {
+                highest = current.roster_version + 1;
+            }
         }
         // Decided before a cut history is reported, as the ceiling is, so a shallow submodule put
         // in place of the project folder cannot hide what the repository around it shows. A pin
@@ -2443,6 +2459,9 @@ impl Project {
             if let Some(head) = head {
                 self.refuse_another_project(&current_project, pinned, repository, head, files)?;
             }
+        }
+        if let Some(link) = newest {
+            line.refuse_a_newer_schema(link)?;
         }
         // Past a shallow history's cut a newer roster can hide, so a ceiling that does not refuse
         // is not enforced. This is decided after every repository is read, so a shallow submodule
@@ -2618,12 +2637,18 @@ impl Project {
     ) -> Result<BTreeSet<String>> {
         let short = short_anchor(&current.anchor);
         let rosters = self.committed_rosters(repository, files, None, |roster| {
-            roster.project_id == current.project_id
+            roster.project_id() == current.project_id
         })?;
         let mut held: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
         for link in rosters.all() {
-            for anchor in link.roster.signed_anchors(&short) {
-                held.entry(anchor).or_default().extend(&link.commits);
+            // The members of a roster of a newer schema are not known, so it shows no anchor.
+            let Committed::Known(roster) = &link.roster else {
+                continue;
+            };
+            for anchor in roster.signed_anchors(&short) {
+                held.entry(anchor)
+                    .or_default()
+                    .extend(link.commits.keys().copied());
             }
         }
         none_before(held, || git::ancestry(repository, from))
@@ -3202,7 +3227,7 @@ impl Project {
 mod tests {
     use super::*;
     use crate::config::generate_project_id;
-    use crate::roster::{Member, Role};
+    use crate::roster::{Kind, Role};
 
     /// A project at `dir`, for the tests that need only its root.
     fn at(dir: &Path) -> Project {
@@ -3530,6 +3555,7 @@ mod tests {
             enc_pubkey: id.enc_pubkey(),
             sign_pubkey: id.sign_pubkey(),
             role,
+            kind: Some(Kind::PERSON),
             added_by: name.into(),
             added_at: "2026-07-03T00:00:00Z".into(),
         }
@@ -6348,7 +6374,7 @@ mod tests {
         project.save_roster("development", &roster).unwrap();
         assert!(matches!(
             project.load_roster("development"),
-            Err(Error::UnsupportedSchema("roster", 2, 1))
+            Err(Error::UnsupportedSchema("roster", 3, 2))
         ));
     }
 

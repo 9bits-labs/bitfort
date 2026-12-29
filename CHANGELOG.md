@@ -4,6 +4,39 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## Unreleased
+
+- **Every member of a team and every CI job must upgrade together, before anyone changes the
+  members.** The format of the roster changed. This version reads a roster of 0.5, and `member add`,
+  `member rm`, `member mark` and `env add` write the new format, which 0.5.1 and older refuse. An
+  older version does not see the new roster in the Git history. Someone who can push can put the last
+  roster of 0.5 back, with a new vault signed by a member removed since then, and that version accepts
+  both. A removed maintainer can also sign a roster of their own from the last one of 0.5, and that
+  version accepts it.
+- **When you upgrade, and before you remove a maintainer, run `bitfort verify --strict` and
+  `bitfort member list` of this version in each environment, and compare the name, the role
+  and the key fingerprint of each member with the ones you expect.** Whoever signed a roster chose the names in it. A maintainer can have committed a roster of the new format that 0.5 did not see. If the team
+  removed them with 0.5 since then, their roster counts as the first one. This version then refuses the
+  team's roster, and accepts theirs if they push it.
+- The roster says what holds the key of each member: `person`, `agent`, `service` or `unknown`. A
+  maintainer signs it. `member list` shows it, and `status`, `verify` and `resolve` show it after the
+  name of the member who signed the vault, as in `signed by bot (agent)`. It limits nothing, and
+  bitfort cannot check it. Members of an existing project are `unknown` until a maintainer marks them.
+- `bitfort member mark <kind> <name>...` says what holds the key of one or more members.
+- An invite says what holds its key, and starts with `bfinvite2:`. It says `person` for a key in the
+  keyring, and `service` for one from `identity new`, a variable or an identity file. `--kind` on
+  `keygen`, `identity new`, `member add` and `init` replaces it. This version also reads the invites
+  of older versions.
+- **A script that reads `member list` must change.** A line that does not go to a terminal is now
+  `fingerprint  role  kind  name`. With `--json`, each member has `kind`, and the roster has
+  `signed_at` and `signed_by`. `status --json` and `verify --json` have `written_by_kind`.
+- The signed part of the roster names the maintainer who signed it, and only the signature of that
+  maintainer verifies. Another maintainer could put their own signature in its place, and every check
+  passed.
+- A signed roster of a later format that this version cannot read counts in the checks of the Git
+  history. An older roster put back over it is refused, and so is a second one that a removed
+  maintainer signed.
+
 ## 0.5.1 - 2026-12-28
 
 - The crates that `bitfort` is built from are updated where a security advisory or a withdrawn

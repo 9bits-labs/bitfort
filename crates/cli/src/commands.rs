@@ -7,6 +7,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
+use clap::ValueEnum;
 use serde_json::json;
 use zeroize::Zeroizing;
 
@@ -20,11 +21,48 @@ use bitfort_core::resolve::Conflict;
 use bitfort_core::vault::{Drift, Provenance, VALUE_SIZE_WARN};
 use bitfort_core::{
     anchors_agree, clock, config, dotenv, is_full_anchor, keystore, scan, search_path, wordlist,
-    Config, DecryptionKey, Identity, Invite, Member, Role, Roster, Vault,
+    Config, DecryptionKey, Identity, Invite, Kind, Member, Role, Roster, Vault,
 };
 
 use crate::secret_prompt;
 use crate::ui::{count, outln, Failure, Level, Ui, WRITE_FAILED};
+
+/// What a user can say holds the key of a member. A roster can hold other kinds ([`Kind`]).
+#[derive(Clone, Copy, ValueEnum)]
+pub enum MemberKind {
+    /// A person holds the key.
+    Person,
+    /// An AI agent holds the key.
+    Agent,
+    /// Another program holds the key: a CI job, a server, a deploy.
+    Service,
+}
+
+impl From<MemberKind> for Kind {
+    fn from(kind: MemberKind) -> Self {
+        match kind {
+            MemberKind::Person => Self::PERSON,
+            MemberKind::Agent => Self::AGENT,
+            MemberKind::Service => Self::SERVICE,
+        }
+    }
+}
+
+/// The kind to sign or propose for the local key: `given`, or what the place of the key says. A
+/// person has a keyring, and a CI job or a container has a variable or a file.
+fn own_kind(given: Option<MemberKind>) -> Kind {
+    match given {
+        Some(kind) => kind.into(),
+        None if keystore::key_is_from_env() => Kind::SERVICE,
+        None => Kind::PERSON,
+    }
+}
+
+/// A member's name to show, with the kind right after it: a name can hold parentheses, so one that
+/// ends in `(person)` must not be the last word on it.
+fn name_and_kind(name: &str, kind: &Kind) -> String {
+    format!("{} ({kind})", bitfort_core::roster::display_name(name))
+}
 
 /// `bitfort init`: a guided setup that creates `.bitfort/`, generates/adopts the
 /// initializer identity, pins the trust anchor, and writes a signed v1 roster + empty
@@ -32,7 +70,13 @@ use crate::ui::{count, outln, Failure, Level, Ui, WRITE_FAILED};
 /// importing an existing `.env`, and putting the project under git; off a terminal it is
 /// fully non-interactive (flag/`$USER` defaults, no prompts, no git) so CI and scripts keep
 /// working. `name` is the `--name` override that skips the name prompt.
-pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool) -> Result<()> {
+pub fn init(
+    ui: &Ui,
+    start: Option<&Path>,
+    name: Option<String>,
+    kind: Option<MemberKind>,
+    agents_md: bool,
+) -> Result<()> {
     let root = match start {
         Some(d) => d.to_path_buf(),
         None => std::env::current_dir().context("cannot determine current directory")?,
@@ -100,6 +144,7 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
 
     let (identity, _) = acquire_identity()?;
     let anchor = identity.anchor();
+    let kind = own_kind(kind);
 
     let config = Config::new(config::generate_project_id()?, &env, anchor.clone());
     let project = bitfort_core::Project::init(&root, &config)?;
@@ -112,6 +157,7 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
             enc_pubkey: identity.enc_pubkey(),
             sign_pubkey: identity.sign_pubkey(),
             role: Role::Maintainer,
+            kind: Some(kind.clone()),
             added_by: name.clone(),
             added_at: clock::now_rfc3339(),
         }],
@@ -166,7 +212,10 @@ pub fn init(ui: &Ui, start: Option<&Path>, name: Option<String>, agents_md: bool
     } else {
         ui.header(&format!("Initialized '{env}' in {}", root.display()))?;
     }
-    ui.status(Level::Ok, "maintainer", &name)?;
+    ui.status(Level::Ok, "maintainer", &name_and_kind(&name, &kind))?;
+    if kind != Kind::PERSON {
+        advise_mark(ui, &project, &env, &name)?;
+    }
     ui.status(Level::Ok, "anchor", &anchor)?;
     show_anchor_words(ui, &anchor)?;
     if committed {
@@ -289,14 +338,20 @@ fn offer_initial_commit(
 
 /// `bitfort keygen`: idempotently ensure a local identity exists and print its public
 /// keys plus a copy/paste invite blob for a maintainer to add (docs/SPEC.md §5.2).
-pub fn keygen(ui: &Ui, name: Option<String>, invite_only: bool) -> Result<()> {
+pub fn keygen(
+    ui: &Ui,
+    name: Option<String>,
+    kind: Option<MemberKind>,
+    invite_only: bool,
+) -> Result<()> {
     let name = resolve_name(name);
     // Refuse here so a rejected name never reaches an invite blob.
     bitfort_core::roster::validate_member_name(&name)?;
     let (identity, created) = acquire_identity()?;
+    let kind = own_kind(kind);
+    let invite = Invite::from_identity(&identity, name, kind.clone()).encode()?;
 
     if invite_only {
-        let invite = Invite::from_identity(&identity, name).encode()?;
         outln!("{invite}")?;
         // To stderr, so a pipe gets the invite and nothing else.
         let sent = format!("{} characters - send them to a maintainer", invite.len());
@@ -314,6 +369,7 @@ pub fn keygen(ui: &Ui, name: Option<String>, invite_only: bool) -> Result<()> {
     // stands for both keys, as `member list` shows them.
     ui.field("fingerprint", &identity.fingerprint())?;
     ui.field("sign key", &identity.sign_pubkey())?;
+    ui.field("kind", kind.as_str())?;
     ui.blank()?;
     ui.status(
         Level::Info,
@@ -321,7 +377,7 @@ pub fn keygen(ui: &Ui, name: Option<String>, invite_only: bool) -> Result<()> {
         "send this to a maintainer to be added:",
     )?;
     // The blob is printed verbatim (no styling) so it stays copy-pasteable.
-    ui.line(&Invite::from_identity(&identity, name).encode()?)?;
+    ui.line(&invite)?;
     ui.blank()?;
     ui.hint("they run:  bitfort member add <invite>")?;
     Ok(())
@@ -341,7 +397,12 @@ pub fn keygen(ui: &Ui, name: Option<String>, invite_only: bool) -> Result<()> {
 ///   scrollback;
 /// - the minted identity is not a member of anything until a maintainer runs `member add`
 ///   with the invite blob printed alongside it.
-pub fn identity_new(ui: &Ui, name: Option<String>, force: bool) -> Result<()> {
+pub fn identity_new(
+    ui: &Ui,
+    name: Option<String>,
+    kind: Option<MemberKind>,
+    force: bool,
+) -> Result<()> {
     // Before anything is generated: the guard is about where the output goes, not what it is.
     if ui.stdout_is_terminal() && !force {
         // `--name` keeps the invite from colliding with the caller's own roster name, which
@@ -362,7 +423,8 @@ pub fn identity_new(ui: &Ui, name: Option<String>, force: bool) -> Result<()> {
     // Deliberately not `keystore::store_identity`: this identity belongs to another machine.
     let identity = Identity::generate()?;
     let (enc, sign) = (identity.enc_secret(), identity.sign_secret());
-    let invite = Invite::from_identity(&identity, name).encode()?;
+    let kind = kind.map_or(Kind::SERVICE, Kind::from);
+    let invite = Invite::from_identity(&identity, name, kind).encode()?;
 
     if ui.json() {
         // Keyed by the variable names, so a caller stores each value under its own name.
@@ -481,7 +543,7 @@ pub fn anchor(ui: &Ui, start: Option<&Path>, share: bool) -> Result<()> {
 }
 
 /// Output shape for `bitfort export`.
-#[derive(Clone, Copy, clap::ValueEnum)]
+#[derive(Clone, Copy, ValueEnum)]
 pub enum ExportFormat {
     /// `KEY=VALUE` dotenv, the inverse of `import`.
     Dotenv,
@@ -548,7 +610,7 @@ pub fn export(
 }
 
 /// Where `bitfort import` reads its file from.
-#[derive(Clone, Copy, clap::ValueEnum)]
+#[derive(Clone, Copy, ValueEnum)]
 pub enum ImportFrom {
     /// A dotenv file, read directly.
     Dotenv,
@@ -1410,7 +1472,7 @@ fn roster_line(ui: &Ui, roster: &Roster) -> String {
 
 /// Who signed a vault and when, for a terminal.
 fn signed_by(p: &Provenance) -> String {
-    let signer = bitfort_core::roster::display_name(&p.signer);
+    let signer = name_and_kind(&p.signer, &p.kind);
     format!("signed by {signer} · {}", to_the_minute(&p.written_at))
 }
 
@@ -1418,13 +1480,7 @@ fn signed_by(p: &Provenance) -> String {
 /// signer of a vault writes the time and nothing checks it, so any other text is shown as a name
 /// is, with no control character.
 fn to_the_minute(time: &str) -> String {
-    let shape = "0000-00-00T00:00:00Z";
-    let is_time = time.len() == shape.len()
-        && time.bytes().zip(shape.bytes()).all(|(c, s)| match s {
-            b'0' => c.is_ascii_digit(),
-            _ => c == s,
-        });
-    if is_time {
+    if clock::is_rfc3339(time) {
         format!("{} {} UTC", &time[..10], &time[11..16])
     } else {
         bitfort_core::roster::display_name(time)
@@ -2057,6 +2113,7 @@ pub fn env_add(ui: &Ui, start: Option<&Path>, name: &str) -> Result<()> {
              it there, then create the environment"
         )
     })?;
+    let kind = anchor_member_kind(&verified, &identity);
     let mut roster = Roster::new_v1(
         config.project_id.clone(),
         name,
@@ -2065,6 +2122,7 @@ pub fn env_add(ui: &Ui, start: Option<&Path>, name: &str) -> Result<()> {
             enc_pubkey: identity.enc_pubkey(),
             sign_pubkey: identity.sign_pubkey(),
             role: Role::Maintainer,
+            kind: Some(kind.clone()),
             added_by: holder_name.clone(),
             added_at: clock::now_rfc3339(),
         }],
@@ -2082,9 +2140,15 @@ pub fn env_add(ui: &Ui, start: Option<&Path>, name: &str) -> Result<()> {
 
     ui.done(
         "created",
-        &format!("environment '{name}' · maintainer {holder_name}"),
-        &format!("Created environment '{name}' with maintainer {holder_name}."),
+        &format!(
+            "environment '{name}' · maintainer {}",
+            name_and_kind(&holder_name, &kind)
+        ),
+        &format!("Created environment '{name}' with maintainer {holder_name}, marked as {kind}."),
     )?;
+    if kind != Kind::PERSON {
+        advise_mark(ui, &project, name, &holder_name)?;
+    }
     if widened {
         report_widened_anchor(ui, &anchor)?;
     }
@@ -2201,6 +2265,7 @@ pub fn member_add(
     invite_blob: &str,
     maintainer: bool,
     name_override: Option<String>,
+    kind: Option<MemberKind>,
 ) -> Result<()> {
     let opened = open(start, env)?;
     let (identity, verified) = authorize_maintainer(&opened, "change membership")?;
@@ -2214,12 +2279,14 @@ pub fn member_add(
                 // With `=`, because a name can start with `-`.
                 format!(" --name={}", word.as_deref().unwrap_or("'<NAME>'"))
             });
+            let kind =
+                kind.map_or_else(String::new, |kind| format!(" --kind {}", Kind::from(kind)));
             return Err(Failure::hinted(
                 "`-` reads the invite from a pipe, and standard input is a terminal",
                 suggested(
                     &opened.project,
                     &opened.env,
-                    &format!("member add -{role}{name} < <FILE>"),
+                    &format!("member add -{role}{name}{kind} < <FILE>"),
                 ),
             ));
         }
@@ -2244,6 +2311,23 @@ pub fn member_add(
         invite.name = name;
     }
     invite.name = invite.name.trim().to_string();
+    // Nothing signs the invite, so its kind is a proposal, as its name is.
+    let kind = match (kind, invite.kind) {
+        (Some(kind), _) => kind.into(),
+        (None, None) => Kind::UNKNOWN,
+        (None, Some(kind))
+            if MemberKind::value_variants()
+                .iter()
+                .any(|k| Kind::from(*k) == kind) =>
+        {
+            kind
+        }
+        (None, Some(kind)) => bail!(
+            "the invite says that its key is held by `{kind}`, and this command signs only \
+             `person`, `agent` or `service`\nSay what holds the key with `--kind`."
+        ),
+    };
+    invite.kind = Some(kind.clone());
     let role = if maintainer {
         Role::Maintainer
     } else {
@@ -2255,13 +2339,16 @@ pub fn member_add(
     let (name, env) = (&invite.name, &opened.env);
     ui.done(
         "added",
-        &format!("{name} to '{env}' as a {role} · roster v{version}"),
-        &format!("Added {name} as {role} to '{env}' (roster v{version})."),
+        &format!(
+            "{} to '{env}' as a {role} · roster v{version}",
+            name_and_kind(name, &kind)
+        ),
+        &format!("Added {name} as {role} to '{env}' (roster v{version}), marked as {kind}."),
     )?;
-    ui.advise(
-        "commit the change and open a pull request, so others see the new roster",
-        "Commit the change and open a PR so reviewers see the signed roster bump.",
-    )
+    if kind == Kind::UNKNOWN {
+        advise_mark(ui, &opened.project, env, name)?;
+    }
+    advise_commit(ui)
 }
 
 /// `bitfort member add --agent <name>`: mint an identity for an AI agent, add it to the target
@@ -2306,7 +2393,7 @@ pub fn member_add_agent(
 
     // Deliberately not `keystore::store_identity`: this identity belongs to the agent.
     let agent = Identity::generate()?;
-    let newcomer = Invite::from_identity(&agent, name);
+    let newcomer = Invite::from_identity(&agent, name, Kind::AGENT);
     let version = admit(&opened, &identity, &verified, &newcomer, Role::Member)?;
 
     // Without `--read-write`, the signing key is dropped here, before anything is printed.
@@ -2316,7 +2403,7 @@ pub fn member_add_agent(
         LocalKey::ReadOnly(agent.into_decryption_key())
     };
     // `--env` always, not [`suggested`]: the key file keeps this line, and the default can change.
-    let revoke = format!("bitfort --env {env} {}", member_rm_command(name, ""));
+    let revoke = format!("bitfort --env {env} {}", member_command("rm", name, ""));
     print_agent_identity(ui, &agent, name, env, version, &revoke).with_context(|| {
         format!(
             "agent '{name}' is now a member of '{env}', but its key was not printed\nremove \
@@ -2435,6 +2522,7 @@ fn admit(
         enc_pubkey: newcomer.enc_pubkey.clone(),
         sign_pubkey: newcomer.sign_pubkey.clone(),
         role,
+        kind: newcomer.kind.clone(),
         added_by: signer_name.clone(),
         added_at: clock::now_rfc3339(),
     });
@@ -2444,17 +2532,100 @@ fn admit(
     Ok(next.roster_version)
 }
 
-/// The `member rm` command for `name`, with `flags`, for a hint. It has to be runnable: a name can
-/// hold spaces and characters that the shell acts on, or start as a flag does. A sanitized name does
-/// not match the roster entry, so for one that the name rule refuses, a placeholder takes its place.
-fn member_rm_command(name: &str, flags: &str) -> String {
+/// The `member` command with the words `verb` for `name`, with `flags`, for a hint. It has to be
+/// runnable: a name can hold spaces and characters that the shell acts on, or start as a flag does.
+/// A sanitized name does not match the roster entry, so for one that the name rule refuses, a
+/// placeholder takes its place.
+fn member_command(verb: &str, name: &str, flags: &str) -> String {
     let word = dotenv::shell_word(name.as_ref())
         .filter(|_| bitfort_core::roster::validate_member_name(name).is_ok());
     match word {
-        Some(word) if name.starts_with('-') => format!("member rm{flags} -- {word}"),
-        Some(word) => format!("member rm {word}{flags}"),
-        None => format!("member rm <name>{flags}"),
+        Some(word) if name.starts_with('-') => format!("member {verb}{flags} -- {word}"),
+        Some(word) => format!("member {verb} {word}{flags}"),
+        None => format!("member {verb} <name>{flags}"),
     }
+}
+
+/// How to correct the kind that a command signed for `name` with nobody saying it.
+fn advise_mark(ui: &Ui, project: &bitfort_core::Project, env: &str, name: &str) -> Result<()> {
+    let mark = suggested(project, env, &member_command("mark <kind>", name, ""));
+    ui.advise(
+        &format!("to say what holds the key:  {mark}"),
+        &format!("If that is not what holds the key, run `{mark}`."),
+    )
+}
+
+/// What is left to do after a change of the members.
+fn advise_commit(ui: &Ui) -> Result<()> {
+    ui.advise(
+        "commit the change and open a pull request, so others see the new roster",
+        "Commit the change and open a PR so reviewers see the signed roster bump.",
+    )
+}
+
+/// The error of a command that names a member the roster does not hold.
+fn no_member(current: &Roster, name: &str, env: &str) -> anyhow::Error {
+    let shown = bitfort_core::roster::display_name(name);
+    let names = current
+        .members
+        .iter()
+        .map(|m| m.name.as_str())
+        .filter(|n| bitfort_core::roster::validate_member_name(n).is_ok());
+    not_found(format!("no member named '{shown}' in '{env}'"), name, names)
+}
+
+/// `bitfort member mark <kind> <name>...`: a maintainer says what holds the key of each member
+/// named, in one new roster version, and the vault is re-encrypted as for each roster change
+/// (docs/SPEC.md §5.4). Write path.
+pub fn member_mark(
+    ui: &Ui,
+    start: Option<&Path>,
+    env: Option<&str>,
+    kind: MemberKind,
+    names: &[String],
+) -> Result<()> {
+    let opened = open(start, env)?;
+    let (project, env) = (&opened.project, opened.env.as_str());
+    let (identity, verified) = authorize_maintainer(&opened, "change membership")?;
+    let current = &verified.roster;
+    let kind = Kind::from(kind);
+
+    if let Some(name) = names
+        .iter()
+        .find(|name| !current.members.iter().any(|m| m.name == **name))
+    {
+        return Err(no_member(current, name, env));
+    }
+    // Before the kinds are compared: an interrupted change can leave a roster that has them
+    // already, beside a vault that no command reads.
+    let vault = open_vault(project, env, &identity, &verified, Use::Rewrite)?;
+
+    let signer_name = bitfort_core::roster::display_name(&acting_member_name(current, &identity));
+    let mut next = current.amend()?;
+    let mut marked = Vec::new();
+    for member in &mut next.members {
+        if names.contains(&member.name) && member.kind() != kind {
+            member.kind = Some(kind.clone());
+            marked.push(bitfort_core::roster::display_name(&member.name));
+        }
+    }
+    if marked.is_empty() {
+        return ui.done(
+            "unchanged",
+            &format!("marked as {kind} in '{env}' already"),
+            &format!("Nothing to change: marked as {kind} in '{env}' already."),
+        );
+    }
+    next.sign(&identity, &signer_name)?;
+    project.commit_amendment(env, &verified, &next, &vault, &identity)?;
+
+    let (marked, version) = (marked.join(", "), next.roster_version);
+    ui.done(
+        "marked",
+        &format!("{marked} as {kind} in '{env}' · roster v{version}"),
+        &format!("Marked {marked} as {kind} in '{env}' (roster v{version})."),
+    )?;
+    advise_commit(ui)
 }
 
 /// `bitfort member rm <name>`: a maintainer removes a member, bumps + re-signs the
@@ -2480,14 +2651,7 @@ pub fn member_rm(
         .members
         .iter()
         .find(|m| m.name == name)
-        .ok_or_else(|| {
-            let names = current
-                .members
-                .iter()
-                .map(|m| m.name.as_str())
-                .filter(|n| bitfort_core::roster::validate_member_name(n).is_ok());
-            not_found(format!("no member named '{shown}' in '{env}'"), name, names)
-        })?;
+        .ok_or_else(|| no_member(current, name, env))?;
     // Refuse to strip the last maintainer: a roster with none can never authorize a
     // successor and permanently bricks the chain (docs/SPEC.md §5.4). `verify` enforces
     // this too, but failing here gives a clearer message before any write.
@@ -2511,7 +2675,7 @@ pub fn member_rm(
         );
     }
 
-    let try_cmd = hint(&member_rm_command(name, " --yes"));
+    let try_cmd = hint(&member_command("rm", name, " --yes"));
     if !ui.confirm(
         &format!("Remove member '{shown}' from '{env}' and re-encrypt without their key?"),
         yes,
@@ -2552,13 +2716,15 @@ pub fn member_rm(
 /// `bitfort member list`: show the target env's verified roster (read path). Terminal: a
 /// table with roles colored (maintainer bold, member dim), the local identity marked
 /// `(you)`, and the roster version in the title. Piped: the stable
-/// `{fingerprint}  {role}  {name}` line per member.
+/// `{fingerprint}  {role}  {kind}  {name}` line per member. The name is last because it can hold
+/// spaces.
 ///
 /// An unverified roster is refused, not printed with a warning: editing `keys.json` needs
 /// no key, so printing it would show a row nobody signed under exit 0.
 pub fn member_list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     const NAME_W: usize = 18;
     const ROLE_W: usize = 12;
+    const KIND_W: usize = 8;
 
     let opened = open(start, env)?;
     let env = opened.env.as_str();
@@ -2585,6 +2751,7 @@ pub fn member_list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<(
                 json!({
                     "name": m.name,
                     "role": format!("{:?}", m.role).to_lowercase(),
+                    "kind": m.kind(),
                     "fingerprint": m.fingerprint(),
                     "you": me.as_ref().is_some_and(|k| *k == m.enc_pubkey),
                 })
@@ -2592,6 +2759,8 @@ pub fn member_list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<(
             .collect();
         let mut obj = json!({ "environment": env, "members": members });
         merge_roster_json(&mut obj, Ok(&verified));
+        obj["signed_at"] = json!(roster.signed_at);
+        obj["signed_by"] = json!(verified.signer().map(|m| &m.name));
         ui.emit_json(&obj)?;
         return Ok(());
     }
@@ -2603,9 +2772,10 @@ pub fn member_list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<(
             // terminal. anstream is no help here: it strips escapes off a TTY but never a
             // newline, and `CLICOLOR_FORCE` restores pass-through into a pipe.
             ui.line(&format!(
-                "{}  {:<10}  {}",
+                "{}  {:<10}  {:<7}  {}",
                 m.fingerprint(),
                 format!("{:?}", m.role).to_lowercase(),
+                m.kind(),
                 bitfort_core::roster::display_name(&m.name)
             ))?;
         }
@@ -2621,11 +2791,13 @@ pub fn member_list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<(
     ))?;
     ui.blank()?;
     ui.line(&ui.dim(&format!(
-        "  {:<nw$} {:<rw$} KEY FINGERPRINT",
+        "  {:<nw$} {:<rw$} {:<kw$} KEY FINGERPRINT",
         "NAME",
         "ROLE",
+        "KIND",
         nw = NAME_W,
-        rw = ROLE_W
+        rw = ROLE_W,
+        kw = KIND_W
     )))?;
 
     let me = find_me();
@@ -2651,9 +2823,10 @@ pub fn member_list(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<(
         };
         let fp = ui.dim(&m.fingerprint());
         ui.line(&format!(
-            "  {name}{} {role}{} {fp}",
+            "  {name}{} {role}{} {:<KIND_W$} {fp}",
             pad(&name_plain, NAME_W),
-            pad(&role_str, ROLE_W)
+            pad(&role_str, ROLE_W),
+            m.kind()
         ))?;
     }
     Ok(())
@@ -3623,7 +3796,7 @@ impl VaultState {
                 if let Some(p) = vault.provenance() {
                     msg.push_str(&format!(
                         " · signed by {} for roster v{} on {}",
-                        bitfort_core::roster::display_name(&p.signer),
+                        name_and_kind(&p.signer, &p.kind),
                         p.roster_version,
                         bitfort_core::roster::display_name(&p.written_at)
                     ));
@@ -3794,6 +3967,7 @@ impl VaultState {
                     "unlocked": true,
                     "secrets": vault.vars().len(),
                     "written_by": provenance.map(|p| &p.signer),
+                    "written_by_kind": provenance.map(|p| &p.kind),
                     "written_at": provenance.map(|p| &p.written_at),
                     "roster_version": provenance.map(|p| p.roster_version),
                 })
@@ -4819,6 +4993,24 @@ fn anchor_member_name(verified: &[Verified], identity: &Identity) -> Option<Stri
         .map(|m| m.name.clone())
 }
 
+/// The kind of the anchor holder in the first of the verified `rosters` that marks them as
+/// something else than a person, so that they do not become one in a new environment. Else a
+/// person where one of them says so.
+fn anchor_member_kind(verified: &[Verified], identity: &Identity) -> Kind {
+    let sign_pubkey = identity.sign_pubkey();
+    verified
+        .iter()
+        .filter_map(|v| v.roster.member_by_sign_pubkey(&sign_pubkey))
+        .map(Member::kind)
+        // The first of the ones with the lowest number.
+        .min_by_key(|kind| match kind.as_str() {
+            "unknown" => 2,
+            "person" => 1,
+            _ => 0,
+        })
+        .unwrap_or(Kind::UNKNOWN)
+}
+
 fn resolve_name(explicit: Option<String>) -> String {
     // Filter each source as it is tried. Filtering only the final Option let a set-but-empty
     // `USER` win the `or_else` chain and then fall straight through to "owner", never
@@ -5047,7 +5239,7 @@ mod tests {
             ("-dash", "member rm --yes -- -dash"),
             ("a\u{1b}[2K", "member rm <name> --yes"),
         ] {
-            assert_eq!(member_rm_command(name, " --yes"), command);
+            assert_eq!(member_command("rm", name, " --yes"), command);
         }
     }
 

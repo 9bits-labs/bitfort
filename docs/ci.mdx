@@ -53,11 +53,13 @@ member, not as a maintainer, so its signing key cannot sign a roster change.
    `keygen` is not the command for this. It is idempotent, so on a machine that already holds
    an identity it reuses that one, and it never shows a secret.
 
-2. A maintainer adds it, using the `bfinvite1:` blob from that file, then commits:
+2. A maintainer adds it, using the `bfinvite2:` blob from that file, then commits:
 
    ```bash
-   bitfort member add bfinvite1:... --name ci
+   bitfort member add bfinvite2:... --name ci
    ```
+
+   The roster marks this member as a `service`, and `bitfort member list` shows it.
 
 3. Copy `BITFORT_IDENTITY` out of `~/ci.key` into the CI platform's secret store. Copy
    `BITFORT_SIGN_IDENTITY` too only if a job must change secrets. Then delete `~/ci.key`.
@@ -139,6 +141,69 @@ checksum comes from the same release as the archive.
 > `actions/checkout` defaults to `fetch-depth: 1`. In a shallow clone the roster still verifies
 > from `chain.json`, but BitFort cannot see the full history, so it cannot rule out an older
 > roster or an older vault. BitFort reports that, and `verify --strict` fails.
+
+## Upgrade from 0.5 to 0.6
+
+Every member of the team and every CI job must move to 0.6.0 together, before anyone changes the
+members. The format of the roster, `keys.json`, changed. It now says what holds the key of each
+member, who signed the roster, and when:
+
+- 0.6.0 reads a roster of 0.5, so the project keeps working after the upgrade.
+- `member add`, `member rm`, `member mark` and `env add` write the new format.
+- 0.5.1 and older cannot read it. A job that still installs 0.5 then fails with
+  `unsupported roster schema v2`.
+- 0.5.1 and older cannot read an invite of 0.6.0, which starts with `bfinvite2:`. 0.6.0 reads the
+  invites of both.
+
+> [!WARNING]
+> Do not leave a machine or a job on 0.5. It fails on the new roster, but it does not see that roster
+> in the Git history. Someone who can push can put the last roster of 0.5 back, with a new vault that
+> a member you removed since then signed. That job accepts both, and gives out the values in that
+> vault. A maintainer you removed can also sign a roster of their own from the last one of 0.5, and
+> that job accepts it. `verify --strict` of 0.5 passes all of these.
+
+Do the upgrade in this order:
+
+1. Install 0.6.0 on every machine, and set `TAG` to that version in every workflow.
+2. In a full clone, run `bitfort --env <env> verify --strict` with 0.6.0 for every environment.
+   `bitfort env list` shows them. If it fails, find out why before you change a member. If it says that
+   another roster came first, and your team did not make the commit it names, `git revert` does not
+   help. Follow
+   [Two rosters have the same version](/docs/troubleshooting#two-rosters-have-the-same-version).
+
+   Then run `bitfort --env <env> member list` for every environment. Compare the name, the role and
+   the key fingerprint of each member with the ones your team expects. The names alone are not enough,
+   because whoever signed the roster chose them. A person reads their own fingerprint with
+   `bitfort keygen`.
+
+   For a CI job or an agent, take the fingerprint from a list that 0.5 printed before the upgrade. If
+   you kept both of its keys, `bitfort keygen` with them prints it too. Do not take it from the list
+   that you check: the entry with `"you": true` can hold the signing key of someone else. If you have
+   neither, remove that member after the upgrade and add it again with a new key. That does not change
+   the values, so also check the values of that environment.
+
+   This finds a case that `verify --strict` passes: someone committed a roster of the new format while
+   they were a maintainer, your team removed them with 0.5, which does not see that roster, and they
+   then pushed their own files over yours. If a fingerprint is wrong, find the commit that replaced your
+   files and take it out with `git revert`. `verify --strict` then names the commit of the early roster,
+   and the section above says how to take that one out.
+3. Say what holds each key, in each environment. Until you do, every member of an old roster shows as
+   `unknown`:
+
+   ```bash
+   bitfort member list
+   bitfort member mark person ada bob
+   bitfort member mark service ci
+   bitfort member mark agent copilot
+   ```
+
+4. Commit `.bitfort`.
+
+Step 3 can wait. The first `member add` or `member rm` writes the new format too, and the members you
+did not mark stay `unknown`. Do step 3 on one branch only, and merge it before anyone else changes
+the members.
+
+A project on 0.4 or older first follows the sections below, with 0.6.0 in place of 0.5.0.
 
 ## Upgrade from 0.4 to 0.5
 

@@ -16,7 +16,8 @@ source: crates/cli/tests/snapshots.rs
     "secrets": 2,
     "unlocked": true,
     "written_at": "[time]",
-    "written_by": "ada"
+    "written_by": "ada",
+    "written_by_kind": "service"
   },
   "verified": true
 }

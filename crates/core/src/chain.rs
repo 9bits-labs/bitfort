@@ -50,10 +50,12 @@ impl Chain {
     }
 
     /// Parse a chain from its JSON bytes, rejecting a `schema_version` newer than this build
-    /// understands. The single deserialization chokepoint for `chain.json`, mirroring
-    /// [`Roster::from_json`].
+    /// understands, of the chain and of each roster in it. The single deserialization chokepoint
+    /// for `chain.json`, mirroring [`Roster::from_json`].
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
-        crate::error::from_json("chain", bytes, SCHEMA_VERSION)
+        let chain: Self = crate::error::from_json("chain", bytes, SCHEMA_VERSION)?;
+        chain.rosters.iter().try_for_each(Roster::check_shape)?;
+        Ok(chain)
     }
 
     /// The highest version the chain holds, or 0 when it is empty.
@@ -174,7 +176,7 @@ impl Chain {
 mod tests {
     use super::*;
     use crate::identity::Identity;
-    use crate::roster::{Member, Role};
+    use crate::roster::{Kind, Member, Role};
 
     fn member(id: &Identity, name: &str, role: Role) -> Member {
         Member {
@@ -182,6 +184,7 @@ mod tests {
             enc_pubkey: id.enc_pubkey(),
             sign_pubkey: id.sign_pubkey(),
             role,
+            kind: Some(Kind::PERSON),
             added_by: "test".to_string(),
             added_at: "2026-07-03T00:00:00Z".to_string(),
         }

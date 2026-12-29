@@ -27,7 +27,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::chain::Chain;
 use crate::error::{Error, Result};
 use crate::identity::{DecryptionKey, Identity};
-use crate::roster::{display_name, Roster, Signature};
+use crate::roster::{display_name, Kind, Roster, Signature};
 
 /// Current on-disk payload schema. A payload of version 1, which bitfort wrote before 0.4.0, holds
 /// no `roster_digest`; it is still read, under the rule of docs/SPEC.md §4.6.
@@ -76,6 +76,8 @@ pub fn is_process_control_key(key: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Provenance {
     pub signer: String,
+    /// What holds that key, from the same roster.
+    pub kind: Kind,
     pub sign_pubkey: String,
     pub roster_version: u64,
     pub written_at: String,
@@ -762,6 +764,7 @@ impl Vault {
             written_after: document.written_at.to_string(),
             provenance: Some(Provenance {
                 signer: member.name.clone(),
+                kind: member.kind(),
                 sign_pubkey: document.signature.sign_pubkey,
                 roster_version: document.roster_version,
                 written_at: document.written_at.into_owned(),
@@ -801,7 +804,7 @@ impl Vault {
 mod format_vectors {
     use super::*;
     use crate::identity::Identity;
-    use crate::roster::{Member, Role, Roster};
+    use crate::roster::{Kind, Member, Role, Roster};
 
     /// Throwaway keys, minted once for this suite and used nowhere else. The encryption keys
     /// come from Go `age-keygen` 1.4.0, and `A_PUB` and `B_PUB` are the public keys it printed,
@@ -874,31 +877,56 @@ mod format_vectors {
         )
     }
 
-    fn member(id: &Identity, name: &str, role: Role, added_by: &str) -> Member {
+    fn member(id: &Identity, name: &str, role: Role, kind: Option<Kind>) -> Member {
         Member {
             name: name.into(),
             enc_pubkey: id.enc_pubkey(),
             sign_pubkey: id.sign_pubkey(),
             role,
-            added_by: added_by.into(),
+            kind,
+            added_by: "ada".into(),
             added_at: WRITTEN_AT.into(),
         }
     }
 
-    /// Roster v1, signed by A; then v2 adding B, signed by A.
+    /// `roster` signed by A, with the time pinned in schema 2, which signs one.
+    fn signed_by_a(mut roster: Roster) -> Roster {
+        let (a, _) = identities();
+        if roster.schema_version > 1 {
+            roster.signed_at = Some(WRITTEN_AT.into());
+            roster.signed_by = Some(a.sign_pubkey());
+        }
+        let bytes = roster.signing_bytes().unwrap();
+        roster.signatures = vec![Signature::create(&a, "ada", &bytes)];
+        roster
+    }
+
+    /// Rosters of schema 1, which is read and no longer written: v1, and v2 adding B.
     fn rosters() -> (Roster, Roster) {
         let (a, b) = identities();
-        let mut v1 = Roster::new_v1(
-            PROJECT_ID,
-            ENV,
-            vec![member(&a, "ada", Role::Maintainer, "ada")],
-        );
-        v1.sign(&a, "ada").unwrap();
-
-        let mut v2 = v1.amend().unwrap();
-        v2.members.push(member(&b, "bob", Role::Member, "ada"));
-        v2.sign(&a, "ada").unwrap();
+        let ada = member(&a, "ada", Role::Maintainer, None);
+        let v1 = signed_by_a(Roster {
+            schema_version: 1,
+            ..Roster::new_v1(PROJECT_ID, ENV, vec![ada.clone()])
+        });
+        let v2 = signed_by_a(Roster {
+            roster_version: 2,
+            prev_digest: Some(v1.digest().unwrap()),
+            members: vec![ada, member(&b, "bob", Role::Member, None)],
+            ..v1.clone()
+        });
         (v1, v2)
+    }
+
+    /// Rosters of schema 2: a v1, and the v2 that adds B to the v1 of schema 1.
+    fn rosters_of_schema_2() -> (Roster, Roster) {
+        let (a, b) = identities();
+        let ada = member(&a, "ada", Role::Maintainer, Some(Kind::PERSON));
+        let v1 = signed_by_a(Roster::new_v1(PROJECT_ID, ENV, vec![ada]));
+        let mut v2 = rosters().0.amend().unwrap();
+        v2.members
+            .push(member(&b, "bob", Role::Member, Some(Kind::AGENT)));
+        (v1, signed_by_a(v2))
     }
 
     /// The vault payload as `encrypt` builds it, with the clock pinned so the bytes are
@@ -1037,6 +1065,54 @@ mod format_vectors {
         );
     }
 
+    /// Schema 2 adds `signed_at`, `signed_by` and the `kind` of each member. A roster that follows
+    /// one of schema 1 pins the digest that one always had, and its members become `unknown`.
+    #[test]
+    fn roster_signing_bytes_of_schema_2_are_pinned() {
+        let (v1, v2) = rosters_of_schema_2();
+
+        let expected = concat!(
+            "bitfort-roster-v1\n",
+            r#"{"env":"development","members":[{"added_at":"2026-01-02T03:04:05Z","#,
+            r#""added_by":"ada","enc_pubkey":"<A enc_pubkey>","kind":"person","#,
+            r#""name":"ada","role":"maintainer","#,
+            r#""sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="}],"#,
+            r#""prev_digest":null,"project_id":"00112233445566778899aabbccddeeff","#,
+            r#""roster_version":1,"schema_version":2,"signed_at":"2026-01-02T03:04:05Z","#,
+            r#""signed_by":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="}"#,
+        );
+        assert_eq!(named(&v1.signing_bytes().unwrap()), expected);
+        assert_eq!(v1.signing_bytes().unwrap().len(), 2404);
+        assert_eq!(
+            v1.digest().unwrap(),
+            "372cdaa1cfa07ecec813adda8d09f6a83e9f768067753cc912da17566b73f0b4"
+        );
+        assert_eq!(v1.signatures[0].signature, "QTKfx59kqzPKXsZIvdJKfuJYdRZRRCoRBfHYB8NjKw7VoUI94paLFS6h5aNywNld1Qo44e8a+KtU62hrlqbrBA==");
+
+        let expected = concat!(
+            "bitfort-roster-v1\n",
+            r#"{"env":"development","members":[{"added_at":"2026-01-02T03:04:05Z","#,
+            r#""added_by":"ada","enc_pubkey":"<A enc_pubkey>","kind":"unknown","#,
+            r#""name":"ada","role":"maintainer","#,
+            r#""sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="},"#,
+            r#"{"added_at":"2026-01-02T03:04:05Z","added_by":"ada","#,
+            r#""enc_pubkey":"<B enc_pubkey>","kind":"agent","#,
+            r#""name":"bob","role":"member","#,
+            r#""sign_pubkey":"ed25519:XrfzFm7LaChQRjaOEPk1d8zCmIhrhPMA01oq6oK6uTw="}],"#,
+            r#""prev_digest":"942b87eff581d52e535fb418af569d04b5a8226d805a72ab22b4b0669c87a674","#,
+            r#""project_id":"00112233445566778899aabbccddeeff","#,
+            r#""roster_version":2,"schema_version":2,"signed_at":"2026-01-02T03:04:05Z","#,
+            r#""signed_by":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="}"#,
+        );
+        assert_eq!(named(&v2.signing_bytes().unwrap()), expected);
+        assert_eq!(v2.signing_bytes().unwrap().len(), 4608);
+        assert_eq!(
+            v2.digest().unwrap(),
+            "45aa492e2b87f35a5c986f22ea9db0724354233bf0a65b721b2048a3171c795b"
+        );
+        assert_eq!(v2.signatures[0].signature, "kgB35LRKaf3rupvpUTh5Ap57XKmXKWGoI5QpA7PlGDx71tTBCC1gJjATJQ0k86yKPfyjoy0wN1P0q8lTz61aDQ==");
+    }
+
     /// The vault payload's signing bytes carry their own domain tag, so a roster signature
     /// can never verify over a vault payload. `signature` is outside the signed view, which
     /// is what lets the document be signed from exactly the fields that get written.
@@ -1082,7 +1158,7 @@ mod format_vectors {
     }
 
     /// The invite blob a new member hands a maintainer: the prefix, then standard base64 of
-    /// the three public fields in this order. It is the one payload that travels outside the
+    /// the four public fields in this order. It is the one payload that travels outside the
     /// repository, so a second implementation has to encode it identically. The blob is too
     /// long to print in `docs/FORMAT.md`, which gives its JSON and this SHA-256 instead.
     #[test]
@@ -1091,24 +1167,25 @@ mod format_vectors {
         use sha2::{Digest, Sha256};
 
         let (a, _) = identities();
-        let blob = crate::invite::Invite::from_identity(&a, "ada")
+        let blob = crate::invite::Invite::from_identity(&a, "ada", Kind::PERSON)
             .encode()
             .unwrap();
 
         let json = crate::identity::B64
-            .decode(blob.strip_prefix("bfinvite1:").unwrap())
+            .decode(blob.strip_prefix("bfinvite2:").unwrap())
             .unwrap();
         assert_eq!(
             named(&json),
             concat!(
                 r#"{"name":"ada","enc_pubkey":"<A enc_pubkey>","#,
-                r#""sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="}"#,
+                r#""sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI=","#,
+                r#""kind":"person"}"#,
             )
         );
-        assert_eq!(blob.len(), 2754);
+        assert_eq!(blob.len(), 2778);
         assert_eq!(
             hex::encode(Sha256::digest(&blob)),
-            "b6ea8fb79dfe320c75f1d2acc2b589f85be92417f30a5bccd90aa849baf6fc2d"
+            "26b1c2c74bbaf263b7c9dedab4abc2e62c588572f19d000cbab277c446f128fe"
         );
         // And it round-trips, so the vector pins a blob a reader accepts.
         let back = crate::invite::Invite::decode(&blob).unwrap();
@@ -1199,7 +1276,19 @@ mod format_vectors {
         println!("\nroster v2 signing bytes ({} bytes):", v2_bytes.len());
         println!("{}", named(&v2_bytes));
 
-        let invite = crate::invite::Invite::from_identity(&a, "ada");
+        for roster in <[Roster; 2]>::from(rosters_of_schema_2()) {
+            let bytes = roster.signing_bytes().unwrap();
+            println!(
+                "\nschema 2 roster v{} signing bytes ({} bytes):\n{}",
+                roster.roster_version,
+                bytes.len(),
+                named(&bytes)
+            );
+            println!("digest    = {}", roster.digest().unwrap());
+            println!("signature = {}", roster.signatures[0].signature);
+        }
+
+        let invite = crate::invite::Invite::from_identity(&a, "ada", Kind::PERSON);
         let blob = invite.encode().unwrap();
         println!(
             "\ninvite JSON for A:\n{}",
@@ -1361,7 +1450,9 @@ mod format_vectors {
             env in text(),
             roster_version in proptest::arbitrary::any::<u64>(),
             prev_digest in proptest::option::of(text()),
+            schema_version in 1..=2u32,
         ) {
+            let signed_by = identities().0.sign_pubkey();
             let members = members
                 .into_iter()
                 .map(|(name, enc_pubkey, sign_pubkey, maintainer, added_by, added_at)| Member {
@@ -1369,41 +1460,51 @@ mod format_vectors {
                     enc_pubkey,
                     sign_pubkey,
                     role: if maintainer { Role::Maintainer } else { Role::Member },
+                    kind: (schema_version > 1).then_some(Kind::AGENT),
                     added_by,
                     added_at,
                 })
                 .collect();
             let roster = Roster {
+                schema_version,
                 roster_version,
                 prev_digest,
+                signed_at: (schema_version > 1).then(|| WRITTEN_AT.to_string()),
+                signed_by: (schema_version > 1).then(|| signed_by.clone()),
                 ..Roster::new_v1(project_id, env, members)
             };
             let members: Vec<serde_json::Value> = roster
                 .members
                 .iter()
                 .map(|m| {
-                    serde_json::json!({
+                    let mut member = serde_json::json!({
                         "name": m.name,
                         "enc_pubkey": m.enc_pubkey,
                         "sign_pubkey": m.sign_pubkey,
                         "role": if m.role == Role::Maintainer { "maintainer" } else { "member" },
                         "added_by": m.added_by,
                         "added_at": m.added_at,
-                    })
+                    });
+                    if schema_version > 1 {
+                        member["kind"] = "agent".into();
+                    }
+                    member
                 })
                 .collect();
+            let mut view = serde_json::json!({
+                "schema_version": schema_version,
+                "project_id": roster.project_id,
+                "env": roster.env,
+                "roster_version": roster.roster_version,
+                "prev_digest": roster.prev_digest,
+                "members": members,
+            });
+            if schema_version > 1 {
+                view["signed_at"] = WRITTEN_AT.into();
+                view["signed_by"] = signed_by.into();
+            }
             let mut want = String::from("bitfort-roster-v1\n");
-            rfc8785(
-                &serde_json::json!({
-                    "schema_version": 1,
-                    "project_id": roster.project_id,
-                    "env": roster.env,
-                    "roster_version": roster.roster_version,
-                    "prev_digest": roster.prev_digest,
-                    "members": members,
-                }),
-                &mut want,
-            );
+            rfc8785(&view, &mut want);
             proptest::prop_assert_eq!(String::from_utf8(roster.signing_bytes().unwrap()).unwrap(), want);
         }
     }
@@ -1412,7 +1513,7 @@ mod format_vectors {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::roster::{Member, Role};
+    use crate::roster::{Kind, Member, Role};
     use age_core::format::{FileKey, Stanza};
     use std::collections::HashSet;
 
@@ -1482,18 +1583,21 @@ mod tests {
             enc_pubkey: id.enc_pubkey(),
             sign_pubkey: id.sign_pubkey(),
             role: Role::Maintainer,
+            kind: Some(Kind::PERSON),
             added_by: "test".to_string(),
             added_at: "2026-07-03T00:00:00Z".to_string(),
         }
     }
 
-    /// A roster for `proj-1`/`development` holding every given identity.
+    /// A roster for `proj-1`/`development` holding every given identity, signed by the first.
     fn roster(members: &[(&Identity, &str)]) -> Roster {
-        Roster::new_v1(
+        let mut roster = Roster::new_v1(
             "proj-1",
             "development",
             members.iter().map(|(id, name)| member(id, name)).collect(),
-        )
+        );
+        roster.sign(members[0].0, members[0].1).unwrap();
+        roster
     }
 
     /// [`Vault::decrypt`] against `current` with an empty chain: the shape of a project still
@@ -1515,7 +1619,7 @@ mod tests {
     #[test]
     fn a_payload_encrypted_again_keeps_its_payload_id() {
         let alice = Identity::generate().unwrap();
-        let roster = Roster::new_v1("proj-1", "development", vec![member(&alice, "alice")]);
+        let roster = roster(&[(&alice, "alice")]);
         let mut vault = Vault::new("development");
         vault.set("A", "one").unwrap();
         let armored = vault.encrypt(&roster, &alice).unwrap();
@@ -1549,7 +1653,7 @@ mod tests {
     #[test]
     fn a_vault_is_dated_after_each_one_it_was_made_from() {
         let alice = Identity::generate().unwrap();
-        let roster = Roster::new_v1("proj-1", "development", vec![member(&alice, "alice")]);
+        let roster = roster(&[(&alice, "alice")]);
         let write = |vault: &Vault| {
             let armored = vault.encrypt(&roster, &alice).unwrap();
             open(&armored, &alice, &roster, "development").unwrap()

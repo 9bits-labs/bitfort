@@ -24,12 +24,11 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::chain::Chain;
+use crate::committed::{rosters_of_chain, Committed};
 use crate::config::ProjectKey;
 use crate::error::{Error, Result};
 use crate::git::{self, Held, Revision, Written};
 use crate::identity::{DecryptionKey, B64};
-use crate::roster::Roster;
 use crate::vault::{NamedRoster, VaultFile};
 
 /// Changed when nothing that an earlier build kept can be read as this one's. A change to the rule
@@ -56,14 +55,16 @@ struct Saved {
     /// The content of each roster or config blob read so far, base64, by blob id. An id names its
     /// content, so the kept bytes are the blob.
     blobs: BTreeMap<String, String>,
-    /// The rosters of each chain blob read so far, by blob id, each as its key in `links`. Every
+    /// The rosters of each chain blob read so far, by blob id, each as its key in `chained`. Every
     /// chain repeats the rosters of the ones before it, so all of them as blobs would grow with
-    /// the square of the number of membership changes.
+    /// the square of the number of membership changes. Not `chains`, which held none for a chain
+    /// with a roster that builds up to 0.5 could not read.
     #[serde(default)]
-    chains: BTreeMap<String, Vec<String>>,
-    /// Each roster that `chains` names, by the SHA-256 of its JSON, signatures included.
+    chain_rosters: BTreeMap<String, Vec<String>>,
+    /// The JSON of each roster that `chain_rosters` names, by its SHA-256. The text and not what
+    /// this build makes of it, so that a later build reads a roster of a schema new to this one.
     #[serde(default)]
-    links: BTreeMap<String, Roster>,
+    chained: BTreeMap<String, String>,
     /// The history of each vault read so far, at the paths it was last read at. Not `vaults`,
     /// which kept one path each up to 0.2.1, nor `vault_listings`, which kept no
     /// [`Vault::files`] up to 0.2.3: a build reads only the listings it wrote. For the same
@@ -86,8 +87,8 @@ impl Saved {
             grafts: grafts.to_string(),
             signed_walk: None,
             blobs: BTreeMap::new(),
-            chains: BTreeMap::new(),
-            links: BTreeMap::new(),
+            chain_rosters: BTreeMap::new(),
+            chained: BTreeMap::new(),
             vault_histories: Vec::new(),
             began_as: Vec::new(),
         }
@@ -190,7 +191,7 @@ impl VaultListing {
 pub(crate) struct ChainLinks {
     /// For each chain asked about, the key in `rosters` of each roster it holds.
     pub chains: Vec<Vec<String>>,
-    pub rosters: BTreeMap<String, Roster>,
+    pub rosters: BTreeMap<String, Committed>,
 }
 
 /// A revision as it is kept: commit, parents, and what it holds at each path, a version in hex.
@@ -337,13 +338,13 @@ impl Histories {
                 .iter()
                 .flat_map(|signed| signed.written.iter().map(|(_, _, id)| id))
                 .collect();
-            let chains = &mut kept.saved.chains;
+            let chains = &mut kept.saved.chain_rosters;
             chains.retain(|id, _| named.contains(id));
             // Up to 0.3.1 the chains were kept here too.
             let blobs = &mut kept.saved.blobs;
             blobs.retain(|id, _| named.contains(id) && !chains.contains_key(id));
-            let linked: BTreeSet<&String> = kept.saved.chains.values().flatten().collect();
-            kept.saved.links.retain(|key, _| linked.contains(key));
+            let linked: BTreeSet<&String> = kept.saved.chain_rosters.values().flatten().collect();
+            kept.saved.chained.retain(|key, _| linked.contains(key));
             if let Some(store) = kept.store.as_ref().filter(|store| store.inputs_unchanged()) {
                 store.save(&kept.saved);
             }
@@ -424,49 +425,57 @@ impl Histories {
             .collect()
     }
 
-    /// The rosters that each chain in `ids`, blob ids, holds. A blob that is no chain holds none,
-    /// and is read again each time: a later build may read it as one.
+    /// The rosters that each chain in `ids`, blob ids, holds, less each one that
+    /// [`Committed::from_json`] does not read. A blob that is no chain holds none, and is read again
+    /// each time.
     pub(crate) fn chain_links(&self, repo_dir: &Path, ids: &[String]) -> Result<ChainLinks> {
         let missing: Vec<String> = self.with(repo_dir, |kept| {
-            let read = &kept.saved.chains;
+            let read = &kept.saved.chain_rosters;
             ids.iter()
                 .filter(|id| !read.contains_key(*id))
                 .cloned()
                 .collect()
         });
         if !missing.is_empty() {
-            let mut read = Vec::new();
+            let (mut read, mut chained) = (Vec::new(), BTreeMap::new());
+            // Each chain repeats the rosters of the one before it, so only one copy is held.
             git::each_file(repo_dir, &missing, |id, blob| {
-                if let Ok(chain) = Chain::from_json(&blob) {
-                    read.push((id, chain.rosters));
-                }
-            })?;
-            self.with(repo_dir, |kept| -> Result<()> {
-                for (id, rosters) in read {
+                if let Some(rosters) = rosters_of_chain(&blob) {
                     let mut keys = Vec::with_capacity(rosters.len());
-                    for roster in rosters {
-                        let json = serde_json::to_vec(&roster).map_err(Error::serde)?;
-                        let key = hex::encode(Sha256::digest(json));
-                        kept.saved.links.entry(key.clone()).or_insert(roster);
+                    for json in rosters {
+                        let key = hex::encode(Sha256::digest(&json));
+                        chained.entry(key.clone()).or_insert(json);
                         keys.push(key);
                     }
-                    kept.saved.chains.insert(id.to_string(), keys);
-                    kept.changed = true;
+                    read.push((id.to_string(), keys));
                 }
-                Ok(())
             })?;
+            self.with(repo_dir, |kept| {
+                kept.changed |= !read.is_empty();
+                kept.saved.chain_rosters.extend(read);
+                kept.saved.chained.extend(chained);
+            });
         }
         Ok(self.with(repo_dir, |kept| {
             let chains: Vec<Vec<String>> = ids
                 .iter()
-                .map(|id| kept.saved.chains.get(id).cloned().unwrap_or_default())
+                .map(|id| {
+                    kept.saved
+                        .chain_rosters
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_default()
+                })
                 .collect();
             let rosters = chains
                 .iter()
                 .flatten()
                 .collect::<BTreeSet<_>>()
                 .into_iter()
-                .filter_map(|key| Some((key.clone(), kept.saved.links.get(key)?.clone())))
+                .filter_map(|key| {
+                    let json = kept.saved.chained.get(key)?;
+                    Some((key.clone(), Committed::from_json(json.as_bytes())?))
+                })
                 .collect();
             ChainLinks { chains, rosters }
         }))
@@ -863,7 +872,7 @@ fn decode_listing(vault: &Vault) -> Option<VaultListing> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Chain, Identity, Member, Role, Roster, Vault};
+    use crate::{Chain, Identity, Kind, Member, Role, Roster, Vault};
     use proptest::prelude::*;
     use std::collections::BTreeSet;
     use std::io::Write as _;
@@ -1273,10 +1282,12 @@ mod tests {
             enc_pubkey: id.enc_pubkey(),
             sign_pubkey: id.sign_pubkey(),
             role: Role::Maintainer,
+            kind: Some(Kind::PERSON),
             added_by: "test".into(),
             added_at: "2026-10-29T00:00:00Z".into(),
         };
-        let both = Roster::new_v1("p", "dev", vec![member(&alice, "a"), member(&bob, "b")]);
+        let mut both = Roster::new_v1("p", "dev", vec![member(&alice, "a"), member(&bob, "b")]);
+        both.sign(&alice, "a").unwrap();
         // Vaults that hold the same values under one signature: made in one second.
         let (current, repeated) = loop {
             let [a, b] = [(); 2].map(|()| {
@@ -1571,11 +1582,47 @@ mod tests {
         assert!(!Store::open(repo).unwrap().file.exists());
     }
 
+    /// A record written by a build that cannot read one of the rosters serves the build that can:
+    /// it holds the text of each one.
+    #[test]
+    fn a_roster_of_an_unknown_schema_in_a_chain_is_kept_as_it_is() {
+        let id = Identity::generate().unwrap();
+        let mut roster = Roster::new_v1("p", "dev", Vec::new());
+        roster.sign(&id, "ada").unwrap();
+        let newer = crate::committed::tests::newer(&roster, &id);
+        let chain = serde_json::json!({ "schema_version": 1, "rosters": [&roster, &newer] });
+        let (dir, _) = build_one([8, 8, 8, 8]);
+        let repo = dir.path();
+        std::fs::write(repo.join("blob"), chain.to_string()).unwrap();
+        let ids = [run_git(repo, &["hash-object", "-w", "blob"])
+            .trim()
+            .to_string()];
+        let histories = Histories::default();
+        let read = histories.chain_links(repo, &ids).unwrap();
+        let schemas: Vec<bool> = read.chains[0]
+            .iter()
+            .map(|key| matches!(read.rosters[key], Committed::Newer(_)))
+            .collect();
+        assert_eq!(schemas, [false, true]);
+        let written = [("c".into(), PATHS[1].into(), ids[0].clone())];
+        histories.with(repo, |kept| {
+            kept.saved.signed_walk = Some(encode_signed(PATTERN, &[], &written));
+        });
+        histories.flush();
+        let saved = Store::open(repo).unwrap().load();
+        let newer = newer.to_string();
+        assert!(saved.chained.values().any(|json| *json == newer));
+    }
+
     #[test]
     fn each_roster_of_the_chains_is_kept_once() {
+        let id = Identity::generate().unwrap();
         let mut rosters = vec![Roster::new_v1("p", "dev", Vec::new())];
+        rosters[0].sign(&id, "ada").unwrap();
         for _ in 0..2 {
-            rosters.push(rosters.last().unwrap().amend().unwrap());
+            let mut next = rosters.last().unwrap().amend().unwrap();
+            next.sign(&id, "ada").unwrap();
+            rosters.push(next);
         }
         let chain = |rosters: &[Roster]| {
             let mut chain = Chain::new();
@@ -1618,22 +1665,18 @@ mod tests {
             let versions: Vec<Vec<u64>> = read
                 .chains
                 .iter()
-                .map(|keys| {
-                    keys.iter()
-                        .map(|key| read.rosters[key].roster_version)
-                        .collect()
-                })
+                .map(|keys| keys.iter().map(|key| read.rosters[key].version()).collect())
                 .collect();
             assert_eq!(versions, [vec![1, 2], vec![1, 2, 3], vec![]]);
             let saved = Store::open(repo).unwrap().load();
-            assert_eq!((saved.chains.len(), saved.links.len()), (2, 3));
+            assert_eq!((saved.chain_rosters.len(), saved.chained.len()), (2, 3));
             assert!(saved.blobs.is_empty());
         }
         // What no chain of the walk holds any more is not kept.
         for (ids, kept) in [(&ids[..1], (1, 2)), (&ids[2..], (0, 0))] {
             walk(ids).flush();
             let saved = Store::open(repo).unwrap().load();
-            assert_eq!((saved.chains.len(), saved.links.len()), kept);
+            assert_eq!((saved.chain_rosters.len(), saved.chained.len()), kept);
         }
     }
 

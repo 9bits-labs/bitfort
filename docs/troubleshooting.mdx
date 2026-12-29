@@ -65,6 +65,14 @@ branches, or that a merge joined them. Git shows no order there, so BitFort refu
   reset the branch to the commit before the merge, force-push it, and make again the changes that
   came after it. Each clone then takes the new branch with the command above.
 
+To have the same member change on two branches, make it on one of them. On the other branch, which has
+no member change of its own, take the roster from the first one, then sign the vault again and commit:
+
+```bash
+git checkout <branch> -- .bitfort/environments/<env>/keys.json .bitfort/environments/<env>/chain.json
+bitfort --env <env> rotate
+```
+
 An environment that you deleted and created again with the same name has two rosters at version 1.
 Give the new one another name.
 
@@ -174,6 +182,20 @@ bitfort rotate
 ```
 
 `rotate` warns that the vault repeats an older version. Check the values before you commit.
+
+## The roster or the invite has a newer format
+
+**`unsupported roster schema v2`** comes from bitfort 0.5 or older. Someone changed the members with
+0.6.0 or later, and the older version cannot read that roster. Install the version that your team
+uses. See [Upgrade from 0.5 to 0.6](/docs/ci#upgrade-from-05-to-06).
+
+A message that an invite must start with `bfinvite1:` has the same cause: the invite comes from 0.6.0
+or later, and the maintainer runs 0.5 or older. The maintainer upgrades, then adds the invite.
+
+**`this bitfort is older than the roster`** comes with another refusal, for example of an older
+roster put back. The Git history holds a roster of a format that this version cannot read, and a
+maintainer signed it. Install the newer version first. It refuses the same files, so then follow the
+rest of the message.
 
 ## The vault has the format of bitfort 0.3
 

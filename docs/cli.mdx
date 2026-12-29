@@ -19,10 +19,11 @@ you are in. It warns when such an entry holds the program that your shell would 
 | Environment | A named set of secrets, such as `development` or `production`. Each environment has its own roster and vault. |
 | Vault | The encrypted file, `vault.enc`, that holds the secrets of one environment. Only the members of that environment can open it. |
 | Identity | Your own pair of private keys. One opens vaults, and the other signs changes. bitfort keeps them in your operating system's keyring. A machine with no keyring, such as a CI runner, gets them from `BITFORT_IDENTITY` and `BITFORT_SIGN_IDENTITY`. |
-| Invite | A line that starts with `bfinvite1:` and holds the public half of an identity. You send it to a maintainer, who adds you with `member add`. |
+| Invite | A line that starts with `bfinvite2:` and holds the public half of an identity. You send it to a maintainer, who adds you with `member add`. |
 | Roster | The signed list of the members of one environment, `keys.json`. Each change to it gets the next version number, the roster version. |
 | Member | An identity on a roster. A member can open the vault of that environment. |
 | Maintainer | A member who can also add and remove members. A maintainer signs each change to the roster. |
+| Kind | What holds a member's key: `person`, `agent` for an AI agent, or `service` for another program, such as a CI job. `unknown` means that no maintainer has said. The kind gives no access and takes none away. |
 | Trust anchor | A fingerprint of the identity that ran `init`, recorded in `config.toml`. Version 1 of each roster must match it. Publish it outside the repository, so others can check that nobody replaced it. The identity that ran `init` is the trust-anchor holder. |
 
 ## Global flags
@@ -54,6 +55,10 @@ Set up BitFort in the current directory. `init`:
 
 `--name <NAME>` sets your display name on the roster.
 
+`--kind <KIND>` says what holds your key: `person`, `agent` or `service`. Without it, `init` signs
+`person` when your key is in the keyring, and `service` when it comes from `BITFORT_IDENTITY` or an
+identity file. `init` prints the kind it signed.
+
 `init` also writes a short block for coding agents into `AGENTS.md`, which Codex, Cursor and
 GitHub Copilot read. If `AGENTS.md` does not exist, `init` creates it. If a `CLAUDE.md` exists and
 does not import `AGENTS.md`, the block goes into `CLAUDE.md` too, for Claude Code. The block tells
@@ -75,6 +80,10 @@ maintainer. If you already have an identity, `keygen` keeps it and prints its in
 
 `--name <NAME>` puts a display name in the invite, which the maintainer can change.
 
+The invite also says what holds the key. It says `person` when the key is in your keyring, and
+`service` when the key comes from `BITFORT_IDENTITY` or an identity file. If that is wrong, give
+`--kind person`, `--kind agent` or `--kind service`. The maintainer can change it too.
+
 `keygen` also prints your key fingerprint: `bfk1:` and 32 hex digits that stand for both of your
 public keys. A maintainer who added you can compare it with the one that `member list` prints for you.
 A different one means that the invite changed on its way.
@@ -92,9 +101,12 @@ Create a new identity and print its two private keys. Use it for a machine that 
 such as a CI runner or a container. Only this command and `member add --agent` print private
 keys.
 
-`--name <NAME>` sets the display name in the invite. Without `--force`, the command will not
-print to a terminal, so the keys do not stay in your terminal's scrollback. `--force` prints them
-to the terminal anyway.
+`--name <NAME>` sets the display name in the invite. The invite says that a `service` holds the key.
+Give `--kind person` when you make it for yourself, on a machine with no keyring, and `--kind agent`
+when you make it for an AI agent.
+
+Without `--force`, the command will not print to a terminal, so the keys do not stay in your
+terminal's scrollback. `--force` prints them to the terminal anyway.
 
 ```bash
 (umask 077; bitfort identity new --name ci > ~/ci.key)
@@ -448,8 +460,12 @@ missing, `member add` says that it is not complete.
 `--maintainer` makes the new member a maintainer. `--name <NAME>` replaces the display name that
 the invite suggests.
 
+`--kind <KIND>` replaces the kind that the invite suggests: `person`, `agent` or `service`. Nothing
+signs an invite, so check the kind that `member add` prints. An invite from bitfort 0.5 or older does
+not say a kind. Without `--kind`, that member is `unknown`, and `member mark` changes it later.
+
 `--agent <NAME>` needs no invite. It creates an identity for an AI agent and adds it to the
-environment as a member who is not a maintainer. Then it prints the `BITFORT_IDENTITY` that the
+environment as a member of the kind `agent` who is not a maintainer. Then it prints the `BITFORT_IDENTITY` that the
 agent's launcher needs. The agent can open the vault of this environment only, and
 `bitfort member rm <NAME>` removes it. The output follows the rules of `identity new`: it refuses
 a terminal without `--force`, and you can use the output file as `BITFORT_IDENTITY_FILE`. With
@@ -488,9 +504,37 @@ new vault. You also cannot remove the last maintainer.
 The removed member may still know the values they saw. Change each credential where it was issued,
 then store the new value with `bitfort set`.
 
+### `bitfort member mark <KIND> <NAME>...`
+
+Say what holds the key of each member you name: `person`, `agent` or `service`. Only a maintainer can
+run it. It changes nothing else about the member.
+
+```bash
+bitfort member mark person ada bob
+bitfort member mark service ci
+```
+
+Name all the members of one kind in one command. Each run makes one new roster version and
+re-encrypts the vault, and `chain.json` keeps every version. When one of the names is not a member,
+the command changes nothing. When every member has that kind already, it writes nothing.
+
+A kind is what a maintainer says about a key. bitfort cannot check it: a person can use an agent's
+key, and an agent that runs on your machine uses your key and shows as you. No command refuses a
+member because of the kind. To limit an agent, give it
+[an environment of its own](/docs/cloud-agents).
+
+Each environment has its own roster, so mark the member in each one, with `--env`. Do not make the
+same change on two branches: each branch then has its own roster of that version, and bitfort refuses
+both after a merge. See
+[Two rosters have the same version](/docs/troubleshooting#two-rosters-have-the-same-version).
+
 ### `bitfort member list`
 
-Print the members on the roster and the key fingerprint of each one, after the roster verifies. The
+Print the members on the roster, after the roster verifies: the role, the kind and the key
+fingerprint of each one. When the output is not a terminal, each line has the fingerprint, the role,
+the kind and the name, in this order. `--json` also gives the time at which the roster was signed and
+the member who signed it, as `signed_at` and `signed_by`. Both are `null` for a roster that bitfort
+0.5 or older signed. The clock of the signer gives the time, and bitfort does not check it. The
 fingerprint stands for both public keys of the member. It is not the trust anchor, also for the member
 who ran `init`. If the roster does not verify,
 `member list` stops with an error and lists nobody. Anyone can edit `keys.json` without a key,

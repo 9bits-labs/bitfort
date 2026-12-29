@@ -13,7 +13,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
-use bitfort_core::{clock, Chain, Identity, Member, Project, Role, Roster, Vault};
+use bitfort_core::{clock, Chain, Identity, Kind, Member, Project, Role, Roster, Vault};
 use tempfile::TempDir;
 
 /// Make a pipe (FIFO) at `path`. A read of it waits for a writer.
@@ -242,6 +242,11 @@ pub fn head(dir: &Path) -> String {
     git_out(dir, &["rev-parse", "HEAD"])
 }
 
+/// The version of the roster of `env`.
+pub fn roster_version(dir: &Path, env: &str) -> u64 {
+    project(dir).load_roster(env).unwrap().roster_version
+}
+
 /// The project, through the same API the tool uses, so the on-disk layout is not spelled out
 /// again in each test file.
 pub fn project(dir: &Path) -> Project {
@@ -260,6 +265,7 @@ pub fn member(identity: &Identity, name: &str, role: Role) -> Member {
         enc_pubkey: identity.enc_pubkey(),
         sign_pubkey: identity.sign_pubkey(),
         role,
+        kind: Some(Kind::PERSON),
         added_by: name.into(),
         added_at: clock::now_rfc3339(),
     }
@@ -269,7 +275,11 @@ pub fn member(identity: &Identity, name: &str, role: Role) -> Member {
 /// a key the real `keys.json` does not list. Persists nothing.
 pub fn roster_plus(dir: &Path, env: &str, identity: &Identity, name: &str, role: Role) -> Roster {
     let mut roster = project(dir).load_roster(env).unwrap();
-    roster.members.push(member(identity, name, role));
+    let mut added = member(identity, name, role);
+    if roster.schema_version == 1 {
+        added.kind = None;
+    }
+    roster.members.push(added);
     roster
 }
 
@@ -371,9 +381,9 @@ pub fn make_vault_conflict(f: &Fixture, main_key: &str, feature_edit: impl FnOnc
     );
 }
 
-/// The invite blob a developer with `id` would hand to a maintainer.
+/// The invite blob that `keygen` gives for `id`, a key from a variable.
 pub fn invite_for(id: &Identity, name: &str) -> String {
-    bitfort_core::Invite::from_identity(id, name)
+    bitfort_core::Invite::from_identity(id, name, Kind::SERVICE)
         .encode()
         .unwrap()
 }

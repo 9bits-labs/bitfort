@@ -4,7 +4,7 @@ source: crates/cli/tests/snapshots.rs
 $ bitfort member list
 ␛[1mROSTER · development␛[0m   ␛[2mv2␛[0m  ␛[32m✓␛[0m ␛[32mverified␛[0m
 
-␛[2m  NAME               ROLE         KEY FINGERPRINT␛[0m
-  ada ␛[2m(you)␛[0m          ␛[1mmaintainer␛[0m   ␛[2mbfk1:369f6f8d3cbc4c18c76afccacc9660a9␛[0m
-  bob                ␛[2mmember␛[0m       ␛[2mbfk1:194ebdc19e1d6e9d9a4bc109bd72b355␛[0m
+␛[2m  NAME               ROLE         KIND     KEY FINGERPRINT␛[0m
+  ada ␛[2m(you)␛[0m          ␛[1mmaintainer␛[0m   service  ␛[2mbfk1:369f6f8d3cbc4c18c76afccacc9660a9␛[0m
+  bob                ␛[2mmember␛[0m       service  ␛[2mbfk1:194ebdc19e1d6e9d9a4bc109bd72b355␛[0m
 --- exit 0

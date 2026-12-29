@@ -615,6 +615,9 @@ cherry-pick or a squash merge `resolve` refuses. `bitfort` says so and gives the
 3. Repeat your own `bitfort set` or `bitfort member` commands.
 4. Run `git add .bitfort/environments/<env>` and `git rebase --continue`.
 
+When you run `bitfort` in another folder than the top folder of the repository, the Git commands that
+it prints start with `git -C <top folder>`, so they act on the repository of the project.
+
 ## Shell integration
 
 ### `bitfort completions <SHELL>`

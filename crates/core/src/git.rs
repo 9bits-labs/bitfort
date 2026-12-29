@@ -528,12 +528,12 @@ fn merge_parents(repo_dir: &Path) -> Result<Vec<String>> {
     let ids: Vec<&str> = text.lines().collect();
     let named: Option<Vec<String>> = commits_named(repo_dir, &ids)?.into_iter().collect();
     named.filter(|commits| !commits.is_empty()).ok_or_else(|| {
-        Error::Git(
+        Error::Git(format!(
             "a merge is open, but the MERGE_HEAD file in the git directory does not name the \
              commit being merged, so its rosters cannot be checked. Undo the merge with \
-             `git reset --merge`, then merge again"
-                .into(),
-        )
+             `{} reset --merge`, then merge again",
+            printed_in(repo_dir)
+        ))
     })
 }
 
@@ -991,6 +991,24 @@ pub struct Revision<I> {
     pub commit: String,
     pub parents: Vec<String>,
     pub held: Vec<Held<I>>,
+}
+
+/// Whether `dir` is the folder this process runs in.
+pub fn is_current_dir(dir: &Path) -> bool {
+    std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .is_ok_and(|cwd| cwd == dir)
+}
+
+/// `git` for a printed command that acts on the repository at `dir`, with paths that start there,
+/// as a person can paste it in the current folder: without `-C`, it acts on the repository that
+/// folder is in, which is another one after a command with `--dir`.
+pub fn printed_in(dir: &Path) -> String {
+    if is_current_dir(dir) {
+        return "git".into();
+    }
+    let word = crate::dotenv::shell_word(dir.as_os_str());
+    format!("git -C {}", word.as_deref().unwrap_or("'<DIR>'"))
 }
 
 /// The first 12 characters of a commit id, for a message.

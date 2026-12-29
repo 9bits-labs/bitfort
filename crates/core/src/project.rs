@@ -928,11 +928,11 @@ fn redirected(path: &Path, what: &str, fix: &str) -> Result<()> {
     )))
 }
 
-/// The git commands that move an index entry to the path bitfort uses, both relative to the
-/// work-tree root.
-fn tracked_repair(tracked: &str, exact: &str) -> String {
+/// The commands that move an index entry to the path bitfort uses, both relative to the work-tree
+/// root. `git` is from [`Project::printed_git`].
+fn tracked_repair(git: &str, tracked: &str, exact: &str) -> String {
     format!(
-        "Run `git rm --cached -r -- {}` and then `git add -- {}`.",
+        "Run `{git} rm --cached -r -- {}` and then `{git} add -- {}`.",
         printed_from_top(tracked),
         printed_from_top(exact)
     )
@@ -1777,13 +1777,17 @@ impl Project {
         }
         if let Some(other) = tracked_as(root, "icase,literal", &lexical)? {
             if git::ignores_case(root)? {
-                let rename = format!("git mv -- {} {}", printed(&other), printed(&lexical));
+                let rename = format!(
+                    "{} mv -- {} {}",
+                    git::printed_in(root),
+                    printed(&other),
+                    printed(&lexical)
+                );
                 let other = crate::dotenv::escaped(other.as_bytes());
                 return Err(Error::Verification(format!(
                     "git tracks the '{env}' vault as {other}, not as {lexical}. History is \
                      read at the exact name, so a vault recorded under another one escapes \
-                     rollback protection. Rename it back in the top folder of the work tree \
-                     with `{rename}`."
+                     rollback protection. Rename it back with `{rename}`."
                 )));
             }
         }
@@ -2046,6 +2050,25 @@ impl Project {
             .map(|(root, _)| root.canonicalize().unwrap_or(root)))
     }
 
+    /// `git` for a printed command that acts on the repository that holds the project
+    /// ([`git::printed_in`]), with the paths of [`Self::printed_path`]. It starts in the top folder
+    /// of the work tree, never in the project folder: a commit can plant the files of a bare
+    /// repository there, and git would run the programs that its `config` names.
+    pub fn printed_git(&self) -> String {
+        let root = self.git_root().ok().flatten();
+        git::printed_in(root.as_deref().unwrap_or(&self.root))
+    }
+
+    /// `path`, a file or folder of the project, as the pathspec for a command of
+    /// [`Self::printed_git`], or a placeholder where no command can hold it.
+    pub fn printed_path(&self, path: &Path) -> String {
+        let root = self.git_root().ok().flatten();
+        path.strip_prefix(root.as_deref().unwrap_or(&self.root))
+            .ok()
+            .and_then(dotenv::pathspec)
+            .unwrap_or_else(|| "'<PATH>'".into())
+    }
+
     /// [`git::repo_state`] of the repository that holds the project, from the one [`Self::located`]
     /// keeps.
     fn repo_state(&self) -> Result<git::RepoState> {
@@ -2225,9 +2248,11 @@ impl Project {
             Some(path) => Err(Error::Verification(format!(
                 "the staged copy of {} is not the file on disk, so the commit would record \
                  another file than the one bitfort reads. Either a .gitattributes rule \
-                 converts it (remove the rule, then run `git add --renormalize .bitfort`), or \
+                 converts it (remove the rule, then run `{} add --renormalize {}`), or \
                  the file changed after it was staged (run `git add` on it again).",
-                dotenv::escaped(path.as_bytes())
+                dotenv::escaped(path.as_bytes()),
+                self.printed_git(),
+                self.printed_path(&self.bitfort_dir())
             ))),
             None => Ok(staged),
         }
@@ -2789,7 +2814,11 @@ impl Project {
                 (Some(other), Some(_)) => format!(
                     " If git tracks it as {}, {}",
                     dotenv::quoted_path(&path.with_file_name(other)),
-                    tracked_repair(&from_root(&path.with_file_name(other)), &from_root(path))
+                    tracked_repair(
+                        &self.printed_git(),
+                        &from_root(&path.with_file_name(other)),
+                        &from_root(path)
+                    )
                 ),
                 _ => String::new(),
             };
@@ -2884,7 +2913,7 @@ impl Project {
                 &root.join(&tracked),
                 "is the spelling git tracks for a path that the disk opens by the name bitfort \
                  uses, so git records a write there under the tracked spelling",
-                &tracked_repair(&tracked, &exact_path.join("/")),
+                &tracked_repair(&self.printed_git(), &tracked, &exact_path.join("/")),
             );
         }
         Ok(())
@@ -2965,8 +2994,10 @@ impl Project {
             "a .gitattributes rule gives {rule}, so git would store it in another form than \
              the one checked out, and rollback protection, which reads the stored form, \
              would not see what it holds. Remove the rule, then run \
-             `git add --renormalize .bitfort` and commit: removing the rule alone leaves \
-             the converted copy git already stored."
+             `{} add --renormalize {}` and commit: removing the rule alone leaves \
+             the converted copy git already stored.",
+            self.printed_git(),
+            self.printed_path(&self.bitfort_dir())
         )))
     }
 
@@ -3009,14 +3040,15 @@ impl Project {
             ];
             let marks: Vec<_> = marks.iter().filter(|(set, _)| *set).collect();
             let named: Vec<&str> = marks.iter().map(|(_, name)| *name).collect();
+            let git = git::printed_in(root);
             let undo: Vec<String> = marks
                 .iter()
-                .map(|(_, name)| format!("`git update-index --no-{name} -- {}`", printed(path)))
+                .map(|(_, name)| format!("`{git} update-index --no-{name} -- {}`", printed(path)))
                 .collect();
             return Err(Error::Verification(format!(
                 "git stores {} in another form than the file on disk, and the file is marked {}, \
                  so git does not record a change to it in a commit, and rollback protection \
-                 reads the stored form. Remove the mark in the top folder of the work tree: {}.",
+                 reads the stored form. Remove the mark: {}.",
                 dotenv::quoted_path(Path::new(path)),
                 named.join(" and "),
                 undo.join(" and ")
@@ -3039,9 +3071,12 @@ impl Project {
         let blob = git::read_blobs(root, std::slice::from_ref(&entry.id))?
             .pop()
             .unwrap_or_default();
-        let keep_disk = "`git add --renormalize .bitfort` and a commit keep the file on disk";
+        let git = self.printed_git();
+        let folder = self.printed_path(&self.bitfort_dir());
+        let keep_disk =
+            format!("`{git} add --renormalize {folder}` and a commit keep the file on disk");
         let keep_stored = format!(
-            "`git checkout -- {}` restores the stored copy",
+            "`{git} checkout -- {}` restores the stored copy",
             printed_from_top(path)
         );
         let repair = match (reads(&on_disk), reads(&blob)) {
@@ -4912,7 +4947,7 @@ mod tests {
             let err = refusal(project.verify_roster("development"));
             assert!(
                 matches!(&err, Error::Verification(m)
-                    if m.contains(tracked) && m.contains("git rm --cached")),
+                    if m.contains(tracked) && m.contains(" rm --cached")),
                 "{tracked}: {err:?}"
             );
             let roster = project.load_roster("development").unwrap();
@@ -4986,7 +5021,8 @@ mod tests {
         let err = refusal(project.verify_roster("development"));
         assert!(
             matches!(&err, Error::Verification(m) if m.contains("chain.json")
-                && m.contains("The file on disk reads and the stored copy does not: `git add --renormalize")),
+                && m.contains("The file on disk reads and the stored copy does not: `git")
+                && m.contains(" add --renormalize")),
             "{err:?}"
         );
         // The repair the message names.
@@ -5021,19 +5057,19 @@ mod tests {
 
             let err = refusal(project.verify_roster("development"));
             assert!(
-                matches!(&err, Error::Verification(m) if m.contains(name) && m.contains(
-                    "The stored copy reads and the file on disk does not: `git checkout -- "
-                )),
+                matches!(&err, Error::Verification(m) if m.contains(name) && m.contains("The stored copy reads and the file on disk does not: `git")
+                    && m.contains(" checkout -- ")),
                 "{err:?}"
             );
         }
     }
 
-    /// Run every git command in backticks in `err`, as a person pastes them at `top`, and check that
-    /// the shell ran nothing from the name of the project folder, which holds `$(touch pwned)`.
-    /// Returns the commands.
+    /// Run every git command in backticks in `err`, as a person pastes them outside the repository,
+    /// and check that the shell ran nothing from the name of the project folder, which holds
+    /// `$(touch pwned)`. Returns the commands.
     #[cfg(unix)]
-    fn paste_commands(err: &Error, top: &Path) -> Vec<String> {
+    fn paste_commands(err: &Error) -> Vec<String> {
+        let elsewhere = tempfile::tempdir().unwrap();
         let message = err.to_string();
         let commands: Vec<String> = message
             .split('`')
@@ -5046,10 +5082,10 @@ mod tests {
         for command in &commands {
             std::process::Command::new("sh")
                 .args(["-c", command])
-                .current_dir(top)
+                .current_dir(elsewhere.path())
                 .output()
                 .unwrap();
-            assert!(!top.join("pwned").exists(), "{command}");
+            assert!(!elsewhere.path().join("pwned").exists(), "{command}");
         }
         commands
     }
@@ -5076,7 +5112,7 @@ mod tests {
         std::fs::create_dir(&other).unwrap();
         std::fs::hard_link(project.roster_path("development"), other.join(ROSTER_FILE)).unwrap();
         git_commit_all(repo.path(), "a second name");
-        let commands = paste_commands(&refusal(project.verify_roster("development")), repo.path());
+        let commands = paste_commands(&refusal(project.verify_roster("development")));
         assert_eq!(commands.len(), 2, "{commands:?}");
         let tracked = run_git(repo.path(), &["ls-files"]);
         assert!(!tracked.contains("/other/"), "{tracked}");
@@ -5105,8 +5141,8 @@ mod tests {
         let err = project
             .history_rel("development", &root, &index)
             .unwrap_err();
-        let commands = paste_commands(&err, &root);
-        assert!(commands[0].starts_with("git mv -- "), "{commands:?}");
+        let commands = paste_commands(&err);
+        assert!(commands[0].contains(" mv -- "), "{commands:?}");
 
         // A file on disk in another form than the stored one, with a mark and with none.
         for marked in [false, true] {
@@ -5129,13 +5165,13 @@ mod tests {
             if marked {
                 run_git(root, &["update-index", "--assume-unchanged", &path]);
             }
-            let commands = paste_commands(&refusal(project.verify_roster("development")), root);
+            let commands = paste_commands(&refusal(project.verify_roster("development")));
             let want = if marked {
-                "git update-index --no-"
+                " update-index --no-"
             } else {
-                "git checkout -- "
+                " checkout -- "
             };
-            assert!(commands[0].starts_with(want), "{commands:?}");
+            assert!(commands[0].contains(want), "{commands:?}");
             // `h` is the tag of a file with the mark, `H` of one with none.
             let tags = run_git(root, &["ls-files", "-v", "--", &path]);
             assert!(tags.starts_with("H "), "{tags}");
@@ -5377,7 +5413,7 @@ mod tests {
         let err = refusal(project.verify_roster("development"));
         assert!(
             matches!(&err, Error::Verification(m)
-                if m.contains("ſub/.bitfort/environmentſ") && m.contains("git rm --cached")),
+                if m.contains("ſub/.bitfort/environmentſ") && m.contains(" rm --cached")),
             "{err:?}"
         );
         // The repair the message names, and then the history it could not read before shows
@@ -5555,7 +5591,7 @@ mod tests {
 
         let err = refusal(project.verify_roster("development"));
         assert!(
-            matches!(&err, Error::Verification(m) if m.contains("git add --renormalize")),
+            matches!(&err, Error::Verification(m) if m.contains(" add --renormalize")),
             "{err:?}"
         );
     }

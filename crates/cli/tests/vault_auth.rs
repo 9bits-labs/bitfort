@@ -566,8 +566,8 @@ fn a_deletion_after_a_merge_that_held_a_version_is_named_as_the_removal() {
 
 #[test]
 fn the_restore_command_works_from_a_folder_of_the_project() {
-    // The restore command names the vault by its absolute path, since git resolves a relative
-    // one against the current folder and bitfort runs from any folder of the project.
+    // The restore command names the repository with `-C`, since git looks for it from the current
+    // folder, and bitfort runs from any folder.
     let f = init_git_project();
     let dir = f.dir.path();
     let leaked = commit_leaked_then_changed(dir, &f.id);
@@ -581,16 +581,8 @@ fn the_restore_command_works_from_a_folder_of_the_project() {
         .failure()
         .stderr(predicate::str::contains("holds a newer one"));
     let stderr = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
-    let command = stderr
-        .split('`')
-        .find(|part| part.starts_with("git checkout"))
-        .expect("the refusal prints a git checkout command");
-    let status = std::process::Command::new("sh")
-        .args(["-c", command])
-        .current_dir(&nested)
-        .status()
-        .unwrap();
-    assert!(status.success(), "{command}");
+    let elsewhere = tempfile::tempdir().unwrap();
+    run_printed(&stderr, " checkout ", elsewhere.path());
     bf(&nested, &f.id)
         .args(["get", "DB_PASSWORD"])
         .assert()
@@ -820,7 +812,7 @@ fn a_vault_put_back_in_the_commit_that_moves_the_project_is_refused() {
             "holds a newer one in another folder",
         ))
         .stderr(predicate::str::contains(format!(
-            "`git cat-file blob '{}:{from}' > ",
+            " cat-file blob '{}:{from}' > ",
             short_head_of(root, "HEAD~1")
         )));
     bf(&web, &f.id)
@@ -833,16 +825,7 @@ fn a_vault_put_back_in_the_commit_that_moves_the_project_is_refused() {
         .assert()
         .failure();
     let stderr = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
-    let command = stderr
-        .split('`')
-        .find(|part| part.starts_with("git cat-file blob"))
-        .expect("the refusal prints a git cat-file command");
-    let status = std::process::Command::new("sh")
-        .args(["-c", command])
-        .current_dir(&web)
-        .status()
-        .unwrap();
-    assert!(status.success(), "{command}");
+    run_printed(&stderr, " cat-file blob ", &web);
     bf(&web, &f.id)
         .args(["get", "DB_PASSWORD"])
         .assert()
@@ -1010,16 +993,11 @@ fn a_vault_put_back_in_a_move_from_a_decomposed_folder_name_is_refused() {
         .stdout(predicate::str::contains("leaked").not())
         .stderr(predicate::str::contains("repeats an older version"));
     let stderr = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
-    let command = stderr
-        .split('`')
-        .find(|part| part.starts_with("git -c core.precomposeunicode=false cat-file blob"))
-        .expect("the refusal prints a git cat-file command");
-    let status = std::process::Command::new("sh")
-        .args(["-c", command])
-        .current_dir(&web)
-        .status()
-        .unwrap();
-    assert!(status.success(), "{command}");
+    run_printed(
+        &stderr,
+        " -c core.precomposeunicode=false cat-file blob ",
+        &web,
+    );
     bf(&web, &f.id)
         .args(["get", "DB_PASSWORD"])
         .assert()
@@ -1454,9 +1432,7 @@ fn a_newer_vault_where_the_project_is_now_is_restored_with_a_checkout() {
         .failure()
         .stdout(predicate::str::contains("leaked").not())
         .stderr(predicate::str::contains("repeats an older version"))
-        .stderr(predicate::str::contains(
-            "Restore the newer one with `git checkout",
-        ))
+        .stderr(predicate::str::contains("Restore the newer one with `git "))
         .stderr(predicate::str::contains("another folder").not());
 }
 
@@ -1618,7 +1594,7 @@ fn a_project_folder_renamed_by_case_is_refused() {
         .assert()
         .failure()
         .stdout(predicate::str::contains("leaked").not())
-        .stderr(predicate::str::contains("git mv"));
+        .stderr(predicate::str::contains(" mv -- "));
 }
 
 #[cfg(target_os = "macos")]
@@ -2116,7 +2092,7 @@ fn a_vault_stops_in_the_old_folder(join: &str, current: &str, other: &str, rotat
             .stdout("")
             .stderr(
                 predicate::str::contains("\".bitfort/environments/development/vault.enc\"")
-                    .and(predicate::str::contains(format!("git {join} --abort")))
+                    .and(predicate::str::contains(format!(" {join} --abort")))
                     .and(predicate::str::contains("`git merge`, not with a rebase"))
                     .and(predicate::str::contains(
                         "on the branch that did not move it",
@@ -2273,4 +2249,66 @@ fn a_conflict_in_the_vault_of_another_project_is_not_a_moved_one() {
         .assert()
         .success()
         .stdout("v\n");
+}
+
+/// A commit can plant the files of a bare repository in the project folder. A git command that
+/// starts there takes that folder as the repository and runs the program its `config` names, so a
+/// printed command starts in the top folder, where git finds the real one first.
+#[test]
+fn a_printed_git_command_does_not_enter_a_repository_planted_in_the_project_folder() {
+    let f = init_git_project();
+    let dir = f.dir.path();
+    let app = dir.join("app");
+    fs::create_dir(&app).unwrap();
+    git(dir, &["mv", ".bitfort", "app/.bitfort"]);
+    git_commit_all(dir, "a project below the top folder");
+    let leaked = commit_leaked_then_changed(&app, &f.id);
+    fs::write(vault_path(&app, ENV), &leaked).unwrap();
+
+    let marker = dir.join("fsmonitor-ran");
+    for sub in ["objects", "refs"] {
+        fs::create_dir(app.join(sub)).unwrap();
+    }
+    fs::write(app.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::copy(dir.join(".git/index"), app.join("index")).unwrap();
+    let config = format!(
+        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\t\
+         fsmonitor = touch {}\n",
+        marker.display()
+    );
+    fs::write(app.join("config"), config).unwrap();
+    git_try(&app, &["status"]);
+    assert!(marker.exists(), "git enters the planted repository");
+    fs::remove_file(&marker).unwrap();
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    for at in [&app, dir, elsewhere.path()] {
+        let out = bf(at, &f.id)
+            .args(["--dir", app.to_str().unwrap(), "status"])
+            .output()
+            .unwrap();
+        assert!(!marker.exists(), "bitfort entered it: {out:?}");
+        let out = bf(at, &f.id)
+            .args(["--dir", app.to_str().unwrap(), "get", "DB_PASSWORD"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let command = stderr
+            .split('`')
+            .find(|part| part.starts_with("git "))
+            .unwrap_or_else(|| panic!("no git command in {stderr}"));
+        let ran = std::process::Command::new("sh")
+            .args(["-c", command])
+            .current_dir(at)
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{command}: {ran:?}");
+        assert!(!marker.exists(), "{command}");
+        bf(&app, &f.id)
+            .args(["get", "DB_PASSWORD"])
+            .assert()
+            .success()
+            .stdout("changed\n");
+        fs::write(vault_path(&app, ENV), &leaked).unwrap();
+    }
 }

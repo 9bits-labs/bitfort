@@ -6,9 +6,9 @@ Encrypted secrets for your team and your AI agents.
 
 Website: [bitfort.dev](https://bitfort.dev). Documentation: [bitfort.dev/docs](https://bitfort.dev/docs).
 
-BitFort™ encrypts your `.env` into a file that you commit. Each person and each agent has its own
-key. An agent's key reads one environment, and one command removes it. BitFort decrypts the file
-when you run your app, so no plaintext copy is ever stored.
+BitFort™ encrypts your `.env` into files that you commit to Git. Each person and each agent has
+its own key. An agent's key reads one environment, and one command removes it. BitFort decrypts the
+files when you run your app, so no plaintext copy is ever stored.
 
 ```bash
 bitfort init                      # create .bitfort/, pin the trust anchor, sign roster v1
@@ -17,12 +17,17 @@ bitfort set STRIPE_KEY            # add one secret, read without echo
 bitfort run -- npm run dev        # decrypt into the child's environment, and nowhere else
 ```
 
+`init` adds `.env*` to `.gitignore` when Git does not ignore `.env` yet, and prints the `git add`
+command for the files it wrote. Commit them, `.gitignore` included, so that every clone ignores
+`.env` files too. On a terminal, `init` offers to make that commit for you.
+
 `.bitfort/config.toml` records the project and its pinned trust anchor. Each environment then has
 its own directory under `.bitfort/environments/`, holding a signed roster of public keys
 (`keys.json`), the chain that proves how that roster got there (`chain.json`), and the encrypted
 vault (`vault.enc`). All of it is meant to be committed. Every clone keeps a copy of the vault, so
 it is encrypted with [age](https://age-encryption.org) to hybrid post-quantum keys (ML-KEM-768
-plus X25519). A teammate joins by sending an invite blob:
+plus X25519). Rosters and vaults are signed with Ed25519, which is not post-quantum. A teammate
+joins by sending an invite blob:
 
 ```bash
 bitfort keygen                    # on their machine: print an invite
@@ -37,6 +42,9 @@ write, and removing the agent re-encrypts the vault without it:
 (umask 077; bitfort --env development member add --agent claude-web > ~/agent.key)
 bitfort --env development member rm claude-web
 ```
+
+`member rm` changes one environment. If the member has the same key in another environment, it says
+so and prints the command that removes them there.
 
 ## Install
 
@@ -80,6 +88,14 @@ cargo build --release             # target/release/bitfort
 - No protection of the running process. Secrets are plaintext in the child's environment by
   design, so anything that can read that process can read them.
 - No recovery of a lost key. Private keys stay in the OS keyring, and nothing escrows them.
+- No access per secret. A key that opens an environment reads every value in it, an agent's key
+  included.
+- No protection from an agent that runs as you. It uses your keyring, so it can decrypt whatever
+  you can.
+- No removal from Git history. A removed member can still decrypt each vault in the history that
+  was encrypted to their key, so change each credential at its source. See
+  [Rotation and revocation](https://bitfort.dev/docs/rotation).
+- No Windows build. The releases are for macOS and Linux.
 
 ## Support policy
 

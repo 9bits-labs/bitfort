@@ -247,11 +247,13 @@ pub fn init(
         ui.status(level, "agents", &line)?;
     }
     // What this run changed that no commit holds.
-    let mut to_commit = if committed {
-        Vec::new()
-    } else {
-        vec![".bitfort".to_string()]
-    };
+    let mut to_commit = Vec::new();
+    if !committed {
+        to_commit.push(".bitfort".to_string());
+        if project.gitignore_uncommitted()? {
+            to_commit.push(".gitignore".to_string());
+        }
+    }
     to_commit.extend(
         project
             .agent_files_to_commit(&agent_files, committed)?
@@ -2721,17 +2723,117 @@ pub fn member_rm(
         &format!("{shown} from '{env}' · roster v{version}"),
         &format!("Removed {shown} from '{env}' (roster v{version})."),
     )?;
-    if !ui.interactive() {
-        return outln!(
+    if ui.interactive() {
+        let left = count(next.members.len(), "member");
+        ui.status(Level::Ok, "vault", &format!("encrypted again for {left}"))?;
+        ui.hint("they can still know the old values: change each credential at its source,")?;
+        ui.hint(&format!("then store the new one with `{}`", hint("set")))?;
+    } else {
+        outln!(
             "The vault is re-encrypted without their key, but they may retain previously seen \
              values - run `{}` and change any secrets you consider compromised.",
             hint("rotate")
-        );
+        )?;
     }
-    let left = count(next.members.len(), "member");
-    ui.status(Level::Ok, "vault", &format!("encrypted again for {left}"))?;
-    ui.hint("they can still know the old values: change each credential at its source,")?;
-    ui.hint(&format!("then store the new one with `{}`", hint("set")))
+    report_access_elsewhere(ui, &opened, &identity, target, verified.guard.warning())
+}
+
+/// Name each other environment where `removed` can still have access, with the command that
+/// removes them there, and each one that could not be checked. The removal is written by now, so
+/// neither is a failure. `warned` is the rollback warning that the command printed for its own
+/// environment.
+///
+/// Either key counts as the same member: the encryption key reads the vault, and the signing key
+/// signs one. A member with the same name and other keys can be the same person, after a lost key
+/// for example, or somebody else, so that has its own words.
+fn report_access_elsewhere(
+    ui: &Ui,
+    opened: &Opened,
+    identity: &Identity,
+    removed: &Member,
+    warned: Option<&str>,
+) -> Result<()> {
+    let (project, config) = (&opened.project, &opened.config);
+    let name = bitfort_core::roster::display_name(&removed.name);
+    let mut others = every_environment(project, config).unwrap_or_else(|e| {
+        eprintln!("warning: only the environments in config.toml were checked for {name}: {e:#}");
+        config.environments.clone()
+    });
+    others.retain(|other| *other != opened.env);
+    let view = project.view(&others);
+    for other in &others {
+        let run = |command: &str| {
+            let command = suggested(project, other, command);
+            if config.has_env(other) {
+                format!("run `{command}`")
+            } else {
+                // `--env` refuses a name that is not there.
+                format!(
+                    "add '{other}' to `environments` in .bitfort/config.toml, then run `{command}`"
+                )
+            }
+        };
+        let checked = if project.environment_exists(other) {
+            project
+                .verify_roster_in(&view, other)
+                .map_err(|_| "its roster does not verify")
+        } else {
+            Err("it has no files")
+        };
+        let verified = match checked {
+            Ok(verified) => verified,
+            Err(why) => {
+                let fact = format!("'{other}' was not checked for {name}, because {why}");
+                let step = format!("to see the reason, {}", run("verify"));
+                if ui.interactive() {
+                    ui.status(Level::Warn, "access", &fact)?;
+                    ui.hint(&step)?;
+                } else {
+                    eprintln!("warning: {fact}: {step}");
+                }
+                continue;
+            }
+        };
+        // An older roster put back there can be one without this member.
+        if let Some(why) = verified.guard.warning().filter(|why| warned != Some(*why)) {
+            eprintln!("warning: in '{other}', {why}");
+        }
+        for member in &verified.roster.members {
+            let same_key = member.enc_pubkey == removed.enc_pubkey
+                || member.sign_pubkey == removed.sign_pubkey;
+            // Whoever runs this cannot remove themselves there.
+            let namesake = member.name.eq_ignore_ascii_case(&removed.name)
+                && member.sign_pubkey != identity.sign_pubkey();
+            if !same_key && !namesake {
+                continue;
+            }
+            let there = bitfort_core::roster::display_name(&member.name);
+            let remove = run(&member_command("rm", &member.name, ""));
+            let (fact, step) = if same_key {
+                let alias = if member.name == removed.name {
+                    String::new()
+                } else {
+                    format!(" as '{there}'")
+                };
+                (
+                    format!("{name} is still a member of '{other}'{alias}, with the same key"),
+                    format!("to remove them there, {remove}"),
+                )
+            } else {
+                (
+                    format!("'{other}' has a member named {there} with another key"),
+                    format!("if it is the same person, {remove}"),
+                )
+            };
+            if ui.interactive() {
+                ui.status(Level::Warn, "access", &fact)?;
+                ui.hint(&step)?;
+            } else {
+                outln!("{fact}: {step}")?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `bitfort member list`: show the target env's verified roster (read path). Terminal: a

@@ -1246,7 +1246,7 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 | `bitfort env add <name>` | Create a new environment (own roster + vault), rooted at the same trust anchor. Anchor-holder only. |
 | `bitfort env list` | List environments and per-env roster/verification status. As in `list --all`, an environment with files on disk that the unsigned `config.toml` does not list is shown and marked. |
 | `bitfort member add <invite>\|- [--maintainer] [--name <n>] [--kind person\|agent\|service]` / `bitfort member add --agent <name> [--read-write] [--force]` | (maintainer) Add recipient to the target env, bump+sign roster, re-encrypt. The invite proposes the member's `kind` (§4.3), and `--kind` replaces it. With `--agent`, mint the recipient's identity, add it as a plain member of kind `agent` (`--kind` is refused there), and print its `BITFORT_IDENTITY`, which reads only; `--read-write` also prints its `BITFORT_SIGN_IDENTITY` (§7.2). Works on a roster that is not committed yet, because its predecessor is in `chain.json`; until `.bitfort` is committed, git cannot witness the version, so the command warns and `verify --strict` fails (§4.3). A display name must be printable ASCII (U+0020 to U+007E) of at most 64 characters, so it cannot forge a row in `member list` nor impersonate another member with an invisible character. |
-| `bitfort member rm <name>` | (maintainer) Remove recipient, bump+sign roster, re-encrypt (see rotate). Refuses the last maintainer. Confirms first (skip with `-y`). |
+| `bitfort member rm <name>` | (maintainer) Remove recipient, bump+sign roster, re-encrypt (see rotate). Refuses the last maintainer. Confirms first (skip with `-y`). Then names each other environment where that member can still have access (§8). |
 | `bitfort member mark <kind> <name>...` | (maintainer) Say what holds the key of each member named: `person`, `agent` or `service`. Bump+sign roster, re-encrypt (§5.4). |
 | `bitfort member list` | Show the target env's verified roster, with the role and the `kind` of each member. `--json` has `kind` too, and `signed_at` and the name for `signed_by` of the roster, both null for one of schema 1. A piped line is `fingerprint  role  kind  name`; the name comes last because it can hold spaces. Refuses a roster that does not verify (§5.5). |
 | `bitfort rotate` | Re-encrypt vault to current roster with fresh ciphertext; advises rotating the upstream values via `bitfort set`. |
@@ -1634,6 +1634,13 @@ it.
 
 - `bitfort member rm` removes the recipient and re-encrypts, so the removed key cannot decrypt
   **future** `vault.enc` revisions.
+- It acts on one environment. After the write it verifies the roster of every other one, listed in
+  `config.toml` or on disk, and names each that holds a member with the same encryption key **or**
+  signing key, with the command that removes that member there: the first key reads a vault, the
+  second signs one. A member with the same name and other keys is reported in other words, because
+  it can be somebody else. An environment that cannot be checked is reported as not checked, never
+  skipped. The removal is written by then, so none of this changes the exit status. It reads the
+  working tree only, not other branches, and it writes nothing in the other environments.
 - It does **not** protect secrets already committed. `bitfort rotate` therefore:
   1. Re-encrypts the vault to the current roster with fresh ciphertext.
   2. Records a `rotated_at` timestamp in `config.toml`.

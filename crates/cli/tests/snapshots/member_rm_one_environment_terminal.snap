@@ -1,0 +1,9 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort --yes member rm bob
+  ␛[32m✓␛[0m removed     bob from 'development' · roster v3
+  ␛[32m✓␛[0m vault       encrypted again for 1 member
+␛[2m→ they can still know the old values: change each credential at its source,␛[0m
+␛[2m→ then store the new one with `bitfort set`␛[0m
+--- exit 0

@@ -2173,6 +2173,22 @@ impl Project {
         git::stage_and_commit(&root, &specs, message)
     }
 
+    /// Whether the `git add` that `init` suggests must name the root `.gitignore`: no commit holds
+    /// it as it is, so a clone would have no `.env*` rule (invariant 1). Not when git ignores it,
+    /// because `git add` refuses it. Outside a git work tree, or when git cannot tell, it counts
+    /// as not committed.
+    ///
+    /// # Errors
+    ///
+    /// A `.git` that git will not read, as [`git::repo_root`] reports it.
+    pub fn gitignore_uncommitted(&self) -> Result<bool> {
+        Ok(self.git_root()?.is_none_or(|root| {
+            relativize_under_root(&root, &self.gitignore_path())
+                .and_then(|rel| git::is_uncommitted(&root, &rel))
+                .unwrap_or(true)
+        }))
+    }
+
     /// The files in `agent_files` that `init` changed and no commit holds, for the `git add`
     /// it suggests: each one it created or updated, less the ones [`Self::commit_init`] took
     /// when `committed`, and less the ones git ignores, which `git add` refuses. Outside a git
@@ -6129,6 +6145,33 @@ mod tests {
         assert!(project.staged_files().is_err());
         assert!(project.install_pre_commit_hook(HOOK, MARKER).is_err());
         assert!(project.agent_files_to_commit(&[], false).is_err());
+        assert!(project.gitignore_uncommitted().is_err());
+    }
+
+    /// The `git add` hint names `.gitignore` until a commit holds it as it is, in a project below
+    /// the top folder too, and never one that git ignores.
+    #[test]
+    fn gitignore_is_uncommitted_until_a_commit_holds_it() {
+        let (_dir, outside, _id) = init_project();
+        assert!(outside.gitignore_uncommitted().unwrap());
+
+        let (repo, project) = project_in_repo("app");
+        let path = project.gitignore_path();
+        let uncommitted = || project.gitignore_uncommitted().unwrap();
+        run_git(repo.path(), &["config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(&path, ".env*\n").unwrap();
+        assert!(uncommitted(), "untracked");
+        run_git(repo.path(), &["add", "app/.gitignore"]);
+        assert!(uncommitted(), "staged only");
+        run_git(repo.path(), &["commit", "-qm", "ignore"]);
+        assert!(!uncommitted(), "committed");
+        std::fs::write(&path, "target/\n.env*\n").unwrap();
+        assert!(uncommitted(), "changed");
+
+        run_git(repo.path(), &["rm", "-q", "--cached", "app/.gitignore"]);
+        run_git(repo.path(), &["commit", "-qm", "untrack"]);
+        std::fs::write(repo.path().join(".git/info/exclude"), ".gitignore\n").unwrap();
+        assert!(!uncommitted(), "ignored");
     }
 
     /// The `git add` hint names each file `init` changed that no commit holds, and not one

@@ -4,6 +4,20 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## 0.6.2 - 2026-12-30
+
+- `member rm` names each other environment where the removed member still has access, with the command
+  that removes them there. It changes one environment, and it said nothing about the others, so a
+  person removed from `development` could keep `production` with no word about it. It also names a
+  member with the same name and another key, and each environment that it could not check.
+- The `git add` command that `init` prints includes `.gitignore` when no commit holds that file as it
+  is. The command left it out, so a clone had no `.env*` rule, and a plaintext `.env` could be
+  committed there. The commit that `init` offers to make already included it.
+- `zbus`, `zvariant` and `curve25519-dalek` are updated for security advisories. The ones for `zbus`
+  (RUSTSEC-2026-0740) and `zvariant` (RUSTSEC-2026-0741) are about the keyring on Linux: a message on
+  D-Bus could cut `bitfort` off from the keyring, or use up its memory. The one for
+  `curve25519-dalek` (RUSTSEC-2026-0620) is about code that the released binaries do not contain.
+
 ## 0.6.1 - 2026-12-29
 
 - Commands are faster. Git questions that do not depend on each other are asked at the same time, so

@@ -298,6 +298,212 @@ fn member_rm_revokes_vault_access() {
         .failure();
 }
 
+/// `f` with bob in its default environment, and bob's identity.
+fn with_bob(f: common::Fixture) -> (common::Fixture, Identity) {
+    let bob = Identity::generate().unwrap();
+    bf(f.dir.path(), &f.id)
+        .args(["member", "add", &invite_for(&bob, "bob")])
+        .assert()
+        .success();
+    (f, bob)
+}
+
+/// Add the environment `env` with `invite` in it.
+fn env_with(f: &common::Fixture, env: &str, invite: &str) {
+    for args in [
+        &["env", "add", env][..],
+        &["--env", env, "member", "add", invite],
+    ] {
+        bf(f.dir.path(), &f.id).args(args).assert().success();
+    }
+}
+
+/// `member rm bob` in the default environment: it succeeds, and this is its stdout and stderr.
+fn rm_bob(f: &common::Fixture) -> (String, String) {
+    let done = bf(f.dir.path(), &f.id)
+        .args(["member", "rm", "bob", "--yes"])
+        .assert()
+        .success();
+    let out = done.get_output();
+    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+    (text(&out.stdout), text(&out.stderr))
+}
+
+/// Regression: `member rm` changed one environment and said nothing about the others, so a
+/// removed member kept them and nobody was told.
+#[test]
+fn member_rm_names_the_environment_where_the_member_stays() {
+    let (f, bob) = with_bob(init_git_project());
+    let dir = f.dir.path();
+    let invite = invite_for(&bob, "bob");
+    env_with(&f, "production", &invite);
+    bf(dir, &f.id)
+        .args(["env", "add", "staging"])
+        .assert()
+        .success();
+    git_commit_all(dir, "environments");
+
+    let (stdout, stderr) = rm_bob(&f);
+    assert!(
+        stdout.contains("bob is still a member of 'production', with the same key"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("staging"), "{stdout}");
+    assert_eq!(stderr, "");
+    bf(dir, &bob)
+        .args(["--env", "production", "list"])
+        .assert()
+        .success();
+
+    // The printed command does what it says.
+    bf(dir, &f.id)
+        .args(["--env", "production", "member", "rm", "bob", "--yes"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("still a member").not());
+    bf(dir, &bob)
+        .args(["--env", "production", "list"])
+        .assert()
+        .failure();
+}
+
+/// One key of the two is enough: the encryption key reads a vault, the signing key signs one.
+#[test]
+fn member_rm_matches_either_key_and_quotes_the_name_there() {
+    let (f, bob) = with_bob(init_git_project());
+    let dir = f.dir.path();
+    let other = Identity::generate().unwrap();
+    let half = |enc: &Identity, sign: &Identity, name: &str| {
+        let mut invite = Invite::from_identity(enc, name, Kind::PERSON);
+        invite.sign_pubkey = sign.sign_pubkey();
+        invite.encode().unwrap()
+    };
+    env_with(&f, "reads", &half(&bob, &other, "Bob Smith"));
+    env_with(&f, "signs", &half(&other, &bob, "x; touch pwned"));
+    git_commit_all(dir, "environments");
+
+    let (stdout, _) = rm_bob(&f);
+    for line in [
+        "bob is still a member of 'reads' as 'Bob Smith', with the same key: to remove them there, \
+         run `bitfort --env reads member rm 'Bob Smith'`",
+        "bob is still a member of 'signs' as 'x; touch pwned', with the same key: to remove them \
+         there, run `bitfort --env signs member rm 'x; touch pwned'`",
+    ] {
+        assert!(stdout.lines().any(|l| l == line), "{line}\n{stdout}");
+    }
+}
+
+/// The maintainer who runs the command can have the removed name elsewhere, and cannot remove
+/// themselves there.
+#[test]
+fn member_rm_reports_a_namesake_but_not_the_one_who_runs_it() {
+    let (f, _) = with_bob(init_git_project());
+    let dir = f.dir.path();
+    let second = Identity::generate().unwrap();
+    env_with(&f, "production", &invite_for(&second, "BOB"));
+    git_commit_all(dir, "environments");
+    let (stdout, _) = rm_bob(&f);
+    assert!(
+        stdout.contains(
+            "'production' has a member named BOB with another key: if it is the same person, \
+             run `bitfort --env production member rm BOB`"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("still a member"), "{stdout}");
+
+    // `second` is BOB in production, and removes a bob from development.
+    git(dir, &["checkout", "-q", "."]);
+    bf(dir, &f.id)
+        .args([
+            "member",
+            "add",
+            "--maintainer",
+            &invite_for(&second, "second"),
+        ])
+        .assert()
+        .success();
+    git_commit_all(dir, "a second maintainer");
+    bf(dir, &second)
+        .args(["member", "rm", "bob", "--yes"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("production").not());
+}
+
+/// An environment that cannot be checked is named, and the removal still succeeds.
+#[test]
+fn member_rm_names_each_environment_it_could_not_check() {
+    let (f, bob) = with_bob(init_git_project());
+    let dir = f.dir.path();
+    let invite = invite_for(&bob, "bob");
+    for env in ["gone", "production", "unlisted"] {
+        env_with(&f, env, &invite);
+    }
+    let project = common::project(dir);
+    let edit = |path: &std::path::Path, from: &str, to: &str| {
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains(from), "{text}");
+        std::fs::write(path, text.replace(from, to)).unwrap();
+    };
+    edit(&project.roster_path("production"), "\"bob\"", "\"eve\"");
+    edit(&dir.join(".bitfort/config.toml"), "    \"unlisted\",\n", "");
+    std::fs::remove_dir_all(project.env_dir("gone")).unwrap();
+    git_commit_all(dir, "environments");
+
+    let (stdout, stderr) = rm_bob(&f);
+    for line in [
+        "warning: 'gone' was not checked for bob, because it has no files: to see the reason, run \
+         `bitfort --env gone verify`",
+        "warning: 'production' was not checked for bob, because its roster does not verify: to \
+         see the reason, run `bitfort --env production verify`",
+    ] {
+        assert!(stderr.lines().any(|l| l == line), "{line}\n{stderr}");
+    }
+    let unlisted = "bob is still a member of 'unlisted', with the same key: to remove them there, \
+                    add 'unlisted' to `environments` in .bitfort/config.toml, then run \
+                    `bitfort --env unlisted member rm bob`";
+    assert!(stdout.lines().any(|l| l == unlisted), "{stdout}");
+    bf(dir, &bob).arg("list").assert().failure();
+
+    // A folder with another name stops the listing of the disk, not of config.toml.
+    git(dir, &["checkout", "-q", "."]);
+    std::fs::create_dir(project.env_dir("Prod Copy")).unwrap();
+    let (_, stderr) = rm_bob(&f);
+    assert!(
+        stderr.contains("only the environments in config.toml were checked for bob"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Prod Copy"), "{stderr}");
+    assert!(stderr.contains("'production' was not checked"), "{stderr}");
+}
+
+/// An older roster can be one from before the member came, so a missing witness is told there too,
+/// and once when it is the same for both environments.
+#[test]
+fn member_rm_warns_when_nothing_witnesses_another_roster() {
+    let (f, _) = with_bob(init_git_project());
+    let dir = f.dir.path();
+    git_commit_all(dir, "add bob");
+    bf(dir, &f.id)
+        .args(["env", "add", "production"])
+        .assert()
+        .success();
+    let (_, stderr) = rm_bob(&f);
+    assert!(
+        stderr.contains("warning: in 'production', this roster has never been committed"),
+        "{stderr}"
+    );
+
+    let (f, _) = with_bob(init_project());
+    bf(f.dir.path(), &f.id)
+        .args(["env", "add", "production"])
+        .assert()
+        .success();
+    let (_, stderr) = rm_bob(&f);
+    assert_eq!(stderr.matches("warning:").count(), 1, "{stderr}");
+}
+
 #[test]
 fn consecutive_member_changes_need_no_commit_between_them() {
     // Each amendment records its predecessor in `chain.json` as it goes, so a second change

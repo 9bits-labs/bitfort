@@ -2302,6 +2302,21 @@ pub fn is_ignored(repo_dir: &Path, rel_path: &str) -> Result<bool> {
     }
 }
 
+/// Whether `rel_path` (repo-root-relative) holds something that no commit on this branch does: it
+/// is untracked, or differs from HEAD in the index or on disk. Not a file that git ignores.
+pub fn is_uncommitted(repo_dir: &Path, rel_path: &str) -> Result<bool> {
+    let path = format!(":(literal){rel_path}");
+    // `--untracked-files` because `status.showUntrackedFiles=no` would hide a new file.
+    let args = [
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--",
+        &path,
+    ];
+    Ok(!git_checked(repo_dir, &args, "git status failed")?.is_empty())
+}
+
 /// The paths among `paths` (each relative to `repo_dir`, the top of the work tree) that git's
 /// ignore rules match: every `.gitignore` from the top down, `.git/info/exclude` and
 /// `core.excludesFile`, as git reads them. The rules alone decide (`--no-index`), so a tracked

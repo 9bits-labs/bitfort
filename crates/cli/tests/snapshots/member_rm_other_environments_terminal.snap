@@ -1,0 +1,17 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort --yes member rm bob
+  ␛[32m✓␛[0m removed     bob from 'development' · roster v3
+  ␛[32m✓␛[0m vault       encrypted again for 1 member
+␛[2m→ they can still know the old values: change each credential at its source,␛[0m
+␛[2m→ then store the new one with `bitfort set`␛[0m
+  ␛[33m⚠␛[0m access      bob is still a member of 'production', with the same key
+␛[2m→ to remove them there, run `bitfort --env production member rm bob`␛[0m
+  ␛[33m⚠␛[0m access      'qa' has a member named bob with another key
+␛[2m→ if it is the same person, run `bitfort --env qa member rm bob`␛[0m
+  ␛[33m⚠␛[0m access      bob is still a member of 'staging' as 'robert', with the same key
+␛[2m→ to remove them there, run `bitfort --env staging member rm robert`␛[0m
+  ␛[33m⚠␛[0m access      'test' was not checked for bob, because its roster does not verify
+␛[2m→ to see the reason, run `bitfort --env test verify`␛[0m
+--- exit 0

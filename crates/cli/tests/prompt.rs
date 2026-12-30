@@ -196,7 +196,13 @@ fn init_leads_from_the_import_to_the_next_steps() {
             assert!(seen.contains(text), "no {text:?}: {seen}");
         }
         assert_eq!(seen.contains("rollback protection"), !committed, "{seen}");
-        assert_eq!(seen.contains("git add .bitfort"), !committed, "{seen}");
+        let command = "git add .bitfort .gitignore AGENTS.md && git commit";
+        assert_eq!(seen.contains(command), !committed, "{seen}");
+        let tracked = common::git_try(
+            dir.path(),
+            &["ls-files", "--error-unmatch", ".gitignore", "AGENTS.md"],
+        );
+        assert_eq!(tracked, committed, "{seen}");
     }
 }
 

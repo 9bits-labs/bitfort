@@ -4,7 +4,7 @@
 
 Encrypted secrets for your team and your AI agents.
 
-Website: [bitfort.dev](https://bitfort.dev). Documentation: [bitfort.dev/docs](https://bitfort.dev/docs).
+Website: [bitfort.dev](https://bitfort.dev/?ref=readme). Documentation: [bitfort.dev/docs](https://bitfort.dev/docs?ref=readme).
 
 BitFort™ encrypts your `.env` into files that you commit to Git. Each person and each agent has
 its own key. An agent's key reads one environment, and one command removes it. BitFort decrypts the
@@ -94,7 +94,7 @@ cargo build --release             # target/release/bitfort
   you can.
 - No removal from Git history. A removed member can still decrypt each vault in the history that
   was encrypted to their key, so change each credential at its source. See
-  [Rotation and revocation](https://bitfort.dev/docs/rotation).
+  [Rotation and revocation](https://bitfort.dev/docs/rotation?ref=readme).
 - No Windows build. The releases are for macOS and Linux.
 
 ## Support policy
@@ -105,8 +105,8 @@ the on-disk format, never against the crates.
 
 ## Documentation
 
-The user documentation is at [bitfort.dev/docs](https://bitfort.dev/docs). This repository
-holds these documents:
+The user documentation is at [bitfort.dev/docs](https://bitfort.dev/docs?ref=readme). This
+repository holds these documents:
 
 - [`docs/SPEC.md`](docs/SPEC.md) is the design source of truth: the on-disk format, the signing
   bytes, the verification model, and the threat model with what each row does and does not cover.

@@ -10,6 +10,9 @@ into that version's GitHub release notes.
   that removes them there. It changes one environment, and it said nothing about the others, so a
   person removed from `development` could keep `production` with no word about it. It also names a
   member with the same name and another key, and each environment that it could not check.
+- The `git add` command that `init` prints includes `.gitignore` when no commit holds that file as it
+  is. The command left it out, so a clone had no `.env*` rule, and a plaintext `.env` could be
+  committed there. The commit that `init` offers to make already included it.
 
 ## 0.6.1 - 2026-12-29
 

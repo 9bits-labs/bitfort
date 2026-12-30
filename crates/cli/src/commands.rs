@@ -247,11 +247,13 @@ pub fn init(
         ui.status(level, "agents", &line)?;
     }
     // What this run changed that no commit holds.
-    let mut to_commit = if committed {
-        Vec::new()
-    } else {
-        vec![".bitfort".to_string()]
-    };
+    let mut to_commit = Vec::new();
+    if !committed {
+        to_commit.push(".bitfort".to_string());
+        if project.gitignore_uncommitted()? {
+            to_commit.push(".gitignore".to_string());
+        }
+    }
     to_commit.extend(
         project
             .agent_files_to_commit(&agent_files, committed)?

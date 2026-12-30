@@ -474,9 +474,44 @@ fn init_leaves_an_ignored_agents_md_out_of_the_git_add_hint() {
         .assert()
         .success()
         .stdout(
-            predicate::str::contains("wrote AGENTS.md")
-                .and(predicate::str::contains("git add .bitfort && git commit")),
+            predicate::str::contains("wrote AGENTS.md").and(predicate::str::contains(
+                "git add .bitfort .gitignore && git commit",
+            )),
         );
+}
+
+/// Regression: the `git add` hint left out `.gitignore`, so a clone had no `.env*` rule and git
+/// took a plaintext `.env` there. The test adds the files that the hint names, commits, then clones.
+#[test]
+fn the_git_add_hint_of_init_gives_a_clone_the_dotenv_rule() {
+    for (before, names) in [
+        (None, ".bitfort .gitignore AGENTS.md"),
+        (Some("target/\n"), ".bitfort .gitignore AGENTS.md"),
+        (Some(".env*\n"), ".bitfort AGENTS.md"),
+    ] {
+        let id = Identity::generate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        if let Some(text) = before {
+            fs::write(dir.path().join(".gitignore"), text).unwrap();
+            common::git_commit_all(dir.path(), "ignore");
+        }
+        bf(dir.path(), &id)
+            .args(["init", "--name", "ada"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!(
+                "git add {names} && git commit"
+            )));
+        let add: Vec<&str> = ["add"].into_iter().chain(names.split(' ')).collect();
+        git(dir.path(), &add);
+        git(dir.path(), &["commit", "-qm", "init"]);
+        let clone = common::clone(dir.path(), &[]);
+        assert!(
+            common::git_try(clone.path(), &["check-ignore", "-q", ".env"]),
+            "the clone does not ignore .env, from {before:?}"
+        );
+    }
 }
 
 /// Regression: after `init --dir`, the `git add` hint acted on the repository of the current folder.
@@ -498,7 +533,7 @@ fn the_git_add_hint_of_init_names_the_repository_of_the_project() {
         .assert()
         .success()
         .stdout(predicate::str::contains(format!(
-            "{git} add .bitfort AGENTS.md && {git} commit"
+            "{git} add .bitfort .gitignore AGENTS.md && {git} commit"
         )));
 }
 

@@ -73,8 +73,10 @@ documents (`paths-ignore` lists them), and publishes them on a version tag. A pu
 the macOS archives only when it changes a release file (`scripts/release-matrix.sh` lists them,
 `scripts/test-release-matrix.sh` tests it, and `lint.yml` runs that test); the macOS job of ci.yml
 builds both macOS targets each time. The header of release.yml lists the hand edits that
-`dist generate` would undo. The formula job runs only for a stable tag, so `formula-rehearsal.yml` runs its commit step against a branch of the tap, then installs from it, for
-each pull request that changes release.yml.
+`dist generate` would undo. The formula job runs only for a stable tag, so `formula-rehearsal.yml` runs its commit step against a local copy of the tap, then installs from it, for
+each pull request that changes release.yml. The release secrets are in the `release` environment: on
+a tag, each job that reads one waits for a maintainer's approval on the website (`RELEASING.md` §3).
+An agent never gives that approval.
 `rerun-lost-jobs.yml` runs the failed jobs of a `ci` or `release` run again when GitHub gave them no
 runner; it never repeats a job that failed in a step. `scripts/test-rerun-lost-jobs.sh` tests its logic,
 and `lint.yml` runs that test.

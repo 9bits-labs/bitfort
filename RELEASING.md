@@ -24,6 +24,11 @@ with dist) builds, signs, notarizes and publishes; these are the steps around it
 ## 2. Approval, merge and tag
 
 - A maintainer approves the PR, the merge and the tag. Merge only when every check passes.
+- Merge with `gh pr merge <number> --merge --admin`. A ruleset lets only an administrator change
+  `main`, and only through a pull request, so `gh` refuses the merge without `--admin`. The
+  required checks have no bypass: with `--admin` they must still pass.
+- The ruleset `tag creation` lets nobody create a tag. Open it on github.com (Settings, Rules,
+  Rulesets), set its enforcement to **Disabled**, and save.
 - Tag the merge commit with an annotated tag, then push it:
 
   ```sh
@@ -31,16 +36,36 @@ with dist) builds, signs, notarizes and publishes; these are the steps around it
   git push origin v<version>
   ```
 
+- Set the ruleset to **Active** again at once. While it is off, a push alone can create a tag. This
+  prints `active`:
+
+  ```sh
+  gh api repos/9bits-labs/bitfort/rulesets/30991039 --jq .enforcement
+  ```
+
 - A tag with a `-` in it (`v0.1.0-rc.5`) makes a pre-release. A stable tag also publishes the
   Homebrew formula to `9bits-labs/homebrew-tap`.
 
 ## 3. The release run
 
-Watch it with `gh run watch <run id>`. The macOS jobs sign the binaries with the Developer ID,
-then send them to Apple for notarization and wait up to 30 minutes for the answer.
+The jobs that read a secret use the `release` environment, so each waits for a maintainer:
+
+- The macOS build jobs wait first. One approval covers both.
+- `publish-homebrew-formula` waits last, after the GitHub Release exists. Only a stable tag has it.
+
+To approve, open the run on github.com and choose **Review deployments**. Before that, check that
+the run is for the tag you pushed and that its commit is the merge commit. If you did not push the
+tag, reject it. Approve only on the website. GitHub also accepts an approval through its API, but a
+person must decide, so never use `gh` or a script for it. A job that nobody approves for 30 days
+fails.
+
+After the approval, watch the run with `gh run watch <run id>`. The macOS jobs sign the binaries
+with the Developer ID, then send them to Apple for notarization and wait up to 30 minutes for the
+answer.
 
 A macOS job that gets no runner ends as `cancelled` after 15 minutes, with no step run.
-`rerun-lost-jobs.yml` runs it again, up to 10 attempts in all, so wait for it. After the tenth, use
+`rerun-lost-jobs.yml` runs it again, up to 10 attempts in all. Each new attempt waits for a new
+approval, so look at the run again until both macOS jobs have started. After the tenth, use
 `gh run rerun <run id> --failed`. A self-hosted Mac is not a way out: section 4 verifies the files
 with `--deny-self-hosted-runners`.
 
@@ -86,8 +111,13 @@ release, and they move to the new one.
 - **Notarization can take longer than 30 minutes.** Apple's first review for a new team did. The
   macOS jobs then fail, and no release is made, so the tag stays usable. Once Apple
   accepts the submissions (`xcrun notarytool history`), run the failed jobs again with
-  `gh run rerun <run id> --failed`.
-- **The signing secrets.** A stable tag fails without the six secrets that the header of
-  `release.yml` names (`CODESIGN_*`, `NOTARY_*`). A pre-release tag without them still publishes,
-  with macOS binaries that are not signed or not notarized. Read the step logs: a secret that is
-  set shows as `***`, and an empty one shows as nothing.
+  `gh run rerun <run id> --failed`, and approve them again.
+- **The signing secrets.** They are secrets of the `release` environment, not of the repository. A
+  stable tag fails without the six that the header of `release.yml` names (`CODESIGN_*`,
+  `NOTARY_*`). A pre-release tag without them still publishes, with macOS binaries that are not
+  signed or not notarized. Read the step logs: a secret that is set shows as `***`, and an empty one
+  shows as nothing. After a wrong value, no release is made: set the secret again with
+  `gh secret set <name> --env release`, then run the failed jobs again.
+- **The tap key.** `HOMEBREW_TAP_KEY`, also in the environment, is the private half of a deploy key
+  of `9bits-labs/homebrew-tap`. The formula rehearsal does not use it. If the formula job fails on
+  it, the GitHub Release already exists: replace the key, then run only that job again.

@@ -5,7 +5,11 @@
 # formula as workflow artifacts; without the macOS archives, the formula has no checksum for them.
 # A pull request that changes only the documents in `paths-ignore` builds nothing. A pushed
 # version tag (`v0.1.0`) builds every target, creates the GitHub Release and commits the formula to
-# the tap, which needs the HOMEBREW_TAP_TOKEN secret: a token that can push to that repository.
+# the tap, which needs the HOMEBREW_TAP_KEY secret: the private half of a deploy key of that
+# repository. Its ruleset lets only a deploy key update `main`.
+#
+# Every secret is in the `release` environment, which gives it to a job only after a maintainer
+# approves, and only for a `v*` tag. RELEASING.md says when to approve.
 #
 # Derived from the workflow that `dist generate` writes for dist 0.33.1 (Copyright 2022-2024,
 # axodotdev; SPDX-License-Identifier: MIT or Apache-2.0), then edited by hand so that
@@ -32,7 +36,9 @@
 # - the macOS jobs sign and notarize the binaries with scripts/sign-macos.sh and
 #   scripts/notarize-macos.sh, between `dist build` and the upload. dist-workspace.toml does not
 #   set `macos-sign`: dist 0.33.1 does not pass `--timestamp`, and notarization needs a secure
-#   timestamp, which codesign(1) does not promise without it.
+#   timestamp, which codesign(1) does not promise without it;
+# - the macOS jobs of a tag and `publish-homebrew-formula` use the `release` environment, and the
+#   tap checkout uses a deploy key instead of a token.
 #
 # Signing on a version tag needs six secrets: CODESIGN_IDENTITY (the Developer ID Application
 # certificate's name), CODESIGN_CERTIFICATE (its .p12 file, base64), CODESIGN_CERTIFICATE_PASSWORD,
@@ -117,6 +123,8 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix }}
     runs-on: ${{ matrix.runner }}
+    # Only the macOS jobs of a tag read secrets. An empty name means no environment.
+    environment: ${{ github.event_name == 'push' && startsWith(matrix.runner, 'macos') && 'release' || '' }}
     env:
       BUILD_MANIFEST_NAME: target/distrib/${{ join(matrix.targets, '-') }}-dist-manifest.json
     steps:
@@ -273,28 +281,29 @@ jobs:
           gh release create "$TAG" --target "$RELEASE_COMMIT" --prerelease="$PRERELEASE" \
             --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" target/distrib/*
 
-  # On a tag only: commits the formula to the tap with the tap's own token.
+  # On a tag only: commits the formula to the tap with the tap's deploy key.
   publish-homebrew-formula:
     needs:
       - plan
       - host
     if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases }}
     runs-on: ubuntu-22.04
+    environment: release
     env:
       PLAN: ${{ needs.plan.outputs.val }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The push below uses this token.
+          # The push below uses this key.
           persist-credentials: true
           repository: 9bits-labs/homebrew-tap
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          ssh-key: ${{ secrets.HOMEBREW_TAP_KEY }}
       - name: Fetch the formula
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: artifacts-build-global
           path: Formula/
-      # formula-rehearsal.yml runs this step by its name, against a branch of the tap.
+      # formula-rehearsal.yml runs this step by its name, against a local copy of the tap.
       - name: Commit the formula
         run: |
           git config --global user.name "github-actions[bot]"

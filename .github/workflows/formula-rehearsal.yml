@@ -1,9 +1,9 @@
 # Rehearses the `publish-homebrew-formula` job of release.yml. dist runs that job only for a
 # stable tag, so without this its first run would be the first stable release. This workflow runs
-# the job's own commit step, read from release.yml, on the job's runner, against the job's tap
-# and with the same token, but on a branch of its own: `brew install` reads the tap's default
-# branch, so users see nothing. Then Homebrew on Linux and macOS installs the formula from that
-# branch and runs the binary, and the branch is deleted.
+# the job's own commit step, read from release.yml, on the job's runner, against a local copy of
+# the job's tap. Then Homebrew on Linux and macOS installs the formula from that copy and runs the
+# binary. It needs no secret and changes nothing in the tap, so it does not test the deploy key
+# that the real job pushes with.
 #
 # The formula is the one in the newest release (or the `tag` input), and that release's
 # dist-manifest.json stands in for the plan. It runs for each pull request that changes
@@ -25,10 +25,9 @@ on:
 permissions:
   contents: read
 
-# One run at a time: each run pushes a branch to the tap and deletes it.
 concurrency:
-  group: formula-rehearsal
-  cancel-in-progress: false
+  group: formula-rehearsal-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   RELEASE_YML: .github/workflows/release.yml
@@ -36,14 +35,11 @@ env:
 jobs:
   read:
     name: read the job
-    # A pull request from a fork gets no secrets, and the push needs one.
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     outputs:
       runner: ${{ steps.job.outputs.runner }}
       tap-repo: ${{ steps.job.outputs.tap-repo }}
       tag: ${{ steps.job.outputs.tag }}
-      branch: ${{ steps.job.outputs.branch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,7 +67,6 @@ jobs:
             echo "runner=$runner"
             echo "tap-repo=$tap_repo"
             echo "tag=$tag"
-            echo "branch=rehearsal/$GITHUB_RUN_ID"
           } >> "$GITHUB_OUTPUT"
 
   publish:
@@ -79,33 +74,30 @@ jobs:
     needs: read
     runs-on: ${{ needs.read.outputs.runner }}
     env:
+      TAP_REPO: ${{ needs.read.outputs.tap-repo }}
       TAG: ${{ needs.read.outputs.tag }}
-      BRANCH: ${{ needs.read.outputs.branch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           path: bitfort
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # The push below uses this token, as in release.yml.
-          persist-credentials: true
-          repository: ${{ needs.read.outputs.tap-repo }}
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          path: tap
-      # An orphan branch starts empty. The tap holds the formula of the newest stable release, so
-      # on a branch from it the download refuses to overwrite the file, and an overwrite leaves the
-      # commit step with no change to commit.
-      - name: Start an empty branch
-        working-directory: tap
-        run: git switch --orphan "$BRANCH"
+      # The tap already holds the formula of the newest stable release. Without the removal, the
+      # commit step has no change to commit.
+      - name: Copy the tap, without its formula
+        run: |
+          git clone --quiet --bare "https://github.com/$TAP_REPO.git" "$RUNNER_TEMP/tap.git"
+          git clone --quiet "$RUNNER_TEMP/tap.git" tap
+          cd tap
+          git rm -r --quiet Formula
+          git -c user.name=rehearsal -c user.email=rehearsal@localhost commit --quiet -m "Remove the formula"
+          git push --quiet
       - name: Fetch the formula and the manifest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.rb' -D tap/Formula
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p dist-manifest.json -D "$RUNNER_TEMP"
-      - name: Run release.yml's commit step on the branch
+      - name: Run release.yml's commit step on the copy
         run: |
           script=$RUNNER_TEMP/commit-formula.sh
           yq '.jobs."publish-homebrew-formula".steps[] | select(.name == "Commit the formula") | .run' \
@@ -117,10 +109,14 @@ jobs:
           PLAN=$(cat "$RUNNER_TEMP/dist-manifest.json")
           export PLAN
           cd tap
-          # The step ends with a bare `git push`, which this sends to a branch of the same name.
-          git config push.default current
           # The shell a `run:` step gets by default.
           bash -e "$script"
+      - name: Pack the copy
+        run: git -C "$RUNNER_TEMP/tap.git" bundle create "$RUNNER_TEMP/tap.bundle" main
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tap
+          path: ${{ runner.temp }}/tap.bundle
 
   install:
     name: brew install (${{ matrix.os }})
@@ -133,13 +129,15 @@ jobs:
     env:
       TAP_REPO: ${{ needs.read.outputs.tap-repo }}
       TAG: ${{ needs.read.outputs.tag }}
-      BRANCH: ${{ needs.read.outputs.branch }}
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
       # Keeps these test installs out of Homebrew's public install counts of the tap.
       HOMEBREW_NO_ANALYTICS: "1"
     steps:
-      - name: Install the formula from the branch and run it
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tap
+      - name: Install the formula from the copy and run it
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
@@ -149,7 +147,7 @@ jobs:
           tap=$owner/${repo#homebrew-}
           brew tap "$tap"
           tap_dir=$(brew --repository "$tap")
-          git -C "$tap_dir" fetch --quiet origin "$BRANCH"
+          git -C "$tap_dir" fetch --quiet "$PWD/tap.bundle" main
           git -C "$tap_dir" checkout --quiet --detach FETCH_HEAD
           brew install "$tap/bitfort"
           version=$(bitfort --version)
@@ -157,23 +155,4 @@ jobs:
           if [ "$version" != "bitfort ${TAG#v}" ]; then
             echo "::error::expected bitfort ${TAG#v}"
             exit 1
-          fi
-
-  cleanup:
-    name: delete the branch
-    needs: [read, publish, install]
-    if: always() && needs.read.result == 'success'
-    runs-on: ubuntu-latest
-    env:
-      BRANCH: ${{ needs.read.outputs.branch }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # The branch deletion below uses this token.
-          persist-credentials: true
-          repository: ${{ needs.read.outputs.tap-repo }}
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-      - run: |
-          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null; then
-            git push origin --delete "$BRANCH"
           fi

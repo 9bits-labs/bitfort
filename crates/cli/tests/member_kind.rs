@@ -39,6 +39,9 @@ fn kinds(dir: &Path, env: &str) -> String {
 fn invite(name: &str, kind: Option<&str>) -> String {
     let id = Identity::generate().unwrap();
     let mut invite = Invite::from_identity(&id, name, Kind::PERSON);
+    if kind.is_none() {
+        invite.pq_pubkey = None;
+    }
     invite.kind = kind.map(|kind| Kind::try_from(kind.to_string()).unwrap());
     invite.encode().unwrap()
 }
@@ -109,7 +112,7 @@ fn keygen_and_identity_new_propose_a_kind() {
             Ok(json) => json["invite"].as_str().unwrap().to_string(),
             Err(_) => String::from_utf8(out).unwrap(),
         };
-        assert!(blob.starts_with("bfinvite2:"), "{blob}");
+        assert!(blob.starts_with("bfinvite3:"), "{blob}");
         let invite = Invite::decode(&blob).unwrap();
         assert_eq!(invite.kind.unwrap().as_str(), kind, "{args:?}");
     }

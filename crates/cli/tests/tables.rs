@@ -54,7 +54,7 @@ fn member_list_is_stable_and_headerless_when_piped() {
         .assert()
         .success()
         .stdout(predicate::str::contains("maintainer"))
-        .stdout(predicate::str::contains("bfk1:"))
+        .stdout(predicate::str::contains("bfk2:"))
         .stdout(predicate::str::contains("ROSTER").not())
         .stdout(predicate::str::contains("(you)").not());
 }

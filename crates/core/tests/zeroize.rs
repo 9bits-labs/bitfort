@@ -81,7 +81,8 @@ fn seen(marker: &[u8]) -> &'static AtomicBool {
 /// would also do. A plain `String` is freed unwiped, so this one must be seen.
 #[test]
 fn the_allocator_sees_a_string_freed_unwiped() {
-    drop(String::from("zeroize-check-0b5e"));
+    // This package is built with optimization, which removes a string that nothing reads.
+    drop(std::hint::black_box(String::from("zeroize-check-0b5e")));
     assert!(seen(SELF_CHECK).load(Ordering::SeqCst));
 }
 
@@ -151,6 +152,7 @@ fn decrypt_wipes_a_payload_it_refuses() {
         name: "alice".to_string(),
         enc_pubkey: alice.enc_pubkey(),
         sign_pubkey: alice.sign_pubkey(),
+        pq_pubkey: None,
         role: Role::Maintainer,
         kind: Some(Kind::PERSON),
         added_by: "test".to_string(),
@@ -183,7 +185,10 @@ fn a_signing_key_leaves_no_copy_of_its_seed() {
     let bad = format!("{}B{}", &sign[..42], &sign[43..]);
     let enc = Identity::generate().unwrap().enc_secret();
 
-    drop(Identity::from_secret_strings(&enc, &sign).unwrap());
+    let identity = Identity::from_secret_strings(&enc, &sign).unwrap();
+    identity.pq_pubkey();
+    drop(identity.sign_secret());
+    drop(identity);
     assert!(Identity::from_secret_strings(&enc, &bad).is_err());
     assert!(!seen(SIGN).load(Ordering::SeqCst));
 }

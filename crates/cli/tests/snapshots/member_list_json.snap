@@ -6,14 +6,14 @@ source: crates/cli/tests/snapshots.rs
   "member_count": 2,
   "members": [
     {
-      "fingerprint": "bfk1:369f6f8d3cbc4c18c76afccacc9660a9",
+      "fingerprint": "bfk2:e8a229e8365a45feb71cb8edebaa3837",
       "kind": "service",
       "name": "ada",
       "role": "maintainer",
       "you": true
     },
     {
-      "fingerprint": "bfk1:194ebdc19e1d6e9d9a4bc109bd72b355",
+      "fingerprint": "bfk2:20604fedbb22b203bbad776f544896c8",
       "kind": "service",
       "name": "bob",
       "role": "member",

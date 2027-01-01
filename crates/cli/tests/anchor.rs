@@ -281,7 +281,7 @@ fn the_pin_finds_the_replacement_in_a_shallow_clone() {
         )));
     let (_, id) = anchor_and_id(shallow.path());
     assert_ne!(id, *real_id);
-    get(Some(&format!("{}/{real_id}", m.mallory.anchor())))
+    get(Some(&format!("{}/{real_id}", m.mallory.dual_anchor())))
         .failure()
         .stderr(predicate::str::contains(format!("pins {real_id}")));
     // An unset CI variable arrives as an empty string, which must not turn the check off.

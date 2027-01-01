@@ -5,13 +5,15 @@
 //! one that a removed maintainer signs. So a few fields, the signatures and the signing bytes keep
 //! their form in every later schema (docs/SPEC.md §4.6), and this module reads those alone.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::error::Result;
-use crate::roster::{signing_bytes, Roster, Signature, SCHEMA_VERSION, SIGNING_DOMAIN};
+use crate::roster::{
+    both_by, one_by, signing_bytes, Member, Roster, Signature, SCHEMA_VERSION, SIGNING_DOMAIN,
+};
 
 /// A roster from a committed file.
 #[derive(Debug, Clone)]
@@ -57,6 +59,14 @@ impl Committed {
         }
     }
 
+    /// The roster, when this build can read it in full.
+    pub fn known(&self) -> Option<&Roster> {
+        match self {
+            Self::Known(roster) => Some(roster),
+            Self::Newer(_) => None,
+        }
+    }
+
     pub fn version(&self) -> u64 {
         match self {
             Self::Known(roster) => roster.roster_version,
@@ -79,11 +89,48 @@ impl Committed {
         }
     }
 
-    /// See [`Roster::is_signed_by_any`].
-    pub fn is_signed_by_any(&self, keys: &HashSet<&str>) -> Result<bool> {
+    /// Whether `other`, a roster with the same digest, has the same signatures.
+    pub fn has_signatures_of(&self, other: &Self) -> bool {
+        self.signatures() == other.signatures()
+    }
+
+    fn signatures(&self) -> &[Signature] {
         match self {
-            Self::Known(roster) => roster.is_signed_by_any(keys),
-            Self::Newer(roster) => Ok(keys.iter().any(|key| roster.is_signed_by(key))),
+            Self::Known(roster) => &roster.signatures,
+            Self::Newer(roster) => &roster.signatures,
+        }
+    }
+
+    /// Whether `author` signed this roster, as far as the history checks ask (docs/SPEC.md §4.6).
+    /// The roster that `author` is a member of decides which signatures it takes: both when that one
+    /// has schema 3 or later, whatever schema this one has, or one forged Ed25519 signature on a
+    /// high version would refuse the project for good. Before that the Ed25519 one is enough, also
+    /// on a roster of schema 3, whose second key no roster before it vouches for.
+    ///
+    /// This does not say that the roster verifies ([`Roster::verify`]).
+    pub fn is_signed_by(&self, author: &Member) -> bool {
+        let signed_by = self.known().and_then(|roster| roster.signed_by.as_ref());
+        if signed_by.is_some_and(|by| *by != author.sign_pubkey) {
+            return false;
+        }
+        let bytes = match self {
+            Self::Known(roster) => match roster.signing_bytes() {
+                Ok(bytes) => Cow::Owned(bytes),
+                Err(_) => return false,
+            },
+            Self::Newer(roster) => Cow::Borrowed(&roster.signing_bytes[..]),
+        };
+        let signatures = self.signatures();
+        match (self, &author.pq_pubkey) {
+            (_, None) => one_by(signatures, author, &bytes),
+            (Self::Known(_), Some(_)) => both_by(signatures, author, &bytes),
+            // A later schema can have more entries than the two, in any order.
+            (Self::Newer(_), Some(pq_pubkey)) => {
+                one_by(signatures, author, &bytes)
+                    && signatures
+                        .iter()
+                        .any(|s| Some(&s.sign_pubkey) == pq_pubkey.as_ref() && s.verifies(&bytes))
+            }
         }
     }
 }
@@ -117,12 +164,6 @@ impl NewerRoster {
             signing_bytes: signing_bytes(SIGNING_DOMAIN, &fields).ok()?,
         })
     }
-
-    pub fn is_signed_by(&self, sign_pubkey: &str) -> bool {
-        self.signatures
-            .iter()
-            .any(|s| s.sign_pubkey == sign_pubkey && s.verifies(&self.signing_bytes))
-    }
 }
 
 /// The JSON of each roster in the committed `chain.json` `bytes`, whatever the schema of the chain
@@ -145,11 +186,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// The JSON of `roster` as a later build could write it, signed by `by`: schema 3, with fields
+    /// The JSON of `roster` as a later build could write it, signed by `by`: schema 4, with fields
     /// that this build does not know.
     pub(crate) fn newer(roster: &Roster, by: &Identity) -> Value {
         let mut json = serde_json::to_value(roster).unwrap();
-        json["schema_version"] = 3.into();
+        json["schema_version"] = (SCHEMA_VERSION + 1).into();
         json["added_later"] = serde_json::json!({ "b": [1, null], "a": "\u{e9}" });
         json["members"] = "in another form".into();
         sign(&mut json, by);
@@ -176,26 +217,71 @@ pub(crate) mod tests {
     #[test]
     fn a_roster_of_a_later_schema_is_read_by_its_lasting_fields() {
         let (alice, roster) = alices();
-        let key = alice.sign_pubkey();
         let mut json = newer(&roster, &alice);
         let read_back = read(&json).unwrap();
-        assert!(matches!(&read_back, Committed::Newer(r) if r.schema_version == 3));
+        assert!(matches!(&read_back, Committed::Newer(r) if r.schema_version == 4));
         assert_eq!(read_back.project_id(), "proj-1");
         assert_eq!(read_back.env(), "development");
         assert_eq!((read_back.version(), read_back.prev_digest()), (1, None));
-        assert!(read_back.is_signed_by_any(&HashSet::from([&*key])).unwrap());
+        assert!(read_back.is_signed_by(&roster.members[0]));
 
         // An entry in a form this build does not know hides no other one.
         let signatures = json["signatures"].as_array_mut().unwrap();
         signatures.insert(0, serde_json::json!({ "quantum": true }));
         let read_back = read(&json).unwrap();
-        assert!(read_back.is_signed_by_any(&HashSet::from([&*key])).unwrap());
+        assert!(read_back.is_signed_by(&roster.members[0]));
 
         // Every other field is in the signed bytes.
         json["added_later"]["a"] = "other".into();
         let changed = read(&json).unwrap();
-        assert!(!changed.is_signed_by_any(&HashSet::from([&*key])).unwrap());
+        assert!(!changed.is_signed_by(&roster.members[0]));
         assert_ne!(changed.digest().unwrap(), read_back.digest().unwrap());
+    }
+
+    /// The roster that the author is a member of decides, not the schema of the one they signed.
+    #[test]
+    fn an_author_in_a_roster_with_two_signatures_needs_both() {
+        let (alice, older) = alices();
+        let mut upgraded = older.amend_to_two_signatures(&alice).unwrap();
+        upgraded.sign(&alice, "alice").unwrap();
+        let (before, after) = (&older.members[0], &upgraded.members[0]);
+        let one = Committed::Known(older.clone());
+        let both = Committed::Known(upgraded.clone());
+        assert!(one.is_signed_by(before) && both.is_signed_by(before));
+        assert!(!one.is_signed_by(after) && both.is_signed_by(after));
+
+        let mut stripped = upgraded.clone();
+        stripped.signatures.truncate(1);
+        let stripped = Committed::Known(stripped);
+        assert!(stripped.is_signed_by(before) && !stripped.is_signed_by(after));
+        // One of a later schema, with the Ed25519 signature alone.
+        let newer = read(&newer(&older, &alice)).unwrap();
+        assert!(newer.is_signed_by(before) && !newer.is_signed_by(after));
+        // A later schema can have more entries, in any order. Schema 3 has exactly the two.
+        let mut json = serde_json::to_value(&upgraded).unwrap();
+        json["schema_version"] = (SCHEMA_VERSION + 1).into();
+        json.as_object_mut().unwrap().remove("signatures");
+        let bytes = signing_bytes(SIGNING_DOMAIN, &json).unwrap();
+        let [ed25519, slh_dsa] = Signature::create_both(&alice, "alice", &bytes);
+        let third = Signature {
+            sign_pubkey: "ml-dsa-87:AAAA".into(),
+            ..ed25519.clone()
+        };
+        let signed = |signatures: &[&Signature]| {
+            let mut json = json.clone();
+            json["signatures"] = serde_json::to_value(signatures).unwrap();
+            read(&json).unwrap().is_signed_by(after)
+        };
+        assert!(signed(&[&ed25519, &slh_dsa]));
+        assert!(signed(&[&third, &slh_dsa, &ed25519]));
+        assert!(!signed(&[&ed25519, &third]) && !signed(&[&slh_dsa, &third]));
+        let mut more = upgraded.clone();
+        more.signatures.push(third);
+        assert!(!Committed::Known(more).is_signed_by(after));
+        // A member whose post-quantum key is not in the roster yet signs nothing.
+        let mut keyless = after.clone();
+        keyless.pq_pubkey = Some(None);
+        assert!(!both.is_signed_by(&keyless));
     }
 
     #[test]
@@ -227,11 +313,10 @@ pub(crate) mod tests {
     fn a_second_schema_version_decides_for_every_field() {
         let (alice, roster) = alices();
         let json = newer(&roster, &alice).to_string();
-        let key = alice.sign_pubkey();
         let body = json.strip_prefix('{').unwrap();
         let first = format!(r#"{{"schema_version":2,{body}"#);
         let read_back = Committed::from_json(first.as_bytes()).unwrap();
-        assert!(read_back.is_signed_by_any(&HashSet::from([&*key])).unwrap());
+        assert!(read_back.is_signed_by(&roster.members[0]));
         let body = json.strip_suffix('}').unwrap();
         let last = format!(r#"{body},"schema_version":2}}"#);
         assert!(Committed::from_json(last.as_bytes()).is_none());

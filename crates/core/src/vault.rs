@@ -27,11 +27,12 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::chain::Chain;
 use crate::error::{Error, Result};
 use crate::identity::{DecryptionKey, Identity};
-use crate::roster::{display_name, Kind, Roster, Signature};
+use crate::roster::{both_by, display_name, one_by, present, Kind, Roster, Signature, DUAL_SCHEMA};
 
-/// Current on-disk payload schema. A payload of version 1, which bitfort wrote before 0.4.0, holds
+/// Current on-disk payload schema. A payload has two signatures from version 3 on, and that version
+/// exactly when its roster does ([`Roster::has_two_signatures`]). A payload of version 1, which bitfort wrote before 0.4.0, holds
 /// no `roster_digest`; it is still read, under the rule of docs/SPEC.md §4.6.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Domain-separation tag prepended to the JCS bytes before signing, so a vault signature
 /// can never be confused with a signature over a roster or any other BitFort payload.
@@ -81,6 +82,8 @@ pub struct Provenance {
     pub sign_pubkey: String,
     pub roster_version: u64,
     pub written_at: String,
+    /// Whether the roster it was written for has two signatures, and so has the payload.
+    pub(crate) two_signatures: bool,
 }
 
 /// How a vault's `roster_version` stands against the roster on disk.
@@ -151,8 +154,10 @@ pub(crate) struct VaultFile {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct NamedRoster {
     pub digest: String,
-    /// The public key that signed the payload.
+    /// The Ed25519 public key that signed the payload.
     pub signer: String,
+    /// The post-quantum key that signed it too, from schema 3 on.
+    pub pq_signer: Option<String>,
 }
 
 /// Names only. A derived `Debug` puts every secret into whatever prints it - a panic
@@ -227,10 +232,24 @@ struct Document<'a> {
     roster_digest: Option<Cow<'a, str>>,
     vars: Cow<'a, Secrets>,
     written_at: Cow<'a, str>,
-    signature: Signature,
+    /// The one signature of a payload before schema 3, which has none of the next field. `None`
+    /// also in a payload that is not signed yet.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    signature: Option<Signature>,
+    /// The Ed25519 signature and the SLH-DSA one, from schema 3 on.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    signatures: Option<[Signature; 2]>,
 }
 
-/// The subset of the payload that is signed: everything except `signature`. Serialized via
+/// The subset of the payload that is signed: everything except the signatures. Serialized via
 /// JCS, so the field order here is irrelevant.
 ///
 /// `project_id` and `env` bind the payload to one environment of one project, which is what
@@ -264,7 +283,7 @@ impl Document<'_> {
     }
 
     /// This document's signing bytes, built one way whether they are about to be signed or about
-    /// to be verified. `signature` is not in them - which is also why a document may be signed
+    /// to be verified. The signatures are not in them - which is also why a document may be signed
     /// after it is built, from exactly the fields that get written.
     fn signing_bytes(&self) -> Result<Vec<u8>> {
         let fields = SigningViewV1 {
@@ -285,30 +304,62 @@ impl Document<'_> {
         crate::roster::signing_bytes(SIGNING_DOMAIN, &view)
     }
 
-    /// The hash of the signed content (`signing_bytes`), the signing key and the 64 bytes of the
+    /// The signatures, in the form of the schema: one, or two from schema 3 on.
+    fn signatures(&self) -> Result<&[Signature]> {
+        match (&self.signature, &self.signatures) {
+            (Some(one), None) if self.schema_version < DUAL_SCHEMA => Ok(std::slice::from_ref(one)),
+            (None, Some(two)) if self.schema_version >= DUAL_SCHEMA => Ok(two),
+            _ => Err(Error::VaultOrigin(format!(
+                "the vault does not have the signatures of its schema v{}",
+                self.schema_version
+            ))),
+        }
+    }
+
+    /// Sign this document as `identity`, in the form of its schema.
+    fn sign(&mut self, identity: &Identity, signer: impl Into<String>) -> Result<()> {
+        let bytes = Zeroizing::new(self.signing_bytes()?);
+        if self.schema_version >= DUAL_SCHEMA {
+            self.signatures = Some(Signature::create_both(identity, signer, &bytes));
+        } else {
+            self.signature = Some(Signature::create(identity, signer, &bytes));
+        }
+        Ok(())
+    }
+
+    /// The hash of the signed content (`signing_bytes`), the signing key and the bytes of the
     /// signature, which two files share only when they hold the same signed payload. `None` when
-    /// the signature is not 64 bytes. It tells whoever holds it whether a guess of a value is
-    /// right, so it stays in memory.
+    /// the signature does not have its length. It tells whoever holds it whether a guess of a value
+    /// is right, so it stays in memory.
+    ///
+    /// With two signatures, the SLH-DSA one alone counts. Whoever forges Ed25519 can sign an old
+    /// payload again, and with those bytes here it would pass for one that was never replaced.
     fn payload_id(&self, signing_bytes: &[u8]) -> Option<[u8; 32]> {
+        let signature = self.signatures().ok()?.last()?;
         let mut hasher = Sha256::new();
-        hasher.update(self.signature.bytes()?);
-        hasher.update(Sha256::digest(self.signature.sign_pubkey.as_bytes()));
+        hasher.update(signature.bytes()?);
+        hasher.update(Sha256::digest(signature.sign_pubkey.as_bytes()));
         hasher.update(signing_bytes);
         Some(hasher.finalize().into())
     }
 
     /// The [`VaultFile`] of `armored`, the file this document was read from.
     fn file(&self, armored: &[u8], signing_bytes: &[u8]) -> Option<VaultFile> {
+        let signatures = self.signatures().ok()?;
         Some(VaultFile {
             version: version(armored)?,
             payload: self.payload_id(signing_bytes)?,
             named_roster: self
                 .roster_digest
                 .as_deref()
-                .filter(|_| self.names_roster_by_digest() && self.signature.verifies(signing_bytes))
+                .filter(|_| {
+                    self.names_roster_by_digest()
+                        && signatures.iter().all(|s| s.verifies(signing_bytes))
+                })
                 .map(|digest| NamedRoster {
                     digest: digest.to_string(),
-                    signer: self.signature.sign_pubkey.clone(),
+                    signer: signatures[0].sign_pubkey.clone(),
+                    pq_signer: signatures.get(1).map(|s| s.sign_pubkey.clone()),
                 }),
         })
     }
@@ -591,23 +642,31 @@ impl Vault {
                 roster.env
             ))
         })?;
+        let dual = roster.has_two_signatures();
+        if dual && member.pq_pubkey() != Some(&identity.pq_pubkey()) {
+            return Err(Error::Encrypt(format!(
+                "the '{}' roster does not have the post-quantum key of this identity, so nobody \
+                 could verify a vault that it signs; send the invite that `bitfort keygen` prints \
+                 to a maintainer",
+                roster.env
+            )));
+        }
 
         // Build the document first and sign it second, from its own signing view. The bytes
         // that get signed are then literally the ones that get written, rather than a second
-        // copy of the same fields that a later edit could let drift (invariant 4). The
-        // placeholder never reaches the signature: `signing_bytes` does not include it.
+        // copy of the same fields that a later edit could let drift (invariant 4).
         let mut document = Document {
-            schema_version: SCHEMA_VERSION,
+            schema_version: if dual { DUAL_SCHEMA } else { 2 },
             project_id: Cow::Borrowed(&roster.project_id),
             env: Cow::Borrowed(&self.env),
             roster_version: roster.roster_version,
             roster_digest: Some(Cow::Owned(roster.digest()?)),
             vars: Cow::Borrowed(&self.vars),
             written_at: Cow::Owned(crate::clock::now_rfc3339_after(&self.written_after)),
-            signature: Signature::placeholder(),
+            signature: None,
+            signatures: None,
         };
-        document.signature =
-            Signature::create(identity, member.name.clone(), &document.signing_bytes()?);
+        document.sign(identity, member.name.clone())?;
 
         // Zeroized on drop for the same reason as the decrypt buffer: this is the whole
         // environment in plaintext, one serialization step before it becomes ciphertext.
@@ -640,7 +699,24 @@ impl Vault {
     /// an authentic file a forgery and leave the environment with no repair. Staleness is a
     /// separate question, answered by [`Drift`] and refused by the caller everywhere except
     /// `rotate`, which exists to re-sign such a vault.
+    ///
+    /// A vault with one signature is refused when `current` has two, whatever roster it names.
     pub fn decrypt(
+        armored: &str,
+        key: &impl AsRef<DecryptionKey>,
+        current: &Roster,
+        chain: &Chain,
+        expected_env: &str,
+    ) -> Result<Self> {
+        let vault = Self::decrypt_ancestor(armored, key, current, chain, expected_env)?;
+        vault.refuse_one_signature(current)?;
+        Ok(vault)
+    }
+
+    /// [`Self::decrypt`] for the common ancestor of a merge, which can be from before the upgrade to
+    /// two signatures. It says only which side changed a value, so it gives none out
+    /// (docs/SPEC.md §4.6).
+    pub(crate) fn decrypt_ancestor(
         armored: &str,
         key: &impl AsRef<DecryptionKey>,
         current: &Roster,
@@ -692,11 +768,21 @@ impl Vault {
             chain.roster_at(document.roster_version)
         };
         let roster = written_for.unwrap_or(current);
+        // An Ed25519 signature alone gives no value to a reader of a roster with two signatures,
+        // with or without a git history to compare with (docs/SPEC.md §4.4).
+        if (document.schema_version >= DUAL_SCHEMA) != roster.has_two_signatures() {
+            return Err(Error::VaultOrigin(format!(
+                "the '{expected_env}' vault has schema v{}, which does not go with schema v{} of \
+                 roster v{}. Take the environment folder whole from one commit.",
+                document.schema_version, roster.schema_version, roster.roster_version
+            )));
+        }
+        let signatures = document.signatures()?;
 
         // The name comes from the roster, not from the payload: `signature.signer` is a
         // display field outside the signed bytes, so only the key it names is trustworthy.
         let member = roster
-            .member_by_sign_pubkey(&document.signature.sign_pubkey)
+            .member_by_sign_pubkey(&signatures[0].sign_pubkey)
             .ok_or_else(|| {
                 Error::VaultOrigin(format!(
                     "the '{expected_env}' vault was signed by a key that is not in roster v{}, \
@@ -707,7 +793,12 @@ impl Vault {
                 ))
             })?;
         let signing_bytes = Zeroizing::new(document.signing_bytes()?);
-        if !document.signature.verifies(&signing_bytes) {
+        let verifies = if roster.has_two_signatures() {
+            both_by(signatures, member, &signing_bytes)
+        } else {
+            one_by(signatures, member, &signing_bytes)
+        };
+        if !verifies {
             return Err(Error::VaultOrigin(format!(
                 "the '{expected_env}' vault's signature does not verify; its contents were \
                  modified after '{}' signed it",
@@ -757,6 +848,7 @@ impl Vault {
         }
 
         let file = document.file(armored.as_bytes(), &signing_bytes);
+        let sign_pubkey = signatures[0].sign_pubkey.clone();
         let vars = document.vars.into_owned();
         let admitted = vars
             .keys()
@@ -773,11 +865,28 @@ impl Vault {
             provenance: Some(Provenance {
                 signer: member.name.clone(),
                 kind: member.kind(),
-                sign_pubkey: document.signature.sign_pubkey,
+                sign_pubkey,
                 roster_version: document.roster_version,
+                two_signatures: roster.has_two_signatures(),
                 written_at: document.written_at.into_owned(),
             }),
         })
+    }
+
+    /// Refuse this vault, whose signature by the roster it was written for is good, when that roster
+    /// has one signature and `current` has two. Whoever forges Ed25519 can sign one like it.
+    fn refuse_one_signature(&self, current: &Roster) -> Result<()> {
+        let two = self.provenance.as_ref().is_none_or(|p| p.two_signatures);
+        if two || !current.has_two_signatures() {
+            return Ok(());
+        }
+        Err(Error::VaultOrigin(format!(
+            "the '{}' vault has one signature, and roster v{} has two. Someone put an older vault \
+             back, or `bitfort rotate --upgrade` stopped before it wrote this one. Restore the \
+             newer vault from git history. If there is none, the person who ran the upgrade runs it \
+             again.",
+            self.env, current.roster_version
+        )))
     }
 
     /// How this vault's `roster_version` stands against `roster`. A vault built in memory has
@@ -890,6 +999,7 @@ mod format_vectors {
             name: name.into(),
             enc_pubkey: id.enc_pubkey(),
             sign_pubkey: id.sign_pubkey(),
+            pq_pubkey: None,
             role,
             kind,
             added_by: "ada".into(),
@@ -937,6 +1047,23 @@ mod format_vectors {
         (v1, signed_by_a(v2))
     }
 
+    /// A v1 of schema 3 whose maintainer A has a post-quantum key, and whose member B has none.
+    fn roster_of_schema_3() -> Roster {
+        let (a, b) = identities();
+        let ada = Member {
+            pq_pubkey: Some(Some(a.pq_pubkey())),
+            ..member(&a, "ada", Role::Maintainer, Some(Kind::PERSON))
+        };
+        let bob = Member {
+            pq_pubkey: Some(None),
+            ..member(&b, "bob", Role::Member, Some(Kind::AGENT))
+        };
+        let mut v1 = signed_by_a(Roster::new_v1(PROJECT_ID, ENV, vec![ada, bob]));
+        let bytes = v1.signing_bytes().unwrap();
+        v1.signatures = Signature::create_both(&a, "ada", &bytes).into();
+        v1
+    }
+
     /// The vault payload as `encrypt` builds it, with the clock pinned so the bytes are
     /// reproducible. `encrypt` itself stamps the real time and produces randomised
     /// ciphertext, so the vector covers the payload, which is what a signature is over.
@@ -948,16 +1075,17 @@ mod format_vectors {
             "postgres://localhost/app".to_string(),
         );
         let mut doc = Document {
-            schema_version: SCHEMA_VERSION,
+            schema_version: roster.schema_version.max(2),
             project_id: Cow::Owned(roster.project_id.clone()),
             env: Cow::Owned(roster.env.clone()),
             roster_version: roster.roster_version,
             roster_digest: Some(Cow::Owned(roster.digest().unwrap())),
             vars: Cow::Owned(Secrets(vars)),
             written_at: Cow::Owned(WRITTEN_AT.to_string()),
-            signature: Signature::placeholder(),
+            signature: None,
+            signatures: None,
         };
-        doc.signature = Signature::create(signer, signer_name, &doc.signing_bytes().unwrap());
+        doc.sign(signer, signer_name).unwrap();
         doc
     }
 
@@ -1143,7 +1271,7 @@ mod format_vectors {
             expected
         );
         assert_eq!(doc.signing_bytes().unwrap().len(), 318);
-        assert_eq!(doc.signature.signature, "SS7wFTeeGJErailkcJIcg2cnPcit2fq9sQNUJ5m3llbpHoiR2HSnfhwp+eL/oI+CVeWqnpYeZkeOP56fQspUCw==");
+        assert_eq!(doc.signature.as_ref().unwrap().signature, "SS7wFTeeGJErailkcJIcg2cnPcit2fq9sQNUJ5m3llbpHoiR2HSnfhwp+eL/oI+CVeWqnpYeZkeOP56fQspUCw==");
 
         // And the plaintext that gets encrypted is the signed view plus the signature.
         let written = String::from_utf8(serde_jcs::to_vec(&doc).unwrap()).unwrap();
@@ -1165,8 +1293,55 @@ mod format_vectors {
         );
     }
 
+    /// A roster and a vault of schema 3: the `pq_pubkey` of each member, `null` for one whose key the
+    /// roster does not have, and two signatures over the same bytes. Both algorithms are
+    /// deterministic. An SLH-DSA signature is 7,856 bytes, so its SHA-256 stands for it.
+    #[test]
+    fn schema_3_is_pinned() {
+        use sha2::{Digest, Sha256};
+
+        let (a, _) = identities();
+        assert_eq!(
+            a.pq_pubkey(),
+            "slh-dsa-sha2-128s:4cWVWMXuhrPhWamVkI+aSeS0lZSftFZ5Bj+G4qKyiLg="
+        );
+        let roster = roster_of_schema_3();
+        let ada = &roster.members[0];
+        assert_eq!(ada.fingerprint(), "bfk2:e8a229e8365a45feb71cb8edebaa3837");
+        assert_eq!(ada.anchor(), "bf3:240ba7d1394067b9b529472329660312");
+        assert_eq!(
+            roster.digest().unwrap(),
+            "e7c2dfd322b1cccd6bc8034f1f6357e408ef780887226c0b1100050154f4bc6b"
+        );
+        let text = named(&roster.signing_bytes().unwrap());
+        assert!(text.contains(r#""name":"bob","pq_pubkey":null,"role":"member""#));
+
+        let doc = document(&roster, &a, "ada");
+        let vault = doc.signing_bytes().unwrap();
+        assert!(String::from_utf8_lossy(&vault).contains(r#""schema_version":3"#));
+        let hash = |s: &Signature| hex::encode(Sha256::digest(s.bytes().unwrap()));
+        for (signatures, ed25519, slh_dsa) in [
+            (
+                &roster.signatures[..],
+                "047d0fd7115f43689d65e6624e7a2d1532ec9cd1417e54ab03a14df1683a4aa2",
+                "c1b461ee261f4e48e58320d9d27bb16f5d192967df4dd61d5533f937232c711e",
+            ),
+            (
+                doc.signatures().unwrap(),
+                "db5310ce3ef08bfad7709eb612da0ed64c35e5dd830629780fb4edf166584f1f",
+                "8259b88fb03a4e2c96346fdb0600eacfa0784d5e16c9770398f3a0a958ebdce9",
+            ),
+        ] {
+            let [first, second] = signatures else {
+                panic!("not two signatures");
+            };
+            assert_eq!(hash(first), ed25519);
+            assert_eq!(hash(second), slh_dsa);
+        }
+    }
+
     /// The invite blob a new member hands a maintainer: the prefix, then standard base64 of
-    /// the four public fields in this order. It is the one payload that travels outside the
+    /// the five public fields in this order. It is the one payload that travels outside the
     /// repository, so a second implementation has to encode it identically. The blob is too
     /// long to print in `docs/FORMAT.md`, which gives its JSON and this SHA-256 instead.
     #[test]
@@ -1175,10 +1350,30 @@ mod format_vectors {
         use sha2::{Digest, Sha256};
 
         let (a, _) = identities();
-        let blob = crate::invite::Invite::from_identity(&a, "ada", Kind::PERSON)
-            .encode()
+        let mut invite = crate::invite::Invite::from_identity(&a, "ada", Kind::PERSON);
+        let blob = invite.encode().unwrap();
+        let json = crate::identity::B64
+            .decode(blob.strip_prefix("bfinvite3:").unwrap())
             .unwrap();
+        assert_eq!(
+            named(&json),
+            concat!(
+                r#"{"name":"ada","enc_pubkey":"<A enc_pubkey>","#,
+                r#""sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI=","#,
+                r#""pq_pubkey":"slh-dsa-sha2-128s:4cWVWMXuhrPhWamVkI+aSeS0lZSftFZ5Bj+G4qKyiLg=","#,
+                r#""kind":"person"}"#,
+            )
+        );
+        assert_eq!(blob.len(), 2878);
+        assert_eq!(
+            hex::encode(Sha256::digest(&blob)),
+            "d525607842f8475f5b3bdb4534de16c1111c48682ca69a7b4681b9caadb5d5d8"
+        );
+        assert_eq!(crate::invite::Invite::decode(&blob).unwrap(), invite);
 
+        // The form of 0.6, which is read and no longer written: the same without the fifth key.
+        invite.pq_pubkey = None;
+        let blob = invite.encode().unwrap();
         let json = crate::identity::B64
             .decode(blob.strip_prefix("bfinvite2:").unwrap())
             .unwrap();
@@ -1296,6 +1491,41 @@ mod format_vectors {
             println!("signature = {}", roster.signatures[0].signature);
         }
 
+        let roster = roster_of_schema_3();
+        let bytes = roster.signing_bytes().unwrap();
+        println!(
+            "\nschema 3 roster signing bytes ({} bytes):\n{}",
+            bytes.len(),
+            named(&bytes)
+        );
+        let ada = &roster.members[0];
+        println!("A pq_pubkey = {}", a.pq_pubkey());
+        println!("A fingerprint, three keys = {}", ada.fingerprint());
+        println!("A anchor, three keys = {}", ada.anchor());
+        println!("digest = {}", roster.digest().unwrap());
+        let dual = document(&roster, &a, "ada");
+        for (names, signatures) in [
+            (
+                [
+                    "SHA-256 of the Ed25519 signature",
+                    "SHA-256 of the SLH-DSA signature",
+                ],
+                &roster.signatures[..],
+            ),
+            (
+                [
+                    "SHA-256 of the vault Ed25519 signature",
+                    "SHA-256 of the vault SLH-DSA signature",
+                ],
+                dual.signatures().unwrap(),
+            ),
+        ] {
+            for (name, signature) in names.iter().zip(signatures) {
+                let hash = Sha256::digest(signature.bytes().unwrap());
+                println!("{name} = {}", hex::encode(hash));
+            }
+        }
+
         let invite = crate::invite::Invite::from_identity(&a, "ada", Kind::PERSON);
         let blob = invite.encode().unwrap();
         println!(
@@ -1311,7 +1541,10 @@ mod format_vectors {
         let doc_bytes = doc.signing_bytes().unwrap();
         println!("\nvault payload signing bytes ({} bytes):", doc_bytes.len());
         println!("{}", String::from_utf8_lossy(&doc_bytes));
-        println!("vault signature = {}", doc.signature.signature);
+        println!(
+            "vault signature = {}",
+            doc.signature.as_ref().unwrap().signature
+        );
 
         // The decoded age header, so the document can show the stanzas and the grease stanza a
         // recipient counter has to ignore.
@@ -1427,7 +1660,8 @@ mod format_vectors {
                 roster_digest: Some(Cow::Owned(roster_digest.clone())),
                 vars: Cow::Owned(Secrets(vars.clone())),
                 written_at: Cow::Owned(written_at.clone()),
-                signature: Signature::placeholder(),
+                signature: None,
+                signatures: None,
             };
             let mut view = serde_json::json!({
                 "schema_version": schema_version,
@@ -1467,6 +1701,7 @@ mod format_vectors {
                     name,
                     enc_pubkey,
                     sign_pubkey,
+                    pq_pubkey: (schema_version > 2).then_some(None),
                     role: if maintainer { Role::Maintainer } else { Role::Member },
                     kind: (schema_version > 1).then_some(Kind::AGENT),
                     added_by,
@@ -1495,6 +1730,9 @@ mod format_vectors {
                     });
                     if schema_version > 1 {
                         member["kind"] = "agent".into();
+                    }
+                    if schema_version > 2 {
+                        member["pq_pubkey"] = serde_json::Value::Null;
                     }
                     member
                 })
@@ -1590,6 +1828,7 @@ mod tests {
             name: name.to_string(),
             enc_pubkey: id.enc_pubkey(),
             sign_pubkey: id.sign_pubkey(),
+            pq_pubkey: None,
             role: Role::Maintainer,
             kind: Some(Kind::PERSON),
             added_by: "test".to_string(),
@@ -1997,7 +2236,7 @@ mod tests {
         let armored = sample().encrypt(&r, &alice).unwrap();
 
         let mut document = document_of(&armored, &alice);
-        document.signature.signer = "mallory".into();
+        document.signature.as_mut().unwrap().signer = "mallory".into();
         let renamed = reseal(&document, &r.recipients().unwrap());
 
         let out = open(&renamed, &alice, &r, "development").unwrap();
@@ -2016,7 +2255,7 @@ mod tests {
 
         assert!(matches!(
             open(&future, &alice, &r, "development"),
-            Err(Error::UnsupportedSchema("vault", 3, 2))
+            Err(Error::UnsupportedSchema("vault", 4, 3))
         ));
     }
 
@@ -2041,8 +2280,7 @@ mod tests {
 
     /// `document` signed again as `identity`, and encrypted to `roster`.
     fn resign(mut document: Document, identity: &Identity, roster: &Roster) -> String {
-        document.signature =
-            Signature::create(identity, "alice", &document.signing_bytes().unwrap());
+        document.sign(identity, "alice").unwrap();
         reseal(&document, &roster.recipients().unwrap())
     }
 
@@ -2126,6 +2364,133 @@ mod tests {
         assert!(matches!(vault.drift(&r), Drift::Ahead { .. }));
     }
 
+    /// `roster` of the same members in schema 3, where each has a post-quantum key but those in
+    /// `without`.
+    fn dual_roster(members: &[(&Identity, &str)], without: &[&str]) -> Roster {
+        let entries = members.iter().map(|(id, name)| Member {
+            pq_pubkey: Some((!without.contains(name)).then(|| id.pq_pubkey())),
+            ..member(id, name)
+        });
+        let mut roster = Roster::new_v1("proj-1", "development", entries.collect());
+        roster.sign(members[0].0, members[0].1).unwrap();
+        roster
+    }
+
+    #[test]
+    fn a_vault_of_schema_3_needs_both_signatures_of_one_member() {
+        let [alice, bob] = [(); 2].map(|()| Identity::generate().unwrap());
+        let r = dual_roster(&[(&alice, "alice"), (&bob, "bob")], &[]);
+        let armored = sample().encrypt(&r, &alice).unwrap();
+        let opened = open(&armored, &bob, &r, "development").unwrap();
+        assert_eq!(opened.vars(), sample().vars());
+        assert_eq!(opened.provenance().unwrap().signer, "alice");
+        let named = opened.file().unwrap().named_roster.unwrap();
+        assert_eq!(named.pq_signer, Some(alice.pq_pubkey()));
+
+        let genuine = document_of(&armored, &alice);
+        assert!(genuine.schema_version == 3 && genuine.signature.is_none());
+        let bytes = genuine.signing_bytes().unwrap();
+        let [ed, pq] = Signature::create_both(&alice, "alice", &bytes);
+        let [bob_ed, bob_pq] = Signature::create_both(&bob, "bob", &bytes);
+        let forged = Signature {
+            signature: bob_pq.signature.clone(),
+            ..pq.clone()
+        };
+        let with = |one: Option<&Signature>, two: Option<[&Signature; 2]>| {
+            let mut document = document_of(&armored, &alice);
+            document.signature = one.cloned();
+            document.signatures = two.map(|two| two.map(Clone::clone));
+            open(
+                &reseal(&document, &r.recipients().unwrap()),
+                &alice,
+                &r,
+                "development",
+            )
+        };
+        assert!(with(None, Some([&ed, &pq])).is_ok());
+        for (one, two) in [
+            (None, None),
+            (Some(&ed), None),
+            (Some(&ed), Some([&ed, &pq])),
+            (None, Some([&pq, &ed])),
+            (None, Some([&ed, &ed])),
+            (None, Some([&ed, &bob_pq])),
+            (None, Some([&bob_ed, &pq])),
+            (None, Some([&ed, &forged])),
+        ] {
+            let err = with(one, two).unwrap_err();
+            assert!(matches!(err, Error::VaultOrigin(_)), "{err:?}");
+        }
+    }
+
+    /// A member whose post-quantum key the roster does not have reads and does not write, so an
+    /// Ed25519 signature in their name is worth nothing.
+    #[test]
+    fn a_member_without_a_post_quantum_key_in_the_roster_reads_only() {
+        let [alice, bob] = [(); 2].map(|()| Identity::generate().unwrap());
+        let r = dual_roster(&[(&alice, "alice"), (&bob, "bob")], &["bob"]);
+        let armored = sample().encrypt(&r, &alice).unwrap();
+        assert!(open(&armored, &bob, &r, "development").is_ok());
+        let err = sample().encrypt(&r, &bob).unwrap_err().to_string();
+        assert!(err.contains("bitfort keygen"), "{err}");
+        let mut document = document_of(&armored, &bob);
+        document.sign(&bob, "bob").unwrap();
+        let signed = reseal(&document, &r.recipients().unwrap());
+        assert!(open(&signed, &alice, &r, "development").is_err());
+    }
+
+    /// With no git history to compare with, too.
+    #[test]
+    fn the_schema_of_a_vault_goes_with_that_of_its_roster() {
+        let alice = Identity::generate().unwrap();
+        let older = roster(&[(&alice, "alice")]);
+        let dual = dual_roster(&[(&alice, "alice")], &[]);
+        for (written_for, schema, beside) in [(&older, 3, &older), (&dual, 2, &dual)] {
+            let armored = sample().encrypt(written_for, &alice).unwrap();
+            let mut document = document_of(&armored, &alice);
+            document.schema_version = schema;
+            document.signature = None;
+            document.signatures = None;
+            document.sign(&alice, "alice").unwrap();
+            let changed = reseal(&document, &beside.recipients().unwrap());
+            let err = open(&changed, &alice, beside, "development").unwrap_err();
+            assert!(err.to_string().contains("does not go with"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_payload_has_its_signatures_in_the_field_of_its_schema() {
+        let alice = Identity::generate().unwrap();
+        for (r, dual) in [
+            (roster(&[(&alice, "alice")]), false),
+            (dual_roster(&[(&alice, "alice")], &[]), true),
+        ] {
+            let mut document = document_of(&sample().encrypt(&r, &alice).unwrap(), &alice);
+            assert!(document.signatures().is_ok());
+            let bytes = document.signing_bytes().unwrap();
+            document.signature = dual.then(|| Signature::create(&alice, "alice", &bytes));
+            document.signatures = (!dual).then(|| Signature::create_both(&alice, "alice", &bytes));
+            assert!(document.signatures().is_err());
+        }
+    }
+
+    /// Whoever forges Ed25519 can sign an old payload again. It stays the same payload, so the
+    /// history still shows that it was replaced.
+    #[test]
+    fn another_ed25519_signature_does_not_change_the_payload_id() {
+        let [alice, bob] = [(); 2].map(|()| Identity::generate().unwrap());
+        let r = dual_roster(&[(&alice, "alice")], &[]);
+        let armored = sample().encrypt(&r, &alice).unwrap();
+        let mut document = document_of(&armored, &alice);
+        let bytes = document.signing_bytes().unwrap();
+        let id = document.payload_id(&bytes);
+        assert!(id.is_some());
+        document.signatures.as_mut().unwrap()[0] = Signature::create(&bob, "bob", &bytes);
+        assert_eq!(document.payload_id(&bytes), id);
+        document.sign(&bob, "bob").unwrap();
+        assert_ne!(document.payload_id(&bytes), id);
+    }
+
     /// What a committed payload says of its roster counts only when the signature verifies.
     #[test]
     fn a_committed_vault_names_its_roster_only_when_the_signature_verifies() {
@@ -2140,6 +2505,7 @@ mod tests {
         let named = NamedRoster {
             digest: r.digest().unwrap(),
             signer: alice.sign_pubkey(),
+            pq_signer: None,
         };
         assert_eq!(named_roster(&armored), Some(named));
         let mut document = document_of(&armored, &alice);
@@ -2208,8 +2574,7 @@ mod tests {
             .vars
             .to_mut()
             .insert("BAD; touch /tmp/PWNED #".into(), "boom".into());
-        let bytes = document.signing_bytes().unwrap();
-        document.signature = Signature::create(&alice, "alice".to_string(), &bytes);
+        document.sign(&alice, "alice").unwrap();
         let crafted = reseal(&document, &r.recipients().unwrap());
 
         let err = open(&crafted, &alice, &r, "development").unwrap_err();

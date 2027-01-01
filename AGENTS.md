@@ -177,16 +177,22 @@ Load-bearing. A change that breaks one is a regression even if tests pass. Detai
    does not match `BITFORT_ANCHOR` when that is set. The 64-bit `bf1:` form of an anchor is refused
    once the history holds the 128-bit `bf2:` one, which counts only when the keys that signed a
    committed roster v1 give it, and no roster v1 of another anchor with the same 64 bits came before
-   that one (SPEC §4.6). Never decide from `config.toml` which project a
+   that one (SPEC §4.6). The `bf3:` anchor, over three keys, takes the place of an older one only when
+   HEAD's history shows that its holder signed the first two-signature roster of every environment
+   (`crates/core/src/upgrade.rs`), and the older form is refused once one commit shows that in its own
+   history. Those are two questions: with one for both, a merge would make the older format valid
+   again. Never decide from `config.toml` which project a
    commit's vault belongs to: one put beside a rotated vault would hide the rotation.
 4. **Deterministic signing bytes.** Roster and vault signatures are over RFC 8785 JCS with a
    per-payload domain tag, never ad-hoc key sorting - a byte-for-byte mismatch silently breaks
-   verification. A signed field is never conditionally serialized: presence must not depend on
+   verification. From schema 3 on there are two over the same bytes, Ed25519 and SLH-DSA-SHA2-128s,
+   and both must verify: a path that accepts one of them gives up the post-quantum half. A signed field is never conditionally serialized: presence must not depend on
    value.
 5. **The shipped CLI carries no GUI/webview dependency and no licensing code.** Keep
    `bitfort-core` and `bitfort` free of `tauri`/webkit so they load on headless Linux;
    `scripts/check-cli-build.sh` asserts it. The open CLI has no paid tier, license token, or
-   token-signing code.
+   token-signing code. `SigningKey::sign_payload` in `crates/core/src/dual.rs` signs any payload for a
+   labelled use; the binary does not call it, and it knows nothing of tokens or licenses.
 6. **Runtime secret hygiene.** Never log secret values or age identities; zeroize the parent's
    plaintext buffers after spawn (and on the error paths); `run` propagates the child's exit code
    and forwards signals. One deliberate exception: `run --redact` keeps the values it replaces
@@ -217,7 +223,9 @@ Load-bearing. A change that breaks one is a regression even if tests pass. Detai
    Encryption proves nothing about authorship here - the roster's `enc_pubkey` values are public
    - so a decrypt path that skips this check hands an attacker's values to `run`. Only a roster
    member may write a vault, and the signature stays inside the payload: never move it to a
-   sibling file, where an unsigned vault becomes representable. Two rules travel with it. The
+   sibling file, where an unsigned vault becomes representable. A vault with one signature beside a
+   roster of schema 3 is refused: only `rotate --upgrade` reads one, to finish its own work. Two rules
+   travel with it. The
    payload is checked against the roster it was **written for** - `keys.json`, or the `chain.json`
    link its `roster_version` names - because a vault older than the current roster was signed by
    a member of that older one, possibly the member since removed; checking it against today's

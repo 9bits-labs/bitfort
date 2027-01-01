@@ -31,6 +31,7 @@ mod tamper_matrix;
 mod team;
 mod terminal;
 mod two_clones;
+mod upgrade;
 mod vault_auth;
 mod vault_format;
 mod vault_ops;

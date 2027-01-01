@@ -10,7 +10,9 @@ use crate::identity::{Identity, B64};
 use crate::roster::{display_name, present, Kind};
 
 /// Human-visible tag so a pasted blob is recognizable and versioned.
-const INVITE_PREFIX: &str = "bfinvite2:";
+const INVITE_PREFIX: &str = "bfinvite3:";
+/// The tag of 0.6, whose invites hold no post-quantum key.
+const INVITE_PREFIX_V2: &str = "bfinvite2:";
 /// The tag up to 0.5, whose invites hold no kind.
 const INVITE_PREFIX_V1: &str = "bfinvite1:";
 
@@ -22,6 +24,13 @@ pub struct Invite {
     pub name: String,
     pub enc_pubkey: String,
     pub sign_pubkey: String,
+    /// `None` in an invite of 0.6 or older, and only there.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pq_pubkey: Option<String>,
     /// `None` in an invite of 0.5 or older, and only there.
     #[serde(
         default,
@@ -38,32 +47,42 @@ impl Invite {
             name: name.into(),
             enc_pubkey: identity.enc_pubkey(),
             sign_pubkey: identity.sign_pubkey(),
+            pq_pubkey: Some(identity.pq_pubkey()),
             kind: Some(kind),
         }
     }
 
-    /// Encode as `bfinvite2:<base64(json)>`, or as `bfinvite1:` with no kind.
+    /// The prefix for the fields that this invite has, or `None` for a mix that no build writes.
+    fn prefix(&self) -> Option<&'static str> {
+        match (&self.pq_pubkey, &self.kind) {
+            (Some(_), Some(_)) => Some(INVITE_PREFIX),
+            (None, Some(_)) => Some(INVITE_PREFIX_V2),
+            (None, None) => Some(INVITE_PREFIX_V1),
+            (Some(_), None) => None,
+        }
+    }
+
+    /// Encode as `bfinvite3:<base64(json)>`, or in an older form when a field of that is missing.
     pub fn encode(&self) -> Result<String> {
         let json = serde_json::to_vec(self).map_err(Error::serde)?;
-        let prefix = if self.kind.is_some() {
-            INVITE_PREFIX
-        } else {
-            INVITE_PREFIX_V1
-        };
+        let prefix = self.prefix().ok_or_else(|| {
+            Error::InvalidKey("an invite with a post-quantum key needs a kind".into())
+        })?;
         Ok(format!("{prefix}{}", B64.encode(json)))
     }
 
-    /// Decode a `bfinvite2:...` or `bfinvite1:...` blob, rejecting a missing/incorrect prefix. The
+    /// Decode a blob of any of the three forms, rejecting a missing/incorrect prefix. The
     /// key material inside is still untrusted at this point; [`Invite::validate_keys`] checks it.
     pub fn decode(blob: &str) -> Result<Self> {
         // A chat, a mail or a terminal pane can break the line; base64 holds no white space.
         let blob: String = blob.split_whitespace().collect();
-        let with_kind = blob.strip_prefix(INVITE_PREFIX);
-        let b64 = with_kind
-            .or_else(|| blob.strip_prefix(INVITE_PREFIX_V1))
+        let (prefix, b64) = [INVITE_PREFIX, INVITE_PREFIX_V2, INVITE_PREFIX_V1]
+            .into_iter()
+            .find_map(|prefix| Some((prefix, blob.strip_prefix(prefix)?)))
             .ok_or_else(|| {
                 Error::InvalidKey(format!(
-                    "invite must start with `{INVITE_PREFIX}` or `{INVITE_PREFIX_V1}`"
+                    "invite must start with `{INVITE_PREFIX}`, `{INVITE_PREFIX_V2}` or \
+                     `{INVITE_PREFIX_V1}`"
                 ))
             })?;
         let incomplete = || {
@@ -83,10 +102,9 @@ impl Invite {
                 Error::InvalidKey(format!("invite payload is malformed: {why}"))
             }
         })?;
-        if invite.kind.is_some() != with_kind.is_some() {
+        if invite.prefix() != Some(prefix) {
             return Err(Error::InvalidKey(format!(
-                "invite payload is malformed: `{INVITE_PREFIX}` holds a `kind`, and \
-                 `{INVITE_PREFIX_V1}` does not"
+                "invite payload is malformed: it does not have the fields of `{prefix}`"
             )));
         }
         // The name reaches the signed roster and `member list` from here, so this is the
@@ -95,7 +113,7 @@ impl Invite {
         Ok(invite)
     }
 
-    /// Check that both public keys actually parse, before anything is written.
+    /// Check that the public keys actually parse, before anything is written.
     ///
     /// An invite is untrusted input pasted from a chat message. Without this, a malformed
     /// `enc_pubkey` was only caught later, while encrypting the vault - which meant the
@@ -104,6 +122,9 @@ impl Invite {
         crate::roster::parse_enc_pubkey(&self.enc_pubkey)
             .map_err(|e| Error::InvalidKey(format!("invite enc_pubkey: {e}")))?;
         crate::roster::verifying_key(&self.sign_pubkey)?;
+        if let Some(pq) = &self.pq_pubkey {
+            crate::dual::pq_verifying_key(pq)?;
+        }
         Ok(())
     }
 }
@@ -154,11 +175,15 @@ mod tests {
     }
 
     #[test]
-    fn an_invite_holds_a_kind_as_its_prefix_says() {
+    fn an_invite_holds_the_fields_that_its_prefix_says() {
         let id = Identity::generate().unwrap();
         let mut invite = Invite::from_identity(&id, "ada", Kind::SERVICE);
+        let third = invite.encode().unwrap();
+        assert_eq!(Invite::decode(&third).unwrap(), invite);
+        invite.pq_pubkey = None;
         let second = invite.encode().unwrap();
-        assert_eq!(Invite::decode(&second).unwrap().kind, Some(Kind::SERVICE));
+        assert!(second.starts_with(INVITE_PREFIX_V2));
+        assert_eq!(Invite::decode(&second).unwrap(), invite);
         invite.kind = None;
         let first = invite.encode().unwrap();
         assert!(first.starts_with(INVITE_PREFIX_V1));
@@ -167,7 +192,11 @@ mod tests {
         // Each payload under the prefix of the other.
         for swapped in [
             first.replace(INVITE_PREFIX_V1, INVITE_PREFIX),
-            second.replace(INVITE_PREFIX, INVITE_PREFIX_V1),
+            first.replace(INVITE_PREFIX_V1, INVITE_PREFIX_V2),
+            second.replace(INVITE_PREFIX_V2, INVITE_PREFIX),
+            second.replace(INVITE_PREFIX_V2, INVITE_PREFIX_V1),
+            third.replace(INVITE_PREFIX, INVITE_PREFIX_V2),
+            third.replace(INVITE_PREFIX, INVITE_PREFIX_V1),
         ] {
             let err = Invite::decode(&swapped).unwrap_err().to_string();
             assert!(err.contains("malformed"), "{err}");

@@ -3,9 +3,9 @@ source: crates/cli/tests/snapshots.rs
 ---
 $ bitfort status
 ␛[1mBitFort · development␛[0m
-    anchor      bf2:b2ef9d3c874d8377b59a8637c9d498cf
-    words       real language execute attend subway rookie
-                stool express daughter exchange change own
+    anchor      bf3:240ba7d1394067b9b529472329660312
+    words       catch frog violin income all system
+                start cigar case enroll liar catch
   ␛[32m✓␛[0m roster      v2 verified · 2 members
   ␛[32m✓␛[0m vault       2 secrets · signed by ada (service) · [minute]
   ␛[32m✓␛[0m rollback    enforced against committed history

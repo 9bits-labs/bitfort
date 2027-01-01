@@ -1,0 +1,46 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort --yes rotate --upgrade
+--- stdout
+Nothing to upgrade: you upgraded the project already.
+--- stderr
+--- exit 0
+$ bitfort set API_KEY=k1
+--- stdout
+--- stderr
+x encryption failed: the 'development' roster does not have the post-quantum key of this identity, so nobody could verify a vault that it signs; send the invite that `bitfort keygen` prints to a maintainer
+--- exit 1
+$ bitfort keygen
+--- stdout
+  + identity    using your existing local identity
+    fingerprint  bfk2:20604fedbb22b203bbad776f544896c8
+    before 0.7  bfk1:194ebdc19e1d6e9d9a4bc109bd72b355
+    sign key    ed25519:XrfzFm7LaChQRjaOEPk1d8zCmIhrhPMA01oq6oK6uTw=
+    kind        service
+
+  - invite      send this to a maintainer to be added:
+[invite]
+
+> they run:  bitfort member add <invite>
+--- stderr
+--- exit 0
+$ bitfort member add [invite]
+--- stdout
+--- stderr
+x Add the post-quantum key of 'bob' in 'development'? Their `bitfort keygen` must show the fingerprint bfk2:20604fedbb22b203bbad776f544896c8
+  refusing without confirmation on a non-interactive stream
+  > try  bitfort member add <invite> --yes
+--- exit 1
+$ bitfort --yes member add [invite]
+--- stdout
+Added the post-quantum key of bob in 'development' (roster v4).
+Commit the change and open a PR so reviewers see the signed roster bump.
+--- stderr
+--- exit 0
+$ bitfort member list
+--- stdout
+bfk2:e8a229e8365a45feb71cb8edebaa3837  maintainer  person   ada
+bfk2:20604fedbb22b203bbad776f544896c8  member      service  bob
+--- stderr
+--- exit 0

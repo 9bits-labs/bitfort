@@ -97,6 +97,23 @@ pub enum Error {
     #[error("roster verification failed: {0}")]
     CompetingMerge(String),
 
+    /// `config.toml` has the anchor of the person who upgraded the project to two signatures, and
+    /// the history holds an environment of the older anchor that did not move with it. A branch from
+    /// before the upgrade can bring one in, and so can someone who forges Ed25519. `commit` is empty
+    /// for an environment that is only in the work tree.
+    #[error(
+        "roster verification failed: the project was upgraded to two signatures, and the environment \
+         '{}' was not: {} holds it in the older format. This stops every command, because a branch \
+         from before the upgrade looks the same as an attack",
+        display_name(env),
+        if commit.is_empty() {
+            "the work tree".to_string()
+        } else {
+            format!("commit {}", crate::git::short(commit))
+        }
+    )]
+    NotMoved { env: String, commit: String },
+
     /// Git names no commit that holds the other side of the conflict in the vault, so the roster it
     /// was written for cannot be compared with this one.
     #[error("git does not record which commit the other side of the '{env}' vault came from")]

@@ -13,7 +13,7 @@ use crate::chain::Chain;
 use crate::committed::Committed;
 use crate::error::{Error, Result};
 use crate::git::{self, Parents};
-use crate::identity::short_anchor;
+use crate::identity::{anchors_agree, is_dual_anchor, short_anchor};
 use crate::roster::{self, display_name, Member, Roster};
 
 /// A roster that a `keys.json` or a `chain.json` holds in one repository's history.
@@ -40,15 +40,25 @@ impl<'a> Link<'a> {
 pub(crate) struct Line<'a> {
     current: &'a Roster,
     chain: &'a Chain,
-    /// The short form, so that a project's version 1 competes with one whose `config.toml` holds
-    /// another 128-bit anchor of the same 64 bits.
+    /// The short form of an anchor over two keys, so that a project's version 1 competes with one
+    /// whose `config.toml` holds another 128-bit anchor of the same 64 bits.
     anchor: String,
+    /// `anchor`, and each one that it replaced (docs/SPEC.md §4.6). A version 1 competes when the
+    /// holder of one of them signed it: with `anchor` alone, whoever upgraded a project and was
+    /// removed from an environment that another person began could replace all of it.
+    anchors: Vec<String>,
     /// The digest of each roster from version 1 to `current`.
     digests: Vec<String>,
 }
 
 impl<'a> Line<'a> {
-    pub fn new(current: &'a Roster, chain: &'a Chain, anchor: &str) -> Result<Self> {
+    /// `older` are the anchors that the project had before `anchor`.
+    pub fn new(
+        current: &'a Roster,
+        chain: &'a Chain,
+        anchor: &str,
+        older: &[String],
+    ) -> Result<Self> {
         // A crash can leave `current` in the chain too ([`Chain::verify`]).
         let digests = chain
             .rosters
@@ -57,10 +67,20 @@ impl<'a> Line<'a> {
             .chain([current])
             .map(Roster::digest)
             .collect::<Result<_>>()?;
+        let anchor = short_anchor(anchor);
+        let mut anchors = vec![anchor.clone()];
+        anchors.extend(older.iter().map(|older| short_anchor(older)));
+        if is_dual_anchor(&anchor) {
+            // The history does not say it where a pin replaces that question.
+            let first = chain.roster_at(1).unwrap_or(current);
+            let own = first.first_anchors(|anchor| !is_dual_anchor(anchor));
+            anchors.extend(own.iter().map(|own| short_anchor(own)));
+        }
         Ok(Self {
             current,
             chain,
-            anchor: short_anchor(anchor),
+            anchor,
+            anchors,
             digests,
         })
     }
@@ -71,26 +91,29 @@ impl<'a> Line<'a> {
     }
 
     /// Whether a maintainer of the roster before `link`'s version in this line signed `link` as the
-    /// one that follows it. For version 1, whether the trust anchor did.
+    /// one that follows it. For version 1, whether a holder of the trust anchor did.
     fn fits(&self, link: &Link) -> bool {
-        match &link.roster {
-            Committed::Known(roster) => roster
-                .verify(
-                    self.before(roster.roster_version),
-                    &self.anchor,
-                    0,
-                    &self.current.env,
-                )
-                .is_ok(),
-            Committed::Newer(newer) => {
-                // Version 1 has none before it, so it must pin none.
-                let before = self.digest_at(newer.roster_version.saturating_sub(1));
-                newer.prev_digest.as_ref() == before
-                    && self
-                        .authors(newer.roster_version)
-                        .any(|m| newer.is_signed_by(&m.sign_pubkey))
+        let version = link.roster.version();
+        let before = self.before(version);
+        if let Committed::Known(roster) = &link.roster {
+            let dual = roster.has_two_signatures();
+            let verifies =
+                |anchor: &str| roster.verify(before, anchor, 0, &self.current.env).is_ok();
+            if version == 1 {
+                let mut anchors = self.anchors.iter();
+                return anchors.any(|anchor| is_dual_anchor(anchor) == dual && verifies(anchor));
+            }
+            // The first one of schema 3 can have any signer who could sign the next roster.
+            if !dual || before.is_none_or(Roster::has_two_signatures) {
+                return verifies(&self.anchor);
             }
         }
+        // Version 1 has none before it, so it must pin none.
+        link.roster.prev_digest()
+            == self
+                .digest_at(version.saturating_sub(1))
+                .map(String::as_str)
+            && self.authors(version).any(|m| link.roster.is_signed_by(m))
     }
 
     /// The roster in this line before `version`.
@@ -113,7 +136,11 @@ impl<'a> Line<'a> {
             _ => self.before(version),
         };
         from.into_iter()
-            .flat_map(move |roster| roster.authors_of(version, &self.anchor))
+            .flat_map(Roster::maintainers)
+            .filter(move |m| {
+                let holds = |anchor: &String| anchors_agree(&m.anchor(), anchor);
+                version != 1 || self.anchors.iter().any(holds)
+            })
     }
 
     /// Whether this line verifies from the trust anchor on. One that does not is refused for that,
@@ -128,6 +155,11 @@ impl<'a> Line<'a> {
                 &self.current.env,
             )
             .is_ok()
+    }
+
+    /// Whether `link` is a roster of this line.
+    pub fn holds(&self, link: &Link) -> bool {
+        self.digest_at(link.roster.version()) == Some(&link.digest)
     }
 
     /// Refuse this line for `link`, a roster that a maintainer of `current` signed at a later
@@ -163,7 +195,7 @@ impl<'a> Line<'a> {
         let signer = self
             .authors(newer.roster_version)
             .chain(self.current.maintainers())
-            .find(|m| newer.is_signed_by(&m.sign_pubkey))
+            .find(|m| link.roster.is_signed_by(m))
             .map_or_else(String::new, |m| {
                 format!(", and '{}' signed it", display_name(&m.name))
             });
@@ -288,7 +320,11 @@ impl<'a> Line<'a> {
 }
 
 /// Whether each of `commits` has an ancestor in `held`, which one in `held` is not for itself.
-fn all_after(ancestry: &[Parents], commits: &BTreeSet<&str>, held: &BTreeSet<&str>) -> bool {
+pub(crate) fn all_after(
+    ancestry: &[Parents],
+    commits: &BTreeSet<&str>,
+    held: &BTreeSet<&str>,
+) -> bool {
     let mut after: HashSet<&str> = HashSet::new();
     for (commit, parents) in ancestry.iter().rev() {
         let below = |parent: &String| held.contains(&**parent) || after.contains(&**parent);
@@ -348,6 +384,7 @@ mod tests {
             name: name.into(),
             enc_pubkey: id.enc_pubkey(),
             sign_pubkey: id.sign_pubkey(),
+            pq_pubkey: None,
             role: Role::Maintainer,
             kind: Some(Kind::PERSON),
             added_by: "alice".into(),
@@ -432,7 +469,7 @@ mod tests {
                 (id.to_string(), parents)
             })
             .collect();
-        Line::new(current, &f.chain, &f.anchor)
+        Line::new(current, &f.chain, &f.anchor, &[])
             .unwrap()
             .refuse_competitors(&links.iter().collect::<Vec<_>>(), merging, || Ok(ancestry))
     }
@@ -600,7 +637,7 @@ mod tests {
             "commit a holds it",
             ".bitfort/environments/development/keys.json",
             "'alice' signed it",
-            "schema v3",
+            "schema v4",
             "older than the roster",
             "git revert",
         ] {
@@ -660,12 +697,33 @@ mod tests {
         }
     }
 
+    /// Someone who can push commits these early, to have the team's roster refused.
+    #[test]
+    fn a_roster_that_does_not_verify_in_its_place_does_not_count() {
+        let f = fork();
+        let mut own = Roster::new_v1("p", ENV, vec![member(&f.mallory, "mallory")]);
+        own.sign(&f.mallory, "mallory").unwrap();
+        // From a maintainer of v1, and with no maintainer in it.
+        let mut nobody = f.chain.rosters[0].amend().unwrap();
+        for member in &mut nobody.members {
+            member.role = Role::Member;
+        }
+        nobody.sign(&f.mallory, "mallory").unwrap();
+        for early in [&own, &nobody] {
+            let commits: [Commit; 2] = [
+                ("b", &["a"], &[&f.chain.rosters[0], &f.team]),
+                ("a", &[], &[early]),
+            ];
+            assert!(judge(&f, &f.team, &commits).unwrap().is_empty());
+        }
+    }
+
     #[test]
     fn only_a_signed_next_roster_of_an_unknown_schema_supersedes() {
         let f = fork();
         let v1 = &f.chain.rosters[0];
         let empty = Chain::new();
-        let line = Line::new(v1, &empty, &f.anchor).unwrap();
+        let line = Line::new(v1, &empty, &f.anchor, &[]).unwrap();
         let team = newer(&f.team, &f.alice);
         let signed = link(&team, "a");
         assert!(line.is_superseded_by(&signed));
@@ -681,7 +739,7 @@ mod tests {
         assert!(line.refuse_a_newer_schema(&link(&known, "a")).is_ok());
         // So is a line that does not verify, here from the anchor of someone else.
         let anchor = stranger.anchor();
-        let line = Line::new(v1, &empty, &anchor).unwrap();
+        let line = Line::new(v1, &empty, &anchor, &[]).unwrap();
         assert!(line.refuse_a_newer_schema(&signed).is_ok());
     }
 }

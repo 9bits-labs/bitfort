@@ -33,7 +33,7 @@ use crate::vault::{NamedRoster, VaultFile};
 
 /// Changed when nothing that an earlier build kept can be read as this one's. A change to the rule
 /// of one field of [`Saved`] renames that field instead, and the others are still read.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// The largest record kept on disk. Anyone who can push can commit as many files as they like at
 /// paths the walk reads; a record that large would cost more to read back than the walk, so that
@@ -596,6 +596,8 @@ impl Histories {
                 .chain([&current.version])
                 .map(hex::encode)
         };
+        let in_use =
+            |version: &[u8; 32]| *version == current.version || listing.files.contains_key(version);
         let of_vault = |vault: &&mut Vault| vault.paths.first().is_some_and(|p| p == rel_path);
         let kept = self.with(repo_dir, |kept| {
             let vault = kept.saved.vault_histories.iter_mut().find(of_vault)?;
@@ -608,6 +610,10 @@ impl Histories {
                         named: named
                             .map(|(version, roster)| {
                                 Some((decode_version(version)?, roster.clone()))
+                            })
+                            // One kept from an earlier tree can be in no commit.
+                            .filter(|named| {
+                                named.as_ref().is_none_or(|(version, _)| in_use(version))
                             })
                             .collect::<Option<_>>()?,
                     })
@@ -1234,7 +1240,7 @@ mod tests {
     #[test]
     fn a_record_from_0_2_1_keeps_its_blobs() {
         let record = format!(
-            r#"{{"format":1,"shallow":"","grafts":"","signed":null,"blobs":{{"id":"Yg=="}},
+            r#"{{"format":2,"shallow":"","grafts":"","signed":null,"blobs":{{"id":"Yg=="}},
                "vaults":[{{"path":"{VAULT}","head":"h","revisions":[["c",[],"00"]]}}]}}"#
         );
         let saved: Saved = serde_json::from_str(&record).unwrap();
@@ -1247,7 +1253,7 @@ mod tests {
     /// not read.
     #[test]
     fn a_walk_kept_by_the_earlier_rule_is_not_used() {
-        let record = r#"{"format":1,"shallow":"","grafts":"","blobs":{"id":"Yg=="},
+        let record = r#"{"format":2,"shallow":"","grafts":"","blobs":{"id":"Yg=="},
             "signed":{"pattern":"p","tips":["h"],"written":[]}}"#;
         let saved: Saved = serde_json::from_str(record).unwrap();
         assert_eq!(saved.format, FORMAT);
@@ -1286,6 +1292,7 @@ mod tests {
             name: name.into(),
             enc_pubkey: id.enc_pubkey(),
             sign_pubkey: id.sign_pubkey(),
+            pq_pubkey: None,
             role: Role::Maintainer,
             kind: Some(Kind::PERSON),
             added_by: "test".into(),
@@ -1347,6 +1354,7 @@ mod tests {
         let roster = NamedRoster {
             digest: both.digest().unwrap(),
             signer: alice.sign_pubkey(),
+            pq_signer: None,
         };
         let [first, second] = versions
             .each_ref()
@@ -1356,6 +1364,14 @@ mod tests {
         let named = BTreeSet::from(named);
         let found = (same, named);
         assert_eq!(compare(&listing, &alice).unwrap(), found);
+
+        // A vault that was only in the tree is not in the history when another one takes its place.
+        let restored =
+            crate::vault::open_committed(versions[1].as_bytes(), alice.as_ref()).unwrap();
+        let histories = Histories::default();
+        let answer = histories.compare(repo, VAULT.as_bytes(), &listing, &restored, alice.as_ref());
+        let versions: BTreeSet<_> = answer.unwrap().named.into_iter().map(|(v, _)| v).collect();
+        assert_eq!(versions, BTreeSet::from([first, second]));
 
         // A later process with the same key opens no file again: git has no such blobs. Another
         // key opens them.
@@ -1405,7 +1421,7 @@ mod tests {
     /// no project, so what it holds is not read.
     #[test]
     fn first_projects_kept_by_the_earlier_rule_are_not_used() {
-        let record = r#"{"format":1,"shallow":"","grafts":"","signed":null,"blobs":{"id":"Yg=="},
+        let record = r#"{"format":2,"shallow":"","grafts":"","signed":null,"blobs":{"id":"Yg=="},
             "first_projects":[{"head":"h","paths":[[97]],"own":[0],"first":[]}]}"#;
         let saved: Saved = serde_json::from_str(record).unwrap();
         assert_eq!(saved.format, FORMAT);

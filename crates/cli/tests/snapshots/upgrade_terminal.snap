@@ -1,0 +1,16 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort --yes rotate --upgrade
+␛[1m'development'␛[0m
+  ada (person)  maintainer  bfk1:369f6f8d3cbc4c18c76afccacc9660a9
+  bob (service)  member  bfk1:194ebdc19e1d6e9d9a4bc109bd72b355
+  vault signed by ada (person) · [minute]
+  ␛[32m✓␛[0m upgraded    'development'
+  ␛[32m✓␛[0m anchor      bf3:240ba7d1394067b9b529472329660312
+    words       catch frog violin income all system
+                start cigar case enroll liar catch
+␛[2m→ commit all of .bitfort in one commit␛[0m
+␛[2m→ publish the anchor in place of the old one, and set BITFORT_ANCHOR to it in CI when the commit is merged: the old pin is now refused␛[0m
+␛[2m→ each other member runs `bitfort keygen` and sends you the invite, and you run `bitfort member add <invite>` in each environment: until then they can read and not write. Add a second maintainer first: if you lose your key before that, nobody can change the project␛[0m
+--- exit 0

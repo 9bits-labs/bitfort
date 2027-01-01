@@ -15,13 +15,14 @@ use bitfort_core::git::{self, Operation, Replacement};
 use bitfort_core::keystore::LocalKey;
 use bitfort_core::project::{
     read_capped, read_capped_text, AgentFile, DotenvFile, HookInstall, MergeBase, Replay, RepoView,
-    VaultConflict, Verified, FILE_LIMIT,
+    RollbackGuard, VaultConflict, Verified, FILE_LIMIT,
 };
 use bitfort_core::resolve::Conflict;
 use bitfort_core::vault::{Drift, Provenance, VALUE_SIZE_WARN};
 use bitfort_core::{
-    anchors_agree, clock, config, dotenv, is_full_anchor, keystore, scan, search_path, wordlist,
-    Config, DecryptionKey, Identity, Invite, Kind, Member, Role, Roster, Vault,
+    anchors_agree, clock, config, dotenv, is_dual_anchor, is_full_anchor, keystore, scan,
+    search_path, wordlist, Config, DecryptionKey, Identity, Invite, Kind, Member, Role, Roster,
+    Vault,
 };
 
 use crate::secret_prompt;
@@ -143,7 +144,7 @@ pub fn init(
     };
 
     let (identity, _) = acquire_identity()?;
-    let anchor = identity.anchor();
+    let anchor = identity.dual_anchor();
     let kind = own_kind(kind);
 
     let config = Config::new(config::generate_project_id()?, &env, anchor.clone());
@@ -156,6 +157,7 @@ pub fn init(
             name: name.clone(),
             enc_pubkey: identity.enc_pubkey(),
             sign_pubkey: identity.sign_pubkey(),
+            pq_pubkey: Some(Some(identity.pq_pubkey())),
             role: Role::Maintainer,
             kind: Some(kind.clone()),
             added_by: name.clone(),
@@ -382,8 +384,9 @@ pub fn keygen(
     };
     ui.status(Level::Ok, "identity", status)?;
     // The encryption key is 1,959 characters: the invite below carries it, and the fingerprint
-    // stands for both keys, as `member list` shows them.
-    ui.field("fingerprint", &identity.fingerprint())?;
+    // stands for all of them, as `member list` shows them.
+    ui.field("fingerprint", &identity.dual_fingerprint())?;
+    ui.field("before 0.7", &identity.fingerprint())?;
     ui.field("sign key", &identity.sign_pubkey())?;
     ui.field("kind", kind.as_str())?;
     ui.blank()?;
@@ -648,7 +651,7 @@ pub fn import(
     // Write path: refuse to re-encrypt against an unverified roster. Re-use the returned
     // roster for re-encryption so `keys.json` is never read a second, unverified time
     // (closes a verify-then-use window).
-    let verified = opened.verified("import")?;
+    let verified = opened.verified_to_write("import")?;
     store_import(ui, start, &opened, &verified, path, from, yes)?;
 
     let shown = dotenv::escaped(path.as_os_str().as_encoded_bytes());
@@ -1272,7 +1275,7 @@ pub fn set(
     let hint = |command: &str| suggested(project, env, command);
 
     // Re-use the verified roster for re-encryption (see `import` for the rationale).
-    let verified = opened.verified("set")?;
+    let verified = opened.verified_to_write("set")?;
 
     // Split off the key first; defer reading the value until any overwrite is confirmed,
     // so the user isn't prompted to type a secret we might then decline to store.
@@ -1354,6 +1357,10 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
     // only later at `run`.
     let (_, vault) = VaultState::read(project, env, verified.as_ref().ok());
     let identity_fails_strict = strict && vault.fails_strict();
+    let upgrade = verified
+        .as_ref()
+        .ok()
+        .and_then(|v| upgrade_step(project, config, std::slice::from_ref(v)));
     // A hard verification failure exits 1, and so does a vault this roster did not authorize.
     // `--strict` adds the case where anti-rollback cannot be enforced (no repository, or a
     // shallow clone), and a vault left unchecked by an identity source that does not load.
@@ -1369,6 +1376,7 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
             "anchor_words": wordlist::anchor_words(&config.trust_anchor_fingerprint),
             "anchor_pinned": verified.as_ref().ok().map(|v| v.anchor_pinned),
             "rollback_enforced": enforced,
+            "post_quantum_signatures": verified.as_ref().ok().map(Verified::has_two_signatures),
             "strict": strict,
             "exit_code": code,
         });
@@ -1420,6 +1428,9 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
         if identity_fails_strict {
             eprintln!("FAILED: --strict requires a local identity that loads");
         }
+        if let Some(step) = &upgrade {
+            eprintln!("warning: {step}");
+        }
         if let Some(why) = guard.and_then(|g| g.warning()) {
             eprintln!("warning: {why}");
             if strict {
@@ -1463,6 +1474,9 @@ pub fn verify(ui: &Ui, start: Option<&Path>, env: Option<&str>, strict: bool) ->
             "strict",
             "requires a local identity that loads",
         )?;
+    }
+    if let Some(step) = &upgrade {
+        ui.status(Level::Warn, "signatures", step)?;
     }
     // The chain verified from `chain.json`. Anti-rollback is the one part that still needs
     // git history, so it is the one part that can be unavailable.
@@ -1540,7 +1554,7 @@ pub fn unset(ui: &Ui, start: Option<&Path>, env: Option<&str>, key: &str, yes: b
     let hint = |command: &str| suggested(project, env, command);
 
     // Re-use the verified roster for re-encryption (see `set` for the rationale).
-    let verified = opened.verified("unset")?;
+    let verified = opened.verified_to_write("unset")?;
 
     let identity = load_identity()?;
     let mut vault = open_vault(project, env, &identity, &verified, Use::Rewrite)?;
@@ -2109,9 +2123,15 @@ pub fn env_add(ui: &Ui, start: Option<&Path>, name: &str) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
 
     let identity = load_identity()?;
-    // v1 verification requires a maintainer whose two-key anchor equals the pinned anchor
-    // (§5.1); only that identity can produce a verifiable roster for a fresh environment.
-    let anchor = identity.anchor();
+    // v1 verification requires a maintainer whose anchor equals the pinned anchor (§5.1); only
+    // that identity can produce a verifiable roster for a fresh environment. The format is that of
+    // `config.toml`: `rotate --upgrade` alone moves a project to another one.
+    let dual = is_dual_anchor(&config.trust_anchor_fingerprint);
+    let anchor = if dual {
+        identity.dual_anchor()
+    } else {
+        identity.anchor()
+    };
     // `config.toml` can have the short form, and a verified roster gives the whole anchor.
     if !anchors_agree(&anchor, &config.trust_anchor_fingerprint)
         || verified.iter().any(|v| v.anchor != anchor)
@@ -2142,6 +2162,7 @@ pub fn env_add(ui: &Ui, start: Option<&Path>, name: &str) -> Result<()> {
             name: holder_name.clone(),
             enc_pubkey: identity.enc_pubkey(),
             sign_pubkey: identity.sign_pubkey(),
+            pq_pubkey: dual.then(|| Some(identity.pq_pubkey())),
             role: Role::Maintainer,
             kind: Some(kind.clone()),
             added_by: holder_name.clone(),
@@ -2173,6 +2194,7 @@ pub fn env_add(ui: &Ui, start: Option<&Path>, name: &str) -> Result<()> {
     if widened {
         report_widened_anchor(ui, &anchor)?;
     }
+    warn_one_signature(&project, &config, &verified);
     let add = suggested(&project, name, "member add <invite>");
     ui.advise(
         &format!("add members to it:  {add}"),
@@ -2277,6 +2299,13 @@ pub fn env_list(ui: &Ui, start: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// What the maintainer who runs `member add` says of the member, and the invite does not decide.
+pub struct SaidOfMember {
+    pub maintainer: bool,
+    pub name: Option<String>,
+    pub kind: Option<MemberKind>,
+}
+
 /// `bitfort member add <invite>`: a maintainer adds the identity from an invite blob to
 /// the target env, bumps + re-signs the roster, and re-encrypts the vault so the new
 /// member becomes a recipient (docs/SPEC.md §5.2). Write path.
@@ -2285,10 +2314,14 @@ pub fn member_add(
     start: Option<&Path>,
     env: Option<&str>,
     invite_blob: &str,
-    maintainer: bool,
-    name_override: Option<String>,
-    kind: Option<MemberKind>,
+    said: SaidOfMember,
+    yes: bool,
 ) -> Result<()> {
+    let SaidOfMember {
+        maintainer,
+        name: name_override,
+        kind,
+    } = said;
     let opened = open(start, env)?;
     let (identity, verified) = authorize_maintainer(&opened, "change membership")?;
 
@@ -2324,6 +2357,23 @@ pub fn member_add(
         blob => blob.to_string(),
     };
     let mut invite = Invite::decode(&invite_blob)?;
+    let present = verified
+        .roster
+        .members
+        .iter()
+        .find(|m| m.sign_pubkey == invite.sign_pubkey && m.enc_pubkey == invite.enc_pubkey);
+    if let Some(member) = present.filter(|_| verified.roster.has_two_signatures()) {
+        invite.validate_keys()?;
+        if maintainer || name_override.is_some() || kind.is_some() {
+            bail!(
+                "'{}' is a member of '{}' already, so this invite can only add their post-quantum \
+                 key\nRun it without `--name`, `--kind` and `--maintainer`.",
+                bitfort_core::roster::display_name(&member.name),
+                opened.env
+            );
+        }
+        return add_post_quantum_key(ui, &opened, &identity, &verified, member, &invite, yes);
+    }
     // Untrusted input, pasted from a chat message. Reject malformed key material now, before
     // any file is written, so a bad key cannot leave the roster one version ahead of the vault.
     invite.validate_keys()?;
@@ -2370,6 +2420,72 @@ pub fn member_add(
     if kind == Kind::UNKNOWN {
         advise_mark(ui, &opened.project, env, name)?;
     }
+    if verified.roster.has_two_signatures() && invite.pq_pubkey.is_none() {
+        let what = "this invite is from bitfort 0.6 or older and has no post-quantum key, so the \
+                    member can read and not write - ask for a new one from `bitfort keygen` of 0.7, \
+                    and run `member add` with it";
+        ui.advise(what, &format!("Note: {what}."))?;
+    }
+    advise_commit(ui)
+}
+
+/// The part of `member add` for an invite of `member`, whose entry has the same two other keys: sign
+/// a roster that differs in their post-quantum key (docs/SPEC.md §5.2). Nothing signs an invite, so
+/// a person compares the fingerprint first.
+fn add_post_quantum_key(
+    ui: &Ui,
+    opened: &Opened,
+    identity: &Identity,
+    verified: &Verified,
+    member: &Member,
+    invite: &Invite,
+    yes: bool,
+) -> Result<()> {
+    let env = opened.env.as_str();
+    let name = bitfort_core::roster::display_name(&member.name);
+    let Some(key) = &invite.pq_pubkey else {
+        bail!(
+            "'{name}' is a member of '{env}' already, and this invite has no post-quantum key to add\n\
+             They run `bitfort keygen` of 0.7 or later and send the new invite."
+        );
+    };
+    match member.pq_pubkey() {
+        Some(own) if own == key => bail!("that identity is already a member of '{env}'"),
+        Some(_) => bail!(
+            "'{name}' has another post-quantum key in '{env}' already\nThe key comes from the signing \
+             key, so a different one is not theirs. Do not add it, and ask them for a new invite in \
+             another way."
+        ),
+        None => {}
+    }
+    refuse_a_taken_pq_key(&verified.roster, key)?;
+    let mut next = verified.roster.amend()?;
+    let entry = next
+        .members
+        .iter_mut()
+        .find(|m| m.sign_pubkey == member.sign_pubkey)
+        .context("the member left the roster")?;
+    entry.pq_pubkey = Some(Some(key.clone()));
+    let question = format!(
+        "Add the post-quantum key of '{name}' in '{env}'? Their `bitfort keygen` must show the \
+         fingerprint {}",
+        entry.fingerprint()
+    );
+    let again = suggested(&opened.project, env, "member add <invite> --yes");
+    if !ui.confirm(&question, yes, &again)? {
+        ui.line(&ui.dim("aborted."))?;
+        return Ok(());
+    }
+    let signer =
+        bitfort_core::roster::display_name(&acting_member_name(&verified.roster, identity));
+    next.sign(identity, &signer)?;
+    reencrypt_to_new_roster(&opened.project, env, identity, verified, &next)?;
+    let version = next.roster_version;
+    ui.done(
+        "added",
+        &format!("post-quantum key of {name} in '{env}' · roster v{version}"),
+        &format!("Added the post-quantum key of {name} in '{env}' (roster v{version})."),
+    )?;
     advise_commit(ui)
 }
 
@@ -2534,6 +2650,10 @@ fn admit(
         );
     }
 
+    if let Some(key) = &newcomer.pq_pubkey {
+        refuse_a_taken_pq_key(current, key)?;
+    }
+
     // Sanitized, not validated: the acting name comes from the roster on disk, which an older
     // build may have written before the rule existed. Refusing it would leave that team unable
     // to change membership at all, while copying it raw would carry a forged row into the new
@@ -2544,6 +2664,9 @@ fn admit(
         name: name.clone(),
         enc_pubkey: newcomer.enc_pubkey.clone(),
         sign_pubkey: newcomer.sign_pubkey.clone(),
+        pq_pubkey: next
+            .has_two_signatures()
+            .then(|| newcomer.pq_pubkey.clone()),
         role,
         kind: newcomer.kind.clone(),
         added_by: signer_name.clone(),
@@ -2553,6 +2676,22 @@ fn admit(
 
     reencrypt_to_new_roster(&opened.project, env, identity, verified, &next)?;
     Ok(next.roster_version)
+}
+
+/// Refuse the post-quantum key of an invite when a member of `roster` has it: no command accepts a
+/// roster that holds one twice, and nothing repairs it after a commit.
+fn refuse_a_taken_pq_key(roster: &Roster, key: &str) -> Result<()> {
+    if let Some(owner) = roster.member_by_pq_pubkey(key) {
+        let owner = bitfort_core::roster::display_name(&owner.name);
+        bail!(
+            "that post-quantum key is already in '{}' as '{owner}'\nThe key comes from the signing \
+             key, so either this invite is wrong or the entry of '{owner}' is. Ask both people for \
+             the fingerprint that their `bitfort keygen` shows, and compare the one of '{owner}' with \
+             `bitfort member list`. If that entry is wrong, remove it with `bitfort member rm`.",
+            roster.env,
+        );
+    }
+    Ok(())
 }
 
 /// The `member` command with the words `verb` for `name`, with `flags`, for a hint. It has to be
@@ -2962,7 +3101,7 @@ pub fn rotate(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     let opened = open(start, env)?;
     let (project, env) = (&opened.project, opened.env.as_str());
 
-    let verified = opened.verified("rotate")?;
+    let verified = opened.verified_to_write("rotate")?;
     let identity = load_identity()?;
     // The one command that may read a vault older than the current roster: re-signing it is
     // exactly what this command is for, and it is the documented repair for an interrupted
@@ -3022,6 +3161,247 @@ pub fn rotate(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
     ui.hint(&format!(
         "at its source, then store the new one with `{set}`"
     ))
+}
+
+/// What `rotate --upgrade` has to do in one environment.
+struct Pending {
+    env: String,
+    verified: Verified,
+    vault: Vault,
+}
+
+impl Pending {
+    /// Whether the command stopped before it wrote the vault: the roster has two signatures.
+    fn vault_only(&self) -> bool {
+        self.verified.roster.has_two_signatures()
+    }
+}
+
+/// `bitfort rotate --upgrade`: move every environment to two signatures, Ed25519 and SLH-DSA, and the
+/// trust anchor to the person who runs it (docs/SPEC.md §4.6). `config.toml` is written last, so a
+/// run that stopped is finished by the next one. Write path.
+pub fn rotate_upgrade(ui: &Ui, start: Option<&Path>, env: Option<&str>, yes: bool) -> Result<()> {
+    const ACTION: &str = "upgrade the project";
+    if env.is_some() {
+        bail!("`rotate --upgrade` upgrades every environment at once; run it without `--env`");
+    }
+    let project = discover(start)?;
+    let config = project.load_config()?;
+    let envs = every_environment(&project, &config)?;
+    let identity = load_identity()?;
+    let anchor = identity.dual_anchor();
+    let moved = is_dual_anchor(&config.trust_anchor_fingerprint);
+    if moved && config.trust_anchor_fingerprint != anchor {
+        for env in &envs {
+            verify_or_refuse(&project, env, ACTION)?;
+        }
+        return ui.done(
+            "unchanged",
+            "the project has two signatures already",
+            "Nothing to upgrade: the project has two signatures already.",
+        );
+    }
+
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut older: Option<String> = None;
+    let mut unwitnessed = None;
+    let mut pinned = false;
+    for env in &envs {
+        let verified = project.verify_for_upgrade(env).map_err(|e| {
+            with_way_out(&project, env, e).context(format!(
+                "roster verification failed for '{env}'; refusing to {ACTION}"
+            ))
+        })?;
+        if verified.guard == RollbackGuard::ShallowRepository {
+            bail!(
+                "this is a shallow clone, which can hide an environment that has to be upgraded \
+                 too\nRun `{} fetch --unshallow` first.",
+                project.printed_git()
+            );
+        }
+        unwitnessed = unwitnessed.or(verified.guard.warning());
+        pinned |= verified.anchor_pinned;
+        let own = verified
+            .roster
+            .member_by_sign_pubkey(&identity.sign_pubkey());
+        if own.is_none_or(|m| m.role != Role::Maintainer || m.enc_pubkey != identity.enc_pubkey()) {
+            bail!(
+                "you are not a maintainer of '{env}', and one maintainer of every environment \
+                 upgrades the project\nAsk a maintainer of '{env}' to add you, or a person who is a \
+                 maintainer everywhere to run this."
+            );
+        }
+        let vault = if verified.roster.has_two_signatures() {
+            let Some(vault) = project.load_half_upgraded_vault(env, &identity, &verified)? else {
+                open_vault(&project, env, &identity, &verified, Use::Rewrite)?;
+                continue;
+            };
+            let replaced = project.vault_replaced_by(&verified, &vault, &identity)?;
+            check_replay(&project, env, replaced, Use::Read)?;
+            vault
+        } else {
+            let first = older.get_or_insert_with(|| verified.anchor.clone());
+            refuse_another_anchor(first, env, &verified.anchor)?;
+            let vault = open_vault(&project, env, &identity, &verified, Use::Rewrite)?;
+            if vault.has_old_format() {
+                bail!("{}", old_format_step(&project, env));
+            }
+            vault
+        };
+        pending.push(Pending {
+            env: env.clone(),
+            verified,
+            vault,
+        });
+    }
+    let left = project.environments_left_behind(&anchor)?;
+    if moved && pending.is_empty() {
+        return ui.done(
+            "unchanged",
+            "you upgraded the project already",
+            "Nothing to upgrade: you upgraded the project already.",
+        );
+    }
+    if let Some(why) = unwitnessed {
+        eprintln!("warning: {why}");
+    }
+
+    show_what_is_signed(ui, &pending)?;
+    let pin = format!("{anchor}/{}", config.project_id);
+    let again = suggested(&project, &config.default_env, "rotate --upgrade");
+    for (env, commit) in &left {
+        let commit = git::short(commit);
+        let restore = format!(
+            "{} checkout {commit} -- {}",
+            project.printed_git(),
+            project.printed_path(&project.env_dir(env))
+        );
+        let sign_again = suggested(&project, env, "rotate");
+        confirm_by_name(
+            ui,
+            env,
+            &format!(
+                "commit {commit} holds the environment '{env}', which is not in the tree and would \
+                 not be upgraded\nIf your team made it, restore it with `{restore}`, add '{env}' to \
+                 `environments` in config.toml, run `{sign_again}`, and run this again. Without it, \
+                 every clone and every CI job, this clone too, needs \
+                 BITFORT_ANCHOR={pin}"
+            ),
+            &again,
+        )?;
+    }
+    if moved {
+        for Pending { env, .. } in pending.iter().filter(|p| !p.vault_only()) {
+            confirm_by_name(
+                ui,
+                env,
+                &format!(
+                    "the environment '{env}' came into this history after the upgrade\nIf your team \
+                     did not make this environment, do not upgrade it, and use a history without the \
+                     merge, or set BITFORT_ANCHOR={pin} and remove its folder"
+                ),
+                &again,
+            )?;
+        }
+    }
+    if !ui.confirm(
+        "Sign all of this with your key, and become the holder of the trust anchor?",
+        yes,
+        &format!("{again} --yes"),
+    )? {
+        ui.line(&ui.dim("aborted."))?;
+        return Ok(());
+    }
+
+    for p in &pending {
+        let Pending {
+            env,
+            verified,
+            vault,
+        } = p;
+        if p.vault_only() {
+            project.save_vault(env, vault, verified, &identity)?;
+        } else {
+            let signer = acting_member_name(&verified.roster, &identity);
+            let mut next = verified.roster.amend_to_two_signatures(&identity)?;
+            next.sign(&identity, bitfort_core::roster::display_name(&signer))?;
+            project.commit_amendment(env, verified, &next, vault, &identity)?;
+        }
+        ui.done(
+            "upgraded",
+            &format!("'{env}'"),
+            &format!("Upgraded '{env}' to two signatures."),
+        )?;
+    }
+    project.update_config(|config| {
+        config.rotated_at = Some(clock::now_rfc3339());
+        config.set_anchor(&anchor);
+        Ok(())
+    })?;
+    // An older pin refuses the result, and so does an environment left behind with no pin: both were
+    // said, and the person has to act first.
+    if left.is_empty() && !pinned {
+        let view = project.view(&envs);
+        for env in &envs {
+            verify_quietly_or_refuse(&view, &project, env, "report the upgrade as done")?;
+        }
+    }
+
+    ui.done(
+        "anchor",
+        &anchor,
+        &format!("The trust anchor now names you: {anchor}"),
+    )?;
+    show_anchor_words(ui, &anchor)?;
+    for next in [
+        "commit all of .bitfort in one commit",
+        "publish the anchor in place of the old one, and set BITFORT_ANCHOR to it in CI when the \
+         commit is merged: the old pin is now refused",
+        "each other member runs `bitfort keygen` and sends you the invite, and you run `bitfort \
+         member add <invite>` in each environment: until then they can read and not write. Add a \
+         second maintainer first: if you lose your key before that, nobody can change the project",
+    ] {
+        ui.advise(next, &format!("Next: {next}."))?;
+    }
+    if !left.is_empty() {
+        let what = format!("set BITFORT_ANCHOR={pin} in every clone and every CI job");
+        ui.advise(&what, &format!("Next: {what}."))?;
+    }
+    Ok(())
+}
+
+/// The members of each environment that an upgrade signs, and who wrote its vault last: the person who
+/// signs it can find an entry here that the team did not make.
+fn show_what_is_signed(ui: &Ui, pending: &[Pending]) -> Result<()> {
+    for p in pending {
+        ui.header(&format!("'{}'", p.env))?;
+        for m in &p.verified.roster.members {
+            let role = format!("{:?}", m.role).to_lowercase();
+            let name = name_and_kind(&bitfort_core::roster::display_name(&m.name), &m.kind());
+            ui.line(&format!("  {name}  {role}  {}", m.fingerprint()))?;
+        }
+        if let Some(wrote) = p.vault.provenance() {
+            ui.line(&format!("  vault {}", signed_by(wrote)))?;
+        }
+    }
+    Ok(())
+}
+
+/// Ask for the name of `env`, about which `why` says what is wrong. A script cannot answer, `--yes`
+/// included: it would sign an environment that nobody looked at.
+fn confirm_by_name(ui: &Ui, env: &str, why: &str, again: &str) -> Result<()> {
+    if !ui.can_prompt() {
+        return Err(Failure::hinted(
+            format!("{why}\nOnly a person at a terminal can go on without that."),
+            again,
+        ));
+    }
+    eprintln!("warning: {why}");
+    let shown = bitfort_core::roster::display_name(env);
+    if !ui.confirm_typed(&format!("Type `{shown}` to go on"), env)? {
+        bail!("the name does not match, so nothing changed");
+    }
+    Ok(())
 }
 
 /// Refuse when the roster v1 of the environment `other` was signed with other keys than those that
@@ -3091,7 +3471,7 @@ pub fn resolve(ui: &Ui, start: Option<&Path>, env: Option<&str>, side: Option<Si
     let opened = open(start, env)?;
     let (project, env) = (&opened.project, opened.env.as_str());
 
-    let verified = opened.verified("resolve")?;
+    let verified = opened.verified_to_write("resolve")?;
     let identity = load_identity()?;
 
     let conflict = project
@@ -3328,6 +3708,10 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
         .vault()
         .filter(|vault| vault.has_old_format())
         .map(|_| old_format_step(project, env));
+    let upgrade = roster
+        .as_ref()
+        .ok()
+        .and_then(|v| upgrade_step(project, config, std::slice::from_ref(v)));
     let all_set = format!(
         "all set - inject secrets into a process with `{}`",
         suggested(project, env, "run -- <cmd>")
@@ -3358,6 +3742,7 @@ pub fn status(ui: &Ui, start: Option<&Path>, env: Option<&str>) -> Result<()> {
             .or(old_format.as_deref())
             .or(cleanup.as_deref())
             .or(access.as_deref())
+            .or(upgrade.as_deref())
             .unwrap_or(&all_set),
     };
 
@@ -4336,6 +4721,37 @@ fn verify_or_refuse_in(
     Ok(verified)
 }
 
+/// Say that the project has one signature, or that an upgrade to two is not finished, which shows in
+/// one of the environments in `verified`.
+fn warn_one_signature(project: &bitfort_core::Project, config: &Config, verified: &[Verified]) {
+    if let Some(step) = upgrade_step(project, config, verified) {
+        eprintln!("warning: {step}");
+    }
+}
+
+/// What to do about a project whose `config.toml` has an anchor from before 0.7. `None` for any other.
+fn upgrade_step(
+    project: &bitfort_core::Project,
+    config: &Config,
+    verified: &[Verified],
+) -> Option<String> {
+    if is_dual_anchor(&config.trust_anchor_fingerprint) {
+        return None;
+    }
+    let upgrade = suggested(project, &config.default_env, "rotate --upgrade");
+    Some(if verified.iter().any(|v| v.roster.has_two_signatures()) {
+        format!(
+            "the upgrade to two signatures is not finished - do not commit; the person who started \
+             it runs `{upgrade}` again"
+        )
+    } else {
+        format!(
+            "this project has no post-quantum signatures - when every member and CI job has bitfort \
+             0.7, one maintainer of all environments runs `{upgrade}`"
+        )
+    })
+}
+
 /// Warn about an open merge that a shallow clone cannot check ([`Verified::open_merge_warning`]).
 fn warn_open_merge(project: &bitfort_core::Project, verified: &Verified) {
     if let Some(why) = verified.open_merge_warning(project) {
@@ -4366,6 +4782,14 @@ impl Opened {
     /// [`verify_or_refuse`] for the environment this command acts on.
     fn verified(&self, action: &str) -> Result<Verified> {
         verify_or_refuse(&self.project, &self.env, action)
+    }
+
+    /// [`Self::verified`] for a command that signs what it writes: it says when the project has one
+    /// signature.
+    fn verified_to_write(&self, action: &str) -> Result<Verified> {
+        let verified = self.verified(action)?;
+        warn_one_signature(&self.project, &self.config, std::slice::from_ref(&verified));
+        Ok(verified)
     }
 
     /// The whole prologue of a read command: verify the roster, load the identity, and open
@@ -4541,8 +4965,8 @@ fn rebase_way_out(
 
 /// Whether `err` is one that [`roster_conflict`] gives the way out of.
 fn is_roster_conflict(err: &bitfort_core::Error) -> bool {
-    use bitfort_core::Error::{CompetingMerge, Conflicted};
-    matches!(err, Conflicted { .. } | CompetingMerge(_))
+    use bitfort_core::Error::{CompetingMerge, Conflicted, NotMoved};
+    matches!(err, Conflicted { .. } | CompetingMerge(_) | NotMoved { .. })
 }
 
 /// `err` from a check of the roster, with the way out of a [`roster_conflict`].
@@ -4566,6 +4990,9 @@ fn roster_conflict(
     env: &str,
     err: &bitfort_core::Error,
 ) -> anyhow::Error {
+    if let bitfort_core::Error::NotMoved { .. } = err {
+        return not_moved(project, err);
+    }
     let during = project.operation_in_progress();
     let why = match (err, during) {
         (bitfort_core::Error::Conflicted { .. }, _) => {
@@ -4583,6 +5010,25 @@ fn roster_conflict(
         }
     };
     rebase_way_out(project, env, during, &why)
+}
+
+/// The refusal for `err`, an environment in the format before 0.7 that came into an upgraded project.
+/// The check comes first: `rotate --upgrade` signs what is there, a value of a forger too.
+fn not_moved(project: &bitfort_core::Project, err: &bitfort_core::Error) -> anyhow::Error {
+    let undo = match project.operation_in_progress() {
+        Some(Operation::Merge) => format!(
+            "Undo the merge with `{} merge --abort`.",
+            project.printed_git()
+        ),
+        _ => "Take the merge that brought it in out of the history: a revert does not help.".into(),
+    };
+    anyhow!(
+        "{err}.\nCheck first: if your team did not make this environment, do not upgrade it. {undo} \
+         Where that is not possible, remove its folder, and set BITFORT_ANCHOR to `<trust \
+         anchor>/<project id>`, with the published anchor, in every clone and every CI job.\nIf \
+         your team made it, the holder of the trust anchor, who has to be a maintainer in it, can \
+         run `bitfort rotate --upgrade`."
+    )
 }
 
 /// The refusal for `err`, a conflict whose other side is in no commit that git names, as
@@ -5171,17 +5617,25 @@ fn set_env_advice(empty: &[&str]) -> String {
 /// the shared precondition for every roster-mutating command (docs/SPEC.md §5.2-§5.4).
 /// Returns the local identity and the verified current roster.
 fn authorize_maintainer(opened: &Opened, action: &str) -> Result<(Identity, Verified)> {
-    let current = opened.verified(action)?;
+    let current = opened.verified_to_write(action)?;
     let identity = load_identity()?;
-    let sign_pubkey = identity.sign_pubkey();
-    let is_maintainer = current
+    let own = current
         .roster
-        .member_by_sign_pubkey(&sign_pubkey)
-        .is_some_and(|m| m.role == Role::Maintainer);
-    if !is_maintainer {
+        .member_by_sign_pubkey(&identity.sign_pubkey());
+    if own.is_none_or(|m| m.role != Role::Maintainer) {
         bail!(
             "only a maintainer of '{}' can change its membership",
             opened.env
+        );
+    }
+    // Before anything is asked or generated.
+    if current.roster.has_two_signatures() && own.is_some_and(|m| m.pq_pubkey().is_none()) {
+        bail!(
+            "the roster of '{0}' does not have your post-quantum key, so you cannot sign for it \
+             yet\nRun `bitfort keygen` and send the invite to another maintainer of '{0}', who \
+             runs `{1}`.",
+            opened.env,
+            suggested(&opened.project, &opened.env, "member add <invite>")
         );
     }
     Ok((identity, current))

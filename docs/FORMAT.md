@@ -35,28 +35,37 @@ it sits on disk, so an implementation may write compact JSON and this one still 
 |---|---|
 | Encryption public key | `age1pq1...`, the age post-quantum recipient string (1,959 characters) |
 | Signing public key | `ed25519:` + standard base64 (with padding) of the 32-byte key |
-| Signature | standard base64 of the 64-byte Ed25519 signature |
-| Key fingerprint | `bfk1:` + hex of the first 16 bytes of `SHA-256("bitfort-member-key-v1\n" ‖ enc_pubkey ‖ "\|" ‖ sign_pubkey)`; no file holds it |
-| Trust anchor | `bf2:` + hex of the first 16 bytes of `SHA-256(enc_pubkey ‖ "\|" ‖ sign_pubkey)` |
+| Post-quantum signing public key | `slh-dsa-sha2-128s:` + standard base64 (with padding) of the 32-byte key |
+| Signature | standard base64 of the 64-byte Ed25519 signature, or of the 7,856-byte SLH-DSA-SHA2-128s one |
+| Key fingerprint | `bfk2:` + hex of the first 16 bytes of `SHA-256("bitfort-member-key-v2\n" ‖ enc_pubkey ‖ "\|" ‖ sign_pubkey ‖ "\|" ‖ pq_pubkey)`; no file holds it |
+| Key fingerprint without a `pq_pubkey` | `bfk1:` + hex of the first 16 bytes of `SHA-256("bitfort-member-key-v1\n" ‖ enc_pubkey ‖ "\|" ‖ sign_pubkey)` |
+| Trust anchor | `bf3:` + hex of the first 16 bytes of `SHA-256("bitfort-anchor-v3\n" ‖ enc_pubkey ‖ "\|" ‖ sign_pubkey ‖ "\|" ‖ pq_pubkey)` |
 | Roster digest | hex of `SHA-256(roster signing bytes)`, all 32 bytes |
 | Timestamps | RFC 3339 UTC, `YYYY-MM-DDThh:mm:ssZ` |
 
-`config.toml` of schema 1 has the short form of the anchor: `bf1:` + hex of the first 8 bytes of
-the same digest.
+`config.toml` of schema 2 has the anchor over two keys: `bf2:` + hex of the first 16 bytes of
+`SHA-256(enc_pubkey ‖ "|" ‖ sign_pubkey)`. The one of schema 1 has its short form: `bf1:` + hex of the
+first 8 bytes of the same digest.
 
-The anchor hashes both public keys with a `|` between them, so the two fields cannot be
-re-split, and so a valid version-1 signature requires the matching signing private key.
+The anchor hashes the public keys with a `|` between them, so the fields cannot be re-split, and so
+a signature that the anchor vouches for requires the matching signing private keys.
+
+**The post-quantum key comes from the Ed25519 seed.** HKDF-SHA-256 with the 32-byte seed as input, no
+salt and the info `bitfort-slh-dsa-sha2-128s-v1` gives 48 bytes: `SK.seed`, `SK.prf` and `PK.seed` of
+FIPS 205, 16 bytes each, in this order. An implementation that derives another key makes signatures
+that no roster accepts for that member.
 
 ## Rules that apply to every file
 
 - **Objects are closed.** Every JSON object here is parsed with unknown fields rejected. An
   implementation that adds an extension field writes a file this one refuses.
 - **`schema_version` is a ceiling, not a hint.** Each file carries one, and a value above the
-  version the reader knows (1 for `chain.json`, 2 for the other files) is refused rather than
+  version the reader knows (1 for `chain.json`, 3 for the other files) is refused rather than
   parsed on a best-effort basis. [`SPEC.md`](SPEC.md) §4.6 has the rules for reading an older one.
 - **Signatures are verified strictly.** Ed25519 verification rejects small-order keys and
   non-canonical encodings. An implementation using a permissive verifier would accept
-  signatures this one refuses.
+  signatures this one refuses. SLH-DSA verification is the pure form of FIPS 205 with the context
+  string `bitfort-pq-v1`.
 
 ## Signing bytes
 
@@ -78,24 +87,24 @@ version 1. (Outside the signed payloads this does not apply: `config.toml` omits
 until the first rotation, and nothing signs that file.)
 
 A verifier rebuilds these bytes from the fields it read and checks the signature over them.
-Ed25519 is deterministic, so the same key over the same bytes always yields the same signature,
-which is why the vectors below can pin one.
+Both signatures are deterministic (SLH-DSA without its optional randomness), so the same key over the
+same bytes always yields the same signature, which is why the vectors below can pin one.
 
 ## `config.toml`
 
 Fields, in declaration order rather than on-disk order:
 
 ```toml
-schema_version           = 2
+schema_version           = 3
 project_id               = "00112233445566778899aabbccddeeff"
 default_env              = "development"
 environments             = ["development"]
-trust_anchor_fingerprint = "bf2:b2ef9d3c874d8377b59a8637c9d498cf"
+trust_anchor_fingerprint = "bf3:240ba7d1394067b9b529472329660312"
 # rotated_at            = "2026-01-02T03:04:05Z"   # written by `rotate`; absent until then
 ```
 
-`schema_version` says which form the anchor has: 1 for `bf1:`, 2 for `bf2:`. A reader refuses a
-file where the two do not agree.
+`schema_version` says which form the anchor has: 1 for `bf1:`, 2 for `bf2:`, 3 for `bf3:`. A reader
+refuses a file where the two do not agree, and a `bf3:` anchor beside a roster of a lower schema than 3.
 
 `project_id` is 32 hex characters over 16 random bytes. Nothing signs this file; `project_id`
 appears inside every signed payload, and that is what binds a vault to one project.
@@ -106,7 +115,7 @@ A field list, not a byte layout:
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "project_id": "00112233445566778899aabbccddeeff",
   "env": "development",
   "roster_version": 1,
@@ -118,6 +127,7 @@ A field list, not a byte layout:
       "name": "ada",
       "enc_pubkey": "age1pq1...",
       "sign_pubkey": "ed25519:...",
+      "pq_pubkey": "slh-dsa-sha2-128s:...",
       "role": "maintainer",
       "kind": "person",
       "added_by": "ada",
@@ -125,7 +135,8 @@ A field list, not a byte layout:
     }
   ],
   "signatures": [
-    { "signer": "ada", "sign_pubkey": "ed25519:...", "signature": "..." }
+    { "signer": "ada", "sign_pubkey": "ed25519:...", "signature": "..." },
+    { "signer": "ada", "sign_pubkey": "slh-dsa-sha2-128s:...", "signature": "..." }
   ]
 }
 ```
@@ -135,20 +146,30 @@ A field list, not a byte layout:
   1 to 32 lowercase letters (a-z), and signs a kind it does not know again as it is.
 - `signed_at` has exactly the form in the table above. It is a claim of the signer, and no check
   uses it.
-- `signed_by` is the `sign_pubkey` of the maintainer who signed. Only a signature by this key
-  verifies the roster.
+- `signed_by` is the `sign_pubkey` of the maintainer who signed. Only signatures by the keys of this
+  member verify the roster.
+- `pq_pubkey` is a key or `null`, and every member has the field. `null` says that the roster does not
+  have the key, and such a member signs nothing. At least one maintainer has a key, and two members
+  never have the same one.
 - `name` is printable ASCII (U+0020 to U+007E), at most 64 characters. It travels inside the
   signed bytes and is printed back, so a control character in it would forge a row in a listing.
 - `prev_digest` is `null` at version 1 and the predecessor's roster digest afterwards.
-- `signatures` is the only field outside the signing view, so a signature can be appended
-  without invalidating the others. `signer` is a display label; verification uses `sign_pubkey`.
+- `signatures` is the only field outside the signing view. It has exactly two entries: the Ed25519
+  one, then the SLH-DSA one, by the two keys of one member, over the same signing bytes. Both must
+  verify. A reader takes the key of the second one from the `pq_pubkey` of that member in the
+  predecessor, and refuses an entry that names another. `signer` is a display label.
 
 The signing view is every field except `signatures`.
 
-A roster of schema 1 has no `kind`, `signed_at` or `signed_by`, and any maintainer of its
-predecessor may have signed it. It is read and no longer written. A file is refused when a schema 1
-roster has one of the three, also as `null`, when a schema 2 roster lacks one, and when a roster has
-a lower schema than its predecessor.
+A roster of schema 2 has no `pq_pubkey` and one signature, the Ed25519 one. It is read, and written
+only in a project that has no roster of schema 3. The first roster of schema 3 in a project of an older
+schema has a predecessor with no post-quantum key: the member who signs it is a maintainer there, and
+the three keys of that member in the new roster give the `bf3:` anchor.
+
+A roster of schema 1 has no `kind`, `signed_at` or `signed_by` either, and any maintainer of its
+predecessor may have signed it. It is read and no longer written. A file is refused when a roster has a
+field of a later schema, also as `null`, when it lacks one of its own, and when it has a lower schema
+than its predecessor.
 
 ## `chain.json`
 
@@ -164,7 +185,8 @@ environment unrepairable.
 A verifier walks the chain from the pinned anchor forward and refuses any of these:
 
 - a version-1 roster not self-signed by the identity whose anchor equals
-  `trust_anchor_fingerprint`;
+  `trust_anchor_fingerprint`, or, when that is a `bf3:` anchor and version 1 has an older schema, a
+  first roster of schema 3 not signed by that identity;
 - a later version not signed by a maintainer of its predecessor;
 - a `prev_digest` that does not equal the predecessor's digest, or a version-1 roster that
   carries one at all;
@@ -206,24 +228,31 @@ The plaintext inside is the JCS serialization of this field list:
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "project_id": "00112233445566778899aabbccddeeff",
   "env": "development",
   "roster_version": 1,
-  "roster_digest": "942b87eff581d52e535fb418af569d04b5a8226d805a72ab22b4b0669c87a674",
+  "roster_digest": "e7c2dfd322b1cccd6bc8034f1f6357e408ef780887226c0b1100050154f4bc6b",
   "vars": { "API_KEY": "sk-test-123" },
   "written_at": "2026-01-02T03:04:05Z",
-  "signature": { "signer": "ada", "sign_pubkey": "ed25519:...", "signature": "..." }
+  "signatures": [
+    { "signer": "ada", "sign_pubkey": "ed25519:...", "signature": "..." },
+    { "signer": "ada", "sign_pubkey": "slh-dsa-sha2-128s:...", "signature": "..." }
+  ]
 }
 ```
 
-- The signing view is every field except `signature`.
+- The signing view is every field except `signatures`, which has the form it has in a roster. Both
+  must verify, by the two keys of one member of that roster.
 - `vars` keys must match `[A-Za-z_][A-Za-z0-9_]*`. Values are UTF-8 and may be multiline.
 - `roster_version` names the roster this payload was written for. A reader authenticates it
   against that roster, taken from `keys.json` or from the `chain.json` link of that version, and
   refuses a payload no member of it signed.
 - `roster_digest` is the digest of that roster. A reader refuses a payload whose digest is another
   one: two branches can each hold a roster of the same version.
+- Schema 2 has one signature, the Ed25519 one, in a field `signature` that is an object, and no
+  `signatures`. The payload has schema 3 exactly when its roster has. A reader refuses one of schema 2
+  beside a `keys.json` of schema 3.
 - Schema 1, which bitfort wrote before 0.4.0, has no `roster_digest`, and its signing view has none
   either. A reader refuses a payload of schema 1 that carries one, a payload of schema 2 that carries
   none, and a payload of schema 1 where the Git history holds a vault of schema 2.
@@ -272,12 +301,13 @@ itself:
 
 ## Invite blob
 
-`bfinvite2:` + standard base64 of `{"name":..,"enc_pubkey":..,"sign_pubkey":..,"kind":..}`,
-carrying public key material only. `kind` has the form it has in a roster. The older `bfinvite1:`
-has the same object without `kind`; it is read and no longer written. With a post-quantum key, a blob is about 2,750 characters; the exact
-length depends on the name. Decoding checks the name against the roster-name rule; the two
-public keys are validated separately, before anything is written. Encoding applies neither
-check, so a writer validates before it hands a blob to anyone.
+`bfinvite3:` + standard base64 of
+`{"name":..,"enc_pubkey":..,"sign_pubkey":..,"pq_pubkey":..,"kind":..}`, carrying public key material
+only. `kind` has the form it has in a roster. The older `bfinvite2:` has the same object without
+`pq_pubkey`, and `bfinvite1:` has it without `kind` too; both are read and no longer written. A blob is
+about 2,850 characters; the exact length depends on the name. Decoding checks the name against the
+roster-name rule; the public keys are validated separately, before anything is written. Encoding
+applies neither check, so a writer validates before it hands a blob to anyone.
 
 ## Test vectors
 
@@ -289,8 +319,11 @@ that this implementation derives the same public keys.
 |---|---|---|
 | `enc_pubkey` | `<A enc_pubkey>`, below | `<B enc_pubkey>`, below |
 | `sign_pubkey` | `ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI=` | `ed25519:XrfzFm7LaChQRjaOEPk1d8zCmIhrhPMA01oq6oK6uTw=` |
-| fingerprint | `bfk1:369f6f8d3cbc4c18c76afccacc9660a9` | `bfk1:194ebdc19e1d6e9d9a4bc109bd72b355` |
-| anchor | `bf2:b2ef9d3c874d8377b59a8637c9d498cf` | `bf2:a2c9c16644835c77c231de186e7dab63` |
+| fingerprint, two keys | `bfk1:369f6f8d3cbc4c18c76afccacc9660a9` | `bfk1:194ebdc19e1d6e9d9a4bc109bd72b355` |
+| anchor, two keys | `bf2:b2ef9d3c874d8377b59a8637c9d498cf` | `bf2:a2c9c16644835c77c231de186e7dab63` |
+| `pq_pubkey` | `slh-dsa-sha2-128s:4cWVWMXuhrPhWamVkI+aSeS0lZSftFZ5Bj+G4qKyiLg=` | |
+| fingerprint | `bfk2:e8a229e8365a45feb71cb8edebaa3837` | |
+| anchor | `bf3:240ba7d1394067b9b529472329660312` | |
 
 A post-quantum key is 1,959 characters, so the vectors below write `<A enc_pubkey>` and
 `<B enc_pubkey>` in its place. Put the full string back before you hash or verify: each digest is
@@ -311,7 +344,25 @@ age1pq17esqhws8nd45ymuvcvjgvkzpx6vgdfyqx6vxffq4yyl84ft732cnntppstuyeqw4l96xzzftw
 With `project_id` `00112233445566778899aabbccddeeff`, env `development`, and every timestamp
 `2026-01-02T03:04:05Z`.
 
-### Roster v1, one maintainer (A)
+### Roster v1 of schema 3, a maintainer (A) and a member with no post-quantum key (B)
+
+Signing bytes, 4639 bytes, newline after the tag:
+
+```
+bitfort-roster-v1
+{"env":"development","members":[{"added_at":"2026-01-02T03:04:05Z","added_by":"ada","enc_pubkey":"<A enc_pubkey>","kind":"person","name":"ada","pq_pubkey":"slh-dsa-sha2-128s:4cWVWMXuhrPhWamVkI+aSeS0lZSftFZ5Bj+G4qKyiLg=","role":"maintainer","sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="},{"added_at":"2026-01-02T03:04:05Z","added_by":"ada","enc_pubkey":"<B enc_pubkey>","kind":"agent","name":"bob","pq_pubkey":null,"role":"member","sign_pubkey":"ed25519:XrfzFm7LaChQRjaOEPk1d8zCmIhrhPMA01oq6oK6uTw="}],"prev_digest":null,"project_id":"00112233445566778899aabbccddeeff","roster_version":1,"schema_version":3,"signed_at":"2026-01-02T03:04:05Z","signed_by":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI="}
+```
+
+An SLH-DSA signature is 7,856 bytes, so these are the SHA-256 digests of the signature bytes, before
+base64:
+
+- digest: `e7c2dfd322b1cccd6bc8034f1f6357e408ef780887226c0b1100050154f4bc6b`
+- SHA-256 of the Ed25519 signature by A:
+  `047d0fd7115f43689d65e6624e7a2d1532ec9cd1417e54ab03a14df1683a4aa2`
+- SHA-256 of the SLH-DSA signature by A:
+  `c1b461ee261f4e48e58320d9d27bb16f5d192967df4dd61d5533f937232c711e`
+
+### Roster v1 of schema 2, one maintainer (A)
 
 Signing bytes, 2404 bytes, newline after the tag:
 
@@ -384,16 +435,29 @@ bitfort-vault-v1
 
 - signature by A: `3PRG0An/6Cy7DrkF8DM44HxNHY8fsSkZXLOGWkH4hXau0b7YbK/jNwka2e/2T5foqgkguN3u7xbnXTTlz8tBCg==`
 
-The plaintext that gets encrypted is the signing view plus the signature object, serialized by the same
-canonicalization.
+The payload with the same two secrets for the roster v1 of schema 3 above has that roster's digest as
+`roster_digest` and 3 as `schema_version`:
+
+- SHA-256 of the Ed25519 signature by A:
+  `db5310ce3ef08bfad7709eb612da0ed64c35e5dd830629780fb4edf166584f1f`
+- SHA-256 of the SLH-DSA signature by A:
+  `8259b88fb03a4e2c96346fdb0600eacfa0784d5e16c9770398f3a0a958ebdce9`
+
+The plaintext that gets encrypted is the signing view plus `signatures`, or the `signature` object
+before schema 3, serialized by the same canonicalization.
 
 ### Invite blob for A
 
-`bfinvite2:` + standard base64 (with padding) of this JSON, with the fields in this order:
+`bfinvite3:` + standard base64 (with padding) of this JSON, with the fields in this order:
 
 ```
-{"name":"ada","enc_pubkey":"<A enc_pubkey>","sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI=","kind":"person"}
+{"name":"ada","enc_pubkey":"<A enc_pubkey>","sign_pubkey":"ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI=","pq_pubkey":"slh-dsa-sha2-128s:4cWVWMXuhrPhWamVkI+aSeS0lZSftFZ5Bj+G4qKyiLg=","kind":"person"}
 ```
+
+- blob length: 2878 characters
+- SHA-256 of the blob: `d525607842f8475f5b3bdb4534de16c1111c48682ca69a7b4681b9caadb5d5d8`
+
+The `bfinvite2:` form has the same JSON without `pq_pubkey`:
 
 - blob length: 2778 characters
 - SHA-256 of the blob: `26b1c2c74bbaf263b7c9dedab4abc2e62c588572f19d000cbab277c446f128fe`

@@ -1,6 +1,6 @@
 //! The signed team roster (`keys.json`). A roster lists the public identities
-//! authorized for one environment. Changes are signed with Ed25519 over an
-//! RFC 8785 (JCS) canonicalization with a domain tag, and verified against a
+//! authorized for one environment. Changes are signed with Ed25519, and from
+//! schema 3 on with SLH-DSA too, over an RFC 8785 (JCS) canonicalization with a domain tag, and verified against a
 //! maintainer chain rooted at the pinned trust anchor. See docs/SPEC.md §4.3, §5.
 
 use std::borrow::Cow;
@@ -12,13 +12,18 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::clock;
+use crate::dual;
 use crate::error::{Error, Result};
 use crate::identity::{
-    anchor_of, anchors_agree, fingerprint_of, short_anchor, Identity, B64, SIGN_PUBKEY_PREFIX,
+    anchor_of, anchors_agree, fingerprint_of, is_dual_anchor, short_anchor, Identity, B64,
+    SIGN_PUBKEY_PREFIX,
 };
 
 /// Current `keys.json` schema (mirrors `config`/`vault`; checked on every load).
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
+/// The first schema with two signatures: rosters, vaults and `config.toml` change to it together
+/// (docs/SPEC.md §4.6).
+pub(crate) const DUAL_SCHEMA: u32 = 3;
 /// Domain-separation tag prepended to the JCS bytes before signing, so a roster
 /// signature can never be confused with a signature over any other BitFort payload.
 pub(crate) const SIGNING_DOMAIN: &[u8] = b"bitfort-roster-v1\n";
@@ -92,6 +97,15 @@ pub struct Member {
     pub name: String,
     pub enc_pubkey: String,
     pub sign_pubkey: String,
+    /// The post-quantum signing key, which schema 3 and only that has ([`Roster::check_shape`]).
+    /// `Some(None)`, `null` in the file, says that the roster does not have the key: this member
+    /// reads and signs nothing.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pq_pubkey: Option<Option<String>>,
     pub role: Role,
     /// `None` in a roster of schema 1, and only there ([`Roster::check_shape`]).
     #[serde(
@@ -110,14 +124,19 @@ impl Member {
         self.kind.clone().unwrap_or(Kind::UNKNOWN)
     }
 
+    /// The post-quantum signing key, when the roster has it.
+    pub fn pq_pubkey(&self) -> Option<&str> {
+        self.pq_pubkey.as_ref()?.as_deref()
+    }
+
     /// The trust anchor that this member's keys give ([`anchor_of`]).
     pub(crate) fn anchor(&self) -> String {
-        anchor_of(&self.enc_pubkey, &self.sign_pubkey)
+        anchor_of(&self.enc_pubkey, &self.sign_pubkey, self.pq_pubkey())
     }
 
     /// The key fingerprint, for display ([`fingerprint_of`]).
     pub fn fingerprint(&self) -> String {
-        fingerprint_of(&self.enc_pubkey, &self.sign_pubkey)
+        fingerprint_of(&self.enc_pubkey, &self.sign_pubkey, self.pq_pubkey())
     }
 }
 
@@ -176,7 +195,7 @@ pub fn display_name(name: &str) -> String {
         .collect()
 }
 
-/// A detached Ed25519 signature over a payload's signing bytes. One shape for both signed
+/// A detached signature, Ed25519 or SLH-DSA, over a payload's signing bytes. One shape for both signed
 /// payloads - the roster (`keys.json`) and the vault - so there is a single signature idiom
 /// on disk and a single verification routine behind it.
 ///
@@ -206,18 +225,8 @@ pub(crate) fn signing_bytes(domain: &[u8], view: &impl Serialize) -> Result<Vec<
 }
 
 impl Signature {
-    /// An empty signature, for a payload that is built before it is signed. It verifies
-    /// against nothing, and [`Signature::create`] overwrites it in the same expression that
-    /// builds the bytes it covers.
-    pub(crate) fn placeholder() -> Self {
-        Self {
-            signer: String::new(),
-            sign_pubkey: String::new(),
-            signature: String::new(),
-        }
-    }
-
-    /// Sign `signing_bytes` with `identity`, labelled with the signer's display name.
+    /// Sign `signing_bytes` with the Ed25519 key of `identity`, labelled with the signer's display
+    /// name.
     pub(crate) fn create(
         identity: &Identity,
         signer: impl Into<String>,
@@ -230,24 +239,70 @@ impl Signature {
         }
     }
 
-    /// Whether this signature verifies over `signing_bytes`. Any parse failure means "does
-    /// not verify" (never a panic), so malformed key or signature material cannot bypass
-    /// the check.
-    pub(crate) fn verifies(&self, signing_bytes: &[u8]) -> bool {
-        let Ok(vk) = verifying_key(&self.sign_pubkey) else {
-            return false;
+    /// Sign `signing_bytes` with both keys of `identity`: the Ed25519 signature, then the SLH-DSA
+    /// one.
+    pub(crate) fn create_both(
+        identity: &Identity,
+        signer: impl Into<String>,
+        signing_bytes: &[u8],
+    ) -> [Self; 2] {
+        let ed25519 = Self::create(identity, signer, signing_bytes);
+        let slh_dsa = Self {
+            signer: ed25519.signer.clone(),
+            sign_pubkey: identity.pq_pubkey(),
+            signature: identity.sign_pq(signing_bytes),
         };
-        let Some(bytes) = self.bytes() else {
-            return false;
-        };
-        vk.verify_strict(signing_bytes, &ed25519_dalek::Signature::from_bytes(&bytes))
-            .is_ok()
+        [ed25519, slh_dsa]
     }
 
-    /// The signature itself, decoded. `None` when it is not 64 bytes of base64.
-    pub(crate) fn bytes(&self) -> Option<[u8; 64]> {
-        B64.decode(&self.signature).ok()?.try_into().ok()
+    /// Whether this signature verifies over `signing_bytes`. Any parse failure means "does
+    /// not verify" (never a panic), so malformed key or signature material cannot bypass
+    /// the check. The algorithm is the one of the key: a caller compares the key with that of a
+    /// member first.
+    pub(crate) fn verifies(&self, signing_bytes: &[u8]) -> bool {
+        let verifies = if self.is_pq() {
+            dual::pq_verifies
+        } else {
+            dual::ed25519_verifies
+        };
+        verifies(&self.sign_pubkey, &self.signature, signing_bytes)
     }
+
+    /// The signature itself, decoded. `None` when it is not base64 of the length its key gives.
+    pub(crate) fn bytes(&self) -> Option<Vec<u8>> {
+        let length = if self.is_pq() {
+            dual::PQ_SIGNATURE_LEN
+        } else {
+            64
+        };
+        let bytes = B64.decode(&self.signature).ok()?;
+        (bytes.len() == length).then_some(bytes)
+    }
+
+    fn is_pq(&self) -> bool {
+        self.sign_pubkey.starts_with(dual::PQ_PUBKEY_PREFIX)
+    }
+}
+
+/// Whether `signatures` are the two of `member` over `signing_bytes`: exactly the Ed25519 one and
+/// then the SLH-DSA one, each with the key that `member` has for it. A member whose post-quantum
+/// key the roster does not have signs nothing (docs/SPEC.md §4.3).
+pub(crate) fn both_by(signatures: &[Signature], member: &Member, signing_bytes: &[u8]) -> bool {
+    let [ed25519, slh_dsa] = signatures else {
+        return false;
+    };
+    ed25519.sign_pubkey == member.sign_pubkey
+        && member.pq_pubkey() == Some(&slh_dsa.sign_pubkey)
+        && ed25519.verifies(signing_bytes)
+        && slh_dsa.verifies(signing_bytes)
+}
+
+/// Whether `signatures` hold the Ed25519 one of `member` over `signing_bytes`, which is enough before
+/// schema 3 only.
+pub(crate) fn one_by(signatures: &[Signature], member: &Member, signing_bytes: &[u8]) -> bool {
+    signatures
+        .iter()
+        .any(|s| s.sign_pubkey == member.sign_pubkey && s.verifies(signing_bytes))
 }
 
 /// The `keys.json` document for one environment.
@@ -290,8 +345,8 @@ pub struct Roster {
 /// rewrite it while keeping the signature valid. `prev_digest` is always serialized, as
 /// `null` at version 1 - never elided by `skip_serializing_if`, because signing bytes that
 /// depend on whether a field is present are not deterministic (invariant 4). `signed_at`,
-/// `signed_by` and the `kind` of a member are there in schema 2 and not in schema 1, so the signed
-/// `schema_version` decides on them, never a value: [`Roster::check_shape`] refuses any other mix.
+/// `signed_by` and the `kind` of a member are there from schema 2 on, and the `pq_pubkey` of a member
+/// from schema 3 on, so the signed `schema_version` decides on them, never a value: [`Roster::check_shape`] refuses any other mix.
 #[derive(Serialize)]
 struct SigningView<'a> {
     schema_version: u32,
@@ -308,14 +363,16 @@ struct SigningView<'a> {
 
 impl Roster {
     /// Create an unsigned version-1 roster. The caller signs it with the initializer's
-    /// identity via [`Roster::sign`]; that identity's anchor becomes the pinned root.
+    /// identity via [`Roster::sign`]; that identity's anchor becomes the pinned root. Its schema is
+    /// the one whose fields the members have: schema 3 when they have a `pq_pubkey`, else 2.
     pub fn new_v1(
         project_id: impl Into<String>,
         env: impl Into<String>,
         initial_members: Vec<Member>,
     ) -> Self {
+        let dual = initial_members.iter().any(|m| m.pq_pubkey.is_some());
         Self {
-            schema_version: SCHEMA_VERSION,
+            schema_version: if dual { DUAL_SCHEMA } else { 2 },
             project_id: project_id.into(),
             env: env.into(),
             roster_version: 1,
@@ -338,7 +395,7 @@ impl Roster {
     }
 
     /// Refuse a roster that does not have exactly the fields of its schema, each in its form: a
-    /// field of schema 2 in schema 1 is one that the signature does not cover (docs/SPEC.md §4.3).
+    /// field of a later schema is one that the signature does not cover (docs/SPEC.md §4.3).
     pub(crate) fn check_shape(&self) -> Result<()> {
         crate::error::check_schema("roster", self.schema_version, SCHEMA_VERSION)?;
         let refuse = |why: &str| {
@@ -347,6 +404,14 @@ impl Roster {
                 self.schema_version
             )))
         };
+        let dual = self.has_two_signatures();
+        if self.members.iter().any(|m| m.pq_pubkey.is_some() != dual) {
+            return refuse(if dual {
+                "needs a `pq_pubkey`, which can be null, for each member"
+            } else {
+                "has no `pq_pubkey`"
+            });
+        }
         match self.schema_version {
             0 => refuse("is not valid; schemas start at 1"),
             1 if self.signed_at.is_some()
@@ -373,6 +438,11 @@ impl Roster {
                 Ok(())
             }
         }
+    }
+
+    /// Whether this roster, and each vault written for it, has two signatures.
+    pub fn has_two_signatures(&self) -> bool {
+        self.schema_version >= DUAL_SCHEMA
     }
 
     /// The exact bytes signed and verified: domain tag followed by JCS of the
@@ -407,19 +477,24 @@ impl Roster {
         self.signed_at = Some(clock::now_rfc3339());
         self.signed_by = Some(identity.sign_pubkey());
         let bytes = self.signing_bytes()?;
-        self.signatures = vec![Signature::create(identity, signer_name, &bytes)];
+        self.signatures = if self.has_two_signatures() {
+            Signature::create_both(identity, signer_name, &bytes).into()
+        } else {
+            vec![Signature::create(identity, signer_name, &bytes)]
+        };
         Ok(())
     }
 
-    /// Begin an amendment: a clone at the next `roster_version` in the present schema, pinning this
-    /// roster as its predecessor and clearing the stale signatures, ready for the caller to edit
-    /// `members` and re-sign. A member of a schema 1 roster becomes [`Kind::UNKNOWN`]. Bumping the
+    /// Begin an amendment: a clone at the next `roster_version`, pinning this roster as its
+    /// predecessor and clearing the stale signatures, ready for the caller to edit `members` and
+    /// re-sign. It keeps the schema, except that schema 1 becomes 2, where a member is
+    /// [`Kind::UNKNOWN`]: schema 3 is for one command alone (docs/SPEC.md §4.6). Bumping the
     /// version, pinning the digest, and dropping old signatures together keep a mutation from ever
     /// producing a roster that reuses a version, skips a predecessor, or carries a signature over
     /// different bytes (docs/SPEC.md §5.2).
     pub fn amend(&self) -> Result<Roster> {
         let mut next = Roster {
-            schema_version: SCHEMA_VERSION,
+            schema_version: self.schema_version.max(2),
             roster_version: self.roster_version.checked_add(1).ok_or_else(|| {
                 Error::Verification("roster version would overflow; cannot amend".into())
             })?,
@@ -431,6 +506,19 @@ impl Roster {
         };
         for member in &mut next.members {
             member.kind.get_or_insert(Kind::UNKNOWN);
+        }
+        Ok(next)
+    }
+
+    /// The next roster in schema 3, unsigned, in which `identity` alone has a post-quantum key: nobody
+    /// else can derive theirs (docs/SPEC.md §4.6). `identity` must be a member.
+    pub fn amend_to_two_signatures(&self, identity: &Identity) -> Result<Roster> {
+        let mut next = self.amend()?;
+        next.schema_version = DUAL_SCHEMA;
+        let sign_pubkey = identity.sign_pubkey();
+        for member in &mut next.members {
+            let own = member.sign_pubkey == sign_pubkey;
+            member.pq_pubkey = Some(own.then(|| identity.pq_pubkey()));
         }
         Ok(next)
     }
@@ -452,6 +540,22 @@ impl Roster {
             .filter(move |m| version != 1 || anchors_agree(&m.anchor(), anchor))
     }
 
+    /// The members of this roster, the first one of schema 3 in its line, whose signatures make it
+    /// valid. No roster before it has a post-quantum key, so the key is the one in this roster, and
+    /// only an anchor over three keys pins it. The member was a maintainer in `previous` with the
+    /// same two other keys. While the project has an older anchor, the upgrade is not finished, and
+    /// a maintainer alone is enough, as for each other roster of that format (docs/SPEC.md §5.1).
+    fn upgraders<'a>(
+        &'a self,
+        previous: &'a Roster,
+        anchor: &'a str,
+    ) -> impl Iterator<Item = &'a Member> {
+        self.maintainers().filter(move |m| {
+            let same = |p: &Member| p.sign_pubkey == m.sign_pubkey && p.enc_pubkey == m.enc_pubkey;
+            previous.maintainers().any(same) && (!is_dual_anchor(anchor) || m.anchor() == anchor)
+        })
+    }
+
     /// The member holding this signing public key, if any. The canonical "who is this
     /// identity in the roster" lookup, so callers don't re-scan `members` by hand.
     pub fn member_by_sign_pubkey(&self, sign_pubkey: &str) -> Option<&Member> {
@@ -462,6 +566,14 @@ impl Roster {
     /// addressed to.
     pub fn member_by_enc_pubkey(&self, enc_pubkey: &str) -> Option<&Member> {
         self.members.iter().find(|m| m.enc_pubkey == enc_pubkey)
+    }
+
+    /// The member holding this post-quantum public key, if any. Two members with one key make a roster
+    /// that does not verify.
+    pub fn member_by_pq_pubkey(&self, pq_pubkey: &str) -> Option<&Member> {
+        self.members
+            .iter()
+            .find(|m| m.pq_pubkey().is_some_and(|own| own == pq_pubkey))
     }
 
     /// Parse every member's `enc_pubkey` into an `age` recipient, for encrypting the
@@ -481,32 +593,58 @@ impl Roster {
             .collect()
     }
 
-    /// Whether any signature on this roster verifies under a key in `keys`.
+    /// Whether one of `authors` signed this roster, with the keys that their entry gives: both
+    /// signatures from schema 3 on. The entries come from the roster that decides, never from this
+    /// one, except at version 1, where the trust anchor covers the keys.
     ///
-    /// This is not roster verification - it answers only "did one of these keys sign these
+    /// This is not roster verification - it answers only "did one of these members sign these
     /// bytes". The anti-rollback ceiling uses it to decide whether a committed revision is
     /// worth counting, without reconstructing a chain for a version it may have no
     /// predecessors for (see [`crate::project`]).
-    pub fn is_signed_by_any(&self, keys: &HashSet<&str>) -> Result<bool> {
+    pub fn is_signed_by_any<'a>(
+        &self,
+        authors: impl IntoIterator<Item = &'a Member>,
+    ) -> Result<bool> {
         let bytes = self.signing_bytes()?;
-        Ok(self.signatures.iter().any(|s| {
-            keys.contains(s.sign_pubkey.as_str())
-                && self
-                    .signed_by
+        Ok(authors
+            .into_iter()
+            .filter(|m| {
+                self.signed_by
                     .as_ref()
-                    .is_none_or(|by| *by == s.sign_pubkey)
-                && s.verifies(&bytes)
-        }))
+                    .is_none_or(|by| *by == m.sign_pubkey)
+            })
+            .any(|m| {
+                if self.has_two_signatures() {
+                    both_by(&self.signatures, m, &bytes)
+                } else {
+                    one_by(&self.signatures, m, &bytes)
+                }
+            }))
     }
 
-    /// The 128-bit anchors that this roster verifies against as a version 1 and whose short form is
-    /// `short`. None for a later version.
-    pub(crate) fn signed_anchors(&self, short: &str) -> Vec<String> {
+    /// The 128-bit anchors that this roster verifies against as a version 1 and that have the short
+    /// form of `anchor`. None for a later version.
+    pub(crate) fn signed_anchors(&self, anchor: &str) -> Vec<String> {
+        let short = short_anchor(anchor);
+        self.first_anchors(|own| short_anchor(own) == short)
+    }
+
+    /// The anchor of the maintainer who signed this roster.
+    pub(crate) fn signer_anchor(&self) -> Option<String> {
+        self.maintainers()
+            .find(|m| self.is_signed_by_any([*m]).unwrap_or(false))
+            .map(Member::anchor)
+    }
+
+    /// The 128-bit anchors that `wanted` accepts and that this roster verifies against as a version 1.
+    pub(crate) fn first_anchors(&self, wanted: impl Fn(&str) -> bool) -> Vec<String> {
+        // Any other needs the one before it, and parsing its keys to find that out is slow.
+        if self.roster_version != 1 {
+            return Vec::new();
+        }
         self.maintainers()
             .map(Member::anchor)
-            .filter(|anchor| {
-                short_anchor(anchor) == short && self.verify(None, anchor, 0, &self.env).is_ok()
-            })
+            .filter(|anchor| wanted(anchor) && self.verify(None, anchor, 0, &self.env).is_ok())
             .collect()
     }
 
@@ -579,6 +717,21 @@ impl Roster {
             return Err(Error::Verification("roster has no maintainers".into()));
         }
 
+        if self.has_two_signatures() {
+            let keys: Vec<&str> = self.members.iter().filter_map(Member::pq_pubkey).collect();
+            if keys.iter().collect::<HashSet<_>>().len() < keys.len() {
+                return Err(Error::Verification(
+                    "two members have the same pq_pubkey".into(),
+                ));
+            }
+            // As with no maintainer at all: nobody could sign the next roster.
+            if self.maintainers().all(|m| m.pq_pubkey().is_none()) {
+                return Err(Error::Verification(
+                    "no maintainer has a pq_pubkey, so nobody can sign the next roster".into(),
+                ));
+            }
+        }
+
         // Every check that compares keys compares strings, so each key may have one encoding.
         for m in &self.members {
             let name = display_name(&m.name);
@@ -595,10 +748,14 @@ impl Roster {
                 })?;
                 parsed.insert(sign);
             }
+            if let Some(pq) = m.pq_pubkey() {
+                dual::pq_verifying_key(pq)
+                    .map_err(|e| Error::Verification(format!("member '{name}' pq_pubkey: {e}")))?;
+            }
         }
 
-        // The set of signing keys allowed to authorize *this* roster.
-        let authorized: HashSet<&str> = if self.roster_version == 1 {
+        // The members allowed to authorize *this* roster.
+        let authorized: Vec<&Member> = if self.roster_version == 1 {
             // Bootstrapping: v1 must be self-signed by a maintainer whose identity anchor
             // (both public keys) equals the pinned anchor. Binding the signing key is what
             // stops a repo-write attacker from copying the public enc key and pairing it
@@ -608,10 +765,7 @@ impl Roster {
                     "version 1 must not pin a predecessor digest".into(),
                 ));
             }
-            let anchored: HashSet<&str> = self
-                .authors_of(1, anchor_fingerprint)
-                .map(|m| m.sign_pubkey.as_str())
-                .collect();
+            let anchored: Vec<&Member> = self.authors_of(1, anchor_fingerprint).collect();
             if anchored.is_empty() {
                 return Err(Error::Verification(
                     "version 1 has no maintainer matching the trust anchor".into(),
@@ -662,12 +816,15 @@ impl Roster {
                     self.roster_version, prev.roster_version
                 )));
             }
-            prev.authors_of(self.roster_version, anchor_fingerprint)
-                .map(|m| m.sign_pubkey.as_str())
-                .collect()
+            if self.has_two_signatures() && !prev.has_two_signatures() {
+                self.upgraders(prev, anchor_fingerprint).collect()
+            } else {
+                prev.authors_of(self.roster_version, anchor_fingerprint)
+                    .collect()
+            }
         };
 
-        if self.is_signed_by_any(&authorized)? {
+        if self.is_signed_by_any(authorized)? {
             Ok(())
         } else {
             Err(Error::Verification(
@@ -840,6 +997,7 @@ pub(crate) mod tests {
             name: name.to_string(),
             enc_pubkey: id.enc_pubkey(),
             sign_pubkey: id.sign_pubkey(),
+            pq_pubkey: None,
             role,
             kind: Some(Kind::PERSON),
             added_by: "test".to_string(),
@@ -872,6 +1030,7 @@ pub(crate) mod tests {
         roster.sign(&alice, "alice").unwrap();
         let short = |id: &Identity| short_anchor(&id.anchor());
         assert_eq!(roster.signed_anchors(&short(&alice)), [alice.anchor()]);
+        assert_eq!(roster.signed_anchors(&alice.anchor()), [alice.anchor()]);
         // bob did not sign, and nobody has the third one.
         for other in [&short(&bob), "bf1:0000000000000000"] {
             assert!(roster.signed_anchors(other).is_empty(), "{other}");
@@ -894,7 +1053,7 @@ pub(crate) mod tests {
         let bytes = serde_json::to_vec(&future).unwrap();
         assert!(matches!(
             Roster::from_json(&bytes),
-            Err(Error::UnsupportedSchema("roster", 3, 2))
+            Err(Error::UnsupportedSchema("roster", 4, 3))
         ));
     }
 
@@ -1305,29 +1464,202 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn is_signed_by_any_matches_only_the_listed_keys() {
+    fn is_signed_by_any_matches_only_the_listed_members() {
         let alice = Identity::generate().unwrap();
         let stranger = Identity::generate().unwrap();
         let (r, _anchor) = anchored_v1(&alice);
 
         assert!(r
-            .is_signed_by_any(&HashSet::from([alice.sign_pubkey().as_str()]))
+            .is_signed_by_any([&member(&alice, "alice", Role::Maintainer)])
             .unwrap());
         assert!(!r
-            .is_signed_by_any(&HashSet::from([stranger.sign_pubkey().as_str()]))
+            .is_signed_by_any([&member(&stranger, "alice", Role::Maintainer)])
             .unwrap());
-        assert!(!r.is_signed_by_any(&HashSet::new()).unwrap());
+        assert!(!r.is_signed_by_any([]).unwrap());
     }
 
     #[test]
-    fn is_signed_by_any_rejects_a_forged_signature_from_a_listed_key() {
+    fn is_signed_by_any_rejects_a_forged_signature_from_a_listed_member() {
         // The key is authorized, but the signature does not verify over these bytes.
         let alice = Identity::generate().unwrap();
         let (mut r, _anchor) = anchored_v1(&alice);
         r.members[0].name = "renamed after signing".into();
         assert!(!r
-            .is_signed_by_any(&HashSet::from([alice.sign_pubkey().as_str()]))
+            .is_signed_by_any([&member(&alice, "alice", Role::Maintainer)])
             .unwrap());
+    }
+
+    fn dual_member(id: &Identity, name: &str, role: Role) -> Member {
+        Member {
+            pq_pubkey: Some(Some(id.pq_pubkey())),
+            ..member(id, name, role)
+        }
+    }
+
+    /// A v1 of schema 3 that alice signed, with bob as a second maintainer, and its anchor.
+    fn dual_v1(alice: &Identity, bob: Member) -> (Roster, String) {
+        let ada = dual_member(alice, "alice", Role::Maintainer);
+        let anchor = ada.anchor();
+        let mut v1 = Roster::new_v1("proj-1", "development", vec![ada, bob]);
+        v1.sign(alice, "alice").unwrap();
+        (v1, anchor)
+    }
+
+    fn two_identities() -> [Identity; 2] {
+        std::array::from_fn(|_| Identity::generate().unwrap())
+    }
+
+    /// Only a chain whose later roster pins it takes one ([`crate::chain::Chain::verify`]).
+    #[test]
+    fn a_version_1_with_one_signature_does_not_verify_against_an_anchor_over_three_keys() {
+        let alice = Identity::generate().unwrap();
+        let (v1, anchor) = anchored_v1(&alice);
+        let v1 = Roster {
+            schema_version: 2,
+            ..v1
+        };
+        assert!(!v1.has_two_signatures());
+        assert!(v1.verify(None, &anchor, 0, "development").is_ok());
+        assert!(v1
+            .verify(None, &alice.dual_anchor(), 0, "development")
+            .is_err());
+    }
+
+    #[test]
+    fn a_roster_of_schema_3_needs_exactly_its_two_signatures() {
+        let [alice, bob] = two_identities();
+        let (v1, anchor) = dual_v1(&alice, dual_member(&bob, "bob", Role::Maintainer));
+        assert_eq!(v1.schema_version, 3);
+        assert!(anchor.starts_with("bf3:"));
+        let read = Roster::from_json(&serde_json::to_vec(&v1).unwrap()).unwrap();
+        assert_eq!(read, v1);
+        assert!(v1.verify(None, &anchor, 0, "development").is_ok());
+        // The anchor of the two older keys says nothing about the third one.
+        assert!(v1.verify(None, &alice.anchor(), 0, "development").is_err());
+
+        let bytes = v1.signing_bytes().unwrap();
+        let [ed, pq] = Signature::create_both(&alice, "alice", &bytes);
+        let [bob_ed, bob_pq] = Signature::create_both(&bob, "bob", &bytes);
+        // A signature of bob under the key of alice.
+        let forged = |own: &Signature, by: &Signature| Signature {
+            signature: by.signature.clone(),
+            ..own.clone()
+        };
+        for wrong in [
+            vec![],
+            vec![ed.clone()],
+            vec![pq.clone()],
+            vec![pq.clone(), ed.clone()],
+            vec![ed.clone(), ed.clone()],
+            vec![ed.clone(), pq.clone(), pq.clone()],
+            vec![ed.clone(), bob_pq.clone()],
+            vec![bob_ed.clone(), pq.clone()],
+            vec![ed.clone(), forged(&pq, &bob_pq)],
+            vec![forged(&ed, &bob_ed), pq.clone()],
+            // Both of bob: he is a maintainer, and not the one that the roster names.
+            vec![bob_ed, bob_pq],
+        ] {
+            let changed = Roster {
+                signatures: wrong,
+                ..v1.clone()
+            };
+            assert!(changed.verify(None, &anchor, 0, "development").is_err());
+        }
+    }
+
+    /// Nothing before the upgrade has the post-quantum key of its signer, so both other keys must be
+    /// those of one maintainer.
+    #[test]
+    fn who_upgrades_has_the_two_keys_of_a_maintainer_before() {
+        let [alice, mallory] = two_identities();
+        let (v1, _) = anchored_v1(&alice);
+        let own = v1.amend_to_two_signatures(&alice).unwrap();
+        let theirs = dual_member(&mallory, "alice", Role::Maintainer);
+        let mut other_enc = own.clone();
+        other_enc.members[0].enc_pubkey = theirs.enc_pubkey.clone();
+        let mut other_sign = own.clone();
+        other_sign.members[0].sign_pubkey = theirs.sign_pubkey;
+        other_sign.members[0].pq_pubkey = theirs.pq_pubkey;
+        for (mut next, by, accepted) in [
+            (own, &alice, true),
+            (other_enc, &alice, false),
+            (other_sign, &mallory, false),
+        ] {
+            next.sign(by, "alice").unwrap();
+            let anchor = next.members[0].anchor();
+            let verified = next.verify(Some(&v1), &anchor, 0, "development");
+            assert_eq!(verified.is_ok(), accepted, "{verified:?}");
+        }
+    }
+
+    /// Whoever forges Ed25519 signs in the name of a maintainer and brings a post-quantum key. Only
+    /// the key in the roster before counts, and with `null` there nothing does.
+    #[test]
+    fn the_second_key_comes_from_the_roster_before() {
+        let [alice, bob] = two_identities();
+        let mallory = Identity::generate().unwrap();
+        for known in [None, Some(bob.pq_pubkey())] {
+            let entry = Member {
+                pq_pubkey: Some(known.clone()),
+                ..member(&bob, "bob", Role::Maintainer)
+            };
+            let (v1, anchor) = dual_v1(&alice, entry);
+            let mut next = v1.amend().unwrap();
+            assert_eq!(next.schema_version, 3);
+            next.members[1].pq_pubkey = Some(Some(mallory.pq_pubkey()));
+            next.signed_at = Some(clock::now_rfc3339());
+            next.signed_by = Some(bob.sign_pubkey());
+            let bytes = next.signing_bytes().unwrap();
+            let [ed, _] = Signature::create_both(&bob, "bob", &bytes);
+            let [_, pq] = Signature::create_both(&mallory, "bob", &bytes);
+            next.signatures = vec![ed, pq];
+            assert!(next.verify(Some(&v1), &anchor, 0, "development").is_err());
+
+            let mut own = v1.amend().unwrap();
+            own.sign(&bob, "bob").unwrap();
+            let accepted = own.verify(Some(&v1), &anchor, 0, "development").is_ok();
+            assert_eq!(accepted, known.is_some());
+        }
+    }
+
+    #[test]
+    fn a_roster_of_schema_3_with_unusable_keys_is_refused() {
+        let [alice, bob] = two_identities();
+        let refused = |change: &dyn Fn(&mut Roster)| {
+            let (mut v1, _) = dual_v1(&alice, dual_member(&bob, "bob", Role::Member));
+            change(&mut v1);
+            let anchor = v1.members[0].anchor();
+            v1.sign(&alice, "alice").unwrap();
+            let refusal = v1.verify(None, &anchor, 0, "development").unwrap_err();
+            refusal.to_string()
+        };
+        let same = refused(&|r| r.members[1].pq_pubkey = Some(Some(alice.pq_pubkey())));
+        assert!(same.contains("the same pq_pubkey"), "{same}");
+        let none = refused(&|r| r.members[0].pq_pubkey = Some(None));
+        assert!(none.contains("nobody can sign the next roster"), "{none}");
+        let malformed = refused(&|r| r.members[1].pq_pubkey = Some(Some("x".into())));
+        assert!(malformed.contains("'bob' pq_pubkey"), "{malformed}");
+    }
+
+    /// A field that the schema does not have is one that the signature does not cover, and a missing
+    /// one is no `null`.
+    #[test]
+    fn schema_3_and_only_that_has_a_pq_pubkey_for_each_member() {
+        let [alice, bob] = two_identities();
+        let (v3, _) = dual_v1(&alice, dual_member(&bob, "bob", Role::Member));
+        let mut json = serde_json::to_value(&v3).unwrap();
+        json["members"][1]["pq_pubkey"] = serde_json::Value::Null;
+        assert!(Roster::from_json(json.to_string().as_bytes()).is_ok());
+        let member = json["members"][1].as_object_mut().unwrap();
+        member.remove("pq_pubkey");
+        assert!(Roster::from_json(json.to_string().as_bytes()).is_err());
+
+        let (v2, _) = anchored_v1(&alice);
+        for value in [serde_json::Value::Null, alice.pq_pubkey().into()] {
+            let mut json = serde_json::to_value(&v2).unwrap();
+            json["members"][0]["pq_pubkey"] = value;
+            assert!(Roster::from_json(json.to_string().as_bytes()).is_err());
+        }
     }
 
     /// Where the X25519 half of a post-quantum key starts: after the 1,184 bytes of ML-KEM-768.

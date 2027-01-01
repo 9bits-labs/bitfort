@@ -187,7 +187,7 @@ enum MemberCommand {
     /// Add the identity from an invite blob to the environment's roster, or mint one for an AI
     /// agent with `--agent`.
     Add {
-        /// The `bfinvite2:...` blob produced by the new developer's `keygen`.
+        /// The `bfinvite3:...` blob produced by the new developer's `keygen`.
         #[arg(required_unless_present = "agent")]
         invite: Option<String>,
         /// Add as a maintainer (can sign roster changes) instead of a plain member.
@@ -360,7 +360,11 @@ enum Command {
         action: MemberCommand,
     },
     /// Encrypt the vault again for the current members.
-    Rotate,
+    Rotate {
+        /// Upgrade every environment to two signatures, one of them post-quantum (once per project).
+        #[arg(long)]
+        upgrade: bool,
+    },
     /// Merge a vault that a git merge or rebase stopped on.
     Resolve {
         /// On a key changed by both sides, keep our value.
@@ -518,9 +522,12 @@ fn main() -> ExitCode {
                     start.as_deref(),
                     env.as_deref(),
                     &invite,
-                    maintainer,
-                    name,
-                    kind,
+                    commands::SaidOfMember {
+                        maintainer,
+                        name,
+                        kind,
+                    },
+                    yes,
                 ),
                 (None, None) => unreachable!("clap requires INVITE unless --agent is present"),
             }
@@ -536,7 +543,12 @@ fn main() -> ExitCode {
                 commands::member_list(&ui, start.as_deref(), env.as_deref()).map(|_| 0)
             }
         },
-        Command::Rotate => commands::rotate(&ui, start.as_deref(), env.as_deref()).map(|_| 0),
+        Command::Rotate { upgrade: true } => {
+            commands::rotate_upgrade(&ui, start.as_deref(), env.as_deref(), yes).map(|_| 0)
+        }
+        Command::Rotate { upgrade: false } => {
+            commands::rotate(&ui, start.as_deref(), env.as_deref()).map(|_| 0)
+        }
         Command::Resolve { ours, theirs } => {
             let side = ours
                 .then_some(commands::Side::Ours)

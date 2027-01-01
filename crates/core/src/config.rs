@@ -7,15 +7,15 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
-use crate::identity::{anchor_bytes, anchors_agree, is_full_anchor, short_anchor};
+use crate::identity::{anchor_bytes, anchors_agree, is_dual_anchor, is_full_anchor, short_anchor};
 use crate::roster::display_name;
 
 /// The variable that pins the trust anchor from outside the repository (docs/SPEC.md §5.1).
 pub const ENV_ANCHOR: &str = "BITFORT_ANCHOR";
 
-/// Current `config.toml` schema. Schema 1 holds the short form of the trust anchor (docs/SPEC.md
-/// §4.6).
-pub const SCHEMA_VERSION: u32 = 2;
+/// Current `config.toml` schema. The trust anchor is over three keys in schema 3, over two in
+/// schema 2, and the short form of that one in schema 1 (docs/SPEC.md §4.6).
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// The parsed `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +31,15 @@ pub struct Config {
     pub rotated_at: Option<String>,
 }
 
+/// The schema of a config with `anchor`.
+fn schema_for(anchor: &str) -> u32 {
+    match (is_dual_anchor(anchor), is_full_anchor(anchor)) {
+        (true, _) => 3,
+        (_, true) => 2,
+        _ => 1,
+    }
+}
+
 impl Config {
     /// Build the initial config written by `init`, seeded with the default
     /// environment and the initializer's pinned trust anchor.
@@ -40,12 +49,13 @@ impl Config {
         trust_anchor_fingerprint: impl Into<String>,
     ) -> Self {
         let default_env = default_env.into();
+        let trust_anchor_fingerprint = trust_anchor_fingerprint.into();
         Self {
-            schema_version: SCHEMA_VERSION,
+            schema_version: schema_for(&trust_anchor_fingerprint),
             project_id: project_id.into(),
             environments: vec![default_env.clone()],
             default_env,
-            trust_anchor_fingerprint: trust_anchor_fingerprint.into(),
+            trust_anchor_fingerprint,
             rotated_at: None,
         }
     }
@@ -60,10 +70,10 @@ impl Config {
         crate::error::check_schema("config", config.schema_version, SCHEMA_VERSION)?;
         config.check_env_names()?;
         let anchor = &config.trust_anchor_fingerprint;
-        if (config.schema_version >= 2) != is_full_anchor(anchor) {
+        if config.schema_version != schema_for(anchor) {
             return Err(Error::Config(format!(
-                "`trust_anchor_fingerprint` does not have the form of schema {}: `bf2:` and 32 \
-                 hex digits from schema 2 on, and `bf1:` and 16 before it",
+                "`trust_anchor_fingerprint` does not have the form of schema {}: `bf3:` and 32 \
+                 hex digits in schema 3, `bf2:` and 32 in schema 2, and `bf1:` and 16 in schema 1",
                 config.schema_version
             )));
         }
@@ -106,12 +116,18 @@ impl Config {
     /// stays as it is: the file can have changed since the rosters that give `anchor` were
     /// verified. Returns whether the config changed.
     pub fn widen_anchor(&mut self, anchor: &str) -> bool {
-        let widens = self.trust_anchor_fingerprint == short_anchor(anchor);
+        let widens = !is_full_anchor(&self.trust_anchor_fingerprint)
+            && self.trust_anchor_fingerprint == short_anchor(anchor);
         if widens {
-            self.schema_version = SCHEMA_VERSION;
-            self.trust_anchor_fingerprint = anchor.to_string();
+            self.set_anchor(anchor);
         }
         widens
+    }
+
+    /// Put `anchor` in the config, with the schema that has its form.
+    pub fn set_anchor(&mut self, anchor: &str) {
+        self.schema_version = schema_for(anchor);
+        self.trust_anchor_fingerprint = anchor.to_string();
     }
 
     /// Whether `env` is a declared environment of this project.
@@ -219,7 +235,7 @@ impl AnchorPin {
             || project_id.is_some_and(|id| !is_id(id))
         {
             return Err(Error::Config(format!(
-                "{ENV_ANCHOR} is not a trust anchor. Expected `bf2:` and 32 hex digits, as \
+                "{ENV_ANCHOR} is not a trust anchor. Expected `bf3:` or `bf2:` and 32 hex digits, as \
                  `bitfort anchor` prints it, then optionally `/` and the project id"
             )));
         }
@@ -238,6 +254,16 @@ impl AnchorPin {
                  `.bitfort` is not the one your team published, or the pin is out of date"
             )))
         };
+        // The project's own value is not in the message: this pin does not vouch for it.
+        if is_dual_anchor(&current.anchor) && !is_dual_anchor(&self.anchor) {
+            return Err(Error::Verification(format!(
+                "{ENV_ANCHOR} pins {}, an anchor from before the project had two signatures, and \
+                 config.toml has a later one. If your team upgraded the project with `bitfort \
+                 rotate --upgrade`, get the new anchor from the maintainer who ran it, outside the \
+                 repository, and set {ENV_ANCHOR} to it",
+                self.anchor
+            )));
+        }
         if !anchors_agree(&self.anchor, &current.anchor) {
             return refuse("trust anchor", &current.anchor, &self.anchor);
         }
@@ -318,7 +344,7 @@ mod tests {
     #[test]
     fn a_future_schema_version_is_rejected() {
         let text = r#"
-schema_version = 3
+schema_version = 4
 project_id = "x"
 default_env = "development"
 environments = ["development"]
@@ -326,7 +352,7 @@ trust_anchor_fingerprint = "bf1:0"
 "#;
         assert!(matches!(
             Config::from_toml(text),
-            Err(Error::UnsupportedSchema("config", 3, 2))
+            Err(Error::UnsupportedSchema("config", 4, 3))
         ));
     }
 
@@ -340,12 +366,20 @@ trust_anchor_fingerprint = "bf1:0"
         };
         let short = "bf1:9c2a1f0000000000";
         let mut config = Config::from_toml(&text(1, short)).unwrap();
-        for (schema, anchor) in [(1, ANCHOR), (2, short), (2, "bf2:9c2a1f0000000000")] {
+        let dual = "bf3:9c2a1f00000000000000000000000000";
+        for (schema, anchor) in [
+            (1, ANCHOR),
+            (2, short),
+            (2, "bf2:9c2a1f0000000000"),
+            (2, dual),
+            (3, ANCHOR),
+            (3, "bf3:9c2a1f0000000000"),
+        ] {
             let err = Config::from_toml(&text(schema, anchor)).unwrap_err();
             assert!(err.to_string().contains("does not have the form"), "{err}");
         }
         assert!(config.widen_anchor(ANCHOR));
-        assert_eq!(config.schema_version, SCHEMA_VERSION);
+        assert_eq!(config.schema_version, 2);
         assert_eq!(
             Config::from_toml(&config.to_toml().unwrap()).unwrap(),
             config
@@ -363,6 +397,12 @@ trust_anchor_fingerprint = "bf1:0"
         let mut other = Config::from_toml(&text(1, "bf1:0000000000000000")).unwrap();
         assert!(!other.widen_anchor(ANCHOR));
         assert_eq!(other.schema_version, 1);
+        // One over three keys has no short form, so it widens nothing, itself included.
+        let mut upgraded = Config::from_toml(&text(3, dual)).unwrap();
+        assert!(!upgraded.widen_anchor(dual));
+        assert!(!upgraded.widen_anchor(ANCHOR));
+        assert!(!other.widen_anchor(dual));
+        assert_eq!(upgraded.schema_version, SCHEMA_VERSION);
     }
 
     #[test]

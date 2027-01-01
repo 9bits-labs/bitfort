@@ -4,6 +4,28 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
+## Unreleased
+
+- **Every roster and every vault has a second signature that is post-quantum.** It is
+  SLH-DSA-SHA2-128s (FIPS 205), next to the Ed25519 one, and both must verify. NIST deprecated Ed25519
+  on 2026-12-30. The second key comes from the secret that an identity already has, so no member and no
+  CI job needs a new identity.
+- **A project that 0.6 or older started stays in its format until one maintainer of all environments
+  runs `bitfort rotate --upgrade`.** This version reads and writes that format, so members on 0.6.2 can
+  go on until then. 0.6.2 and older cannot open the project after it, so upgrade every member and every
+  CI job first. `status`, `verify` and each command that writes say that the project is not upgraded.
+  Follow https://bitfort.dev/docs/ci#upgrade-from-06-to-07.
+- The upgrade changes the trust anchor. The new one starts with `bf3:` and names the person who ran the
+  upgrade. Publish it, and change each `BITFORT_ANCHOR` pin: the old one is refused after the upgrade.
+- After the upgrade, a member who joined earlier can read and cannot write until a maintainer adds
+  their post-quantum key. The member runs `bitfort keygen` and sends the invite, and `member add` adds
+  the key to their entry.
+- The key fingerprint covers the third key and starts with `bfk2:`. `keygen` and `identity new` print
+  the older one too. An invite starts with `bfinvite3:`. This version reads the older ones, and 0.6.2
+  and older cannot read this one.
+- A command that signs takes about 0.1 to 0.5 seconds longer for each signature, for the SLH-DSA
+  signature. A command that reads does not.
+
 ## 0.6.2 - 2026-12-30
 
 - `member rm` names each other environment where the removed member still has access, with the command

@@ -124,6 +124,45 @@ anchor, and the pin is the 64-bit one. Get the new anchor from a maintainer, out
 and set the pin to it. Do not copy it from the checkout that the pin has to check. See
 [Upgrade from 0.4 to 0.5](/docs/ci#upgrade-from-04-to-05).
 
+## The project was upgraded and an environment was not
+
+`the project was upgraded to two signatures, and the environment 'qa' was not` means that the Git
+history holds an environment in the format of bitfort 0.6 or older, and the rest of the project has the
+format of 0.7. This stops every command, because Git cannot tell an old branch of your team from an
+attack. The message names the environment and the commit. First check who made that commit.
+
+**Your team did not make the environment.** Do not upgrade it. Remove the push access of the person who
+did. `git revert` does not help, because the history still holds the environment. Reset the branch to
+the commit before the merge and force-push it. If you cannot, remove the folder of the environment, and
+set the pin on each machine and in each CI job:
+
+```bash
+export BITFORT_ANCHOR=<trust anchor>/<project id>
+```
+
+**Your team made it.** If the merge is not on the remote, reset it. The person who upgraded the project
+then runs `bitfort env add` on the main branch. If the merge is on the remote, that person runs
+`bitfort rotate --upgrade` again. They must be a maintainer of that environment.
+
+## The anchor is from before the upgrade
+
+`config.toml has the trust anchor from before this project had two signatures` means that someone put an
+older `config.toml` back, or a merge kept the older side. Take the lines `schema_version` and
+`trust_anchor_fingerprint` from the commit that the message names, with
+`git show <commit>:.bitfort/config.toml`. If the message comes after a merge of an old branch, reset
+the merge.
+
+`BITFORT_ANCHOR pins ..., an anchor from before the project had two signatures` means that the
+pin is out of date. Get the new anchor from a maintainer, outside the repository. Do not copy it from
+the checkout that the pin has to check. See [Upgrade from 0.6 to 0.7](/docs/ci#upgrade-from-06-to-07).
+
+## You can read and not write after the upgrade
+
+`the 'development' roster does not have the post-quantum key of this identity` means that a maintainer
+ran `bitfort rotate --upgrade`, and your entry in the roster is from before that. Run `bitfort keygen`,
+and send the invite to a maintainer. They run `bitfort member add` with it in each environment that you
+are in.
+
 ## The vault is refused after a member change
 
 A message about a vault written for an earlier roster version means a roster change was written but
@@ -189,8 +228,13 @@ bitfort rotate
 0.6.0 or later, and the older version cannot read that roster. Install the version that your team
 uses. See [Upgrade from 0.5 to 0.6](/docs/ci#upgrade-from-05-to-06).
 
-A message that an invite must start with `bfinvite1:` has the same cause: the invite comes from 0.6.0
-or later, and the maintainer runs 0.5 or older. The maintainer upgrades, then adds the invite.
+**`unsupported config schema v3`** comes from bitfort 0.6 or older. The project was upgraded with 0.7.0.
+Install the version that your team uses. See
+[Upgrade from 0.6 to 0.7](/docs/ci#upgrade-from-06-to-07).
+
+A message that an invite must start with `bfinvite1:` or `bfinvite2:` has the same cause: the invite
+comes from a later version than the one the maintainer runs. The maintainer upgrades, then adds the
+invite.
 
 **`this bitfort is older than the roster`** comes with another refusal, for example of an older
 roster put back. The Git history holds a roster of a format that this version cannot read, and a

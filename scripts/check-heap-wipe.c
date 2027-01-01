@@ -16,7 +16,7 @@
   } interpose_##replacee __attribute__((section("__DATA,__interpose"))) = {            \
       (const void *)(unsigned long)&replacement, (const void *)(unsigned long)&replacee};
 
-#define MAX_MARKERS 4
+#define MAX_MARKERS 5
 static char markers[MAX_MARKERS][64];
 static size_t lens[MAX_MARKERS];
 static int count;

@@ -13,10 +13,12 @@ examine_globs = [
   "crates/core/src/chain.rs",
   "crates/core/src/committed.rs",
   "crates/core/src/config.rs",
+  "crates/core/src/dual.rs",
   "crates/core/src/git.rs",
   "crates/core/src/history.rs",
   "crates/core/src/lineage.rs",
   "crates/core/src/search_path.rs",
+  "crates/core/src/upgrade.rs",
   "crates/core/src/project.rs",
   "crates/core/src/roster.rs",
   "crates/core/src/vault.rs",
@@ -86,6 +88,11 @@ exclude_re = [
   'history\.rs:\d+:\d+: replace unchanged_since -> Result<bool> with Ok\(false\)$',
   # Speed only: when the tips moved, all of the history is walked and not only the new commits.
   'history\.rs:\d+:\d+: delete match arm Some\(Ok\(written\)\) in Histories::signed_files$',
+  # Speed only: each copy of a roster is judged alone, also when two have the same signatures.
+  'committed\.rs:\d+:\d+: replace Committed::has_signatures_of -> bool with false$',
+  # Speed only: the history is read for an upgrade also when no `config.toml` can show one, and
+  # `refuse_an_upgraded_anchor` finds none. The column is that of the closure `upgraded`.
+  'project\.rs:\d+:39: replace && with \|\| in Project::refuse_another_project$',
   # Speed only: the kept projects of the same history are read again.
   'history\.rs:\d+:\d+: replace match guard (kept\.head == head|unchanged_since\(.*\)) with false in Histories::first_projects$',
   # Speed only: a record of exactly the largest size is not kept.

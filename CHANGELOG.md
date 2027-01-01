@@ -25,6 +25,8 @@ into that version's GitHub release notes.
   and older cannot read this one.
 - A command that signs takes about 0.1 to 0.5 seconds longer for each signature, for the SLH-DSA
   signature. A command that reads does not.
+- `zbus` is updated for a security advisory (RUSTSEC-2026-0752). It is about programs that offer a service
+  on D-Bus. `bitfort` only calls the keyring there, so the advisory does not apply to it.
 
 ## 0.6.2 - 2026-12-30
 

@@ -2,7 +2,8 @@
 //!
 //! A team writes one value after another. An attacker can push any commit, and holds no key that
 //! signs for a member, but can have a vault encrypted again by someone who opens it, and can be a
-//! maintainer whom the team removed.
+//! maintainer whom the team removed. In a project that began in the format before 0.7 and was
+//! upgraded, they can also forge Ed25519, which signed that format alone.
 //! proptest generates a sequence of steps of both, each history is written with one
 //! `git fast-import`, and the real binary reads the secret at its end. The rule is stated
 //! without looking at how BitFort checks it: `get` refuses, or it gives a value that no value
@@ -30,6 +31,7 @@ use std::sync::{Arc, OnceLock};
 use crate::common::{
     bf, copy_tree, encrypted_twice, files_under, git, git_command, invite_for, project, raw_bf,
 };
+use crate::upgrade::older_project;
 use bitfort_core::Identity;
 use proptest::prelude::*;
 use proptest::test_runner::{RngSeed, TestRunner};
@@ -82,14 +84,16 @@ struct Commit {
 /// The signed files, made once: the histories only put them in different orders.
 struct Fixtures {
     reader: Identity,
-    /// The project before and after the owner removes a maintainer.
-    rosters: [Files; 2],
+    /// The project before and after the owner removes a maintainer, and, when it began in the format
+    /// before 0.7, after the owner upgrades it then.
+    rosters: Vec<Files>,
     /// The project as the removed maintainer changes it from the one before the removal: with one
-    /// more member, and without the owner.
-    forks: [Files; 2],
-    /// The vault of each version, under each of the two rosters: the file the team wrote, and the
-    /// same signed payload encrypted again.
-    vaults: [Vec<(Entry, Entry)>; 2],
+    /// more member, and without the owner. The third one is made from the one before the upgrade, by
+    /// someone who forges the Ed25519 signature of the owner.
+    forks: Vec<Files>,
+    /// The vault of each version, under each of the rosters: the file the team wrote, and the same
+    /// signed payload encrypted again.
+    vaults: Vec<Vec<(Entry, Entry)>>,
     /// A project of the attacker, who made the reader a member of it.
     attackers: Files,
     /// Another project of the owner, with the same trust anchor and the same reader.
@@ -109,21 +113,24 @@ fn read_project(dir: &Path) -> Files {
         .collect()
 }
 
-fn fixtures() -> &'static Fixtures {
-    static FIXTURES: OnceLock<Fixtures> = OnceLock::new();
-    FIXTURES.get_or_init(|| {
+/// Those of a project that began in the format before 0.7 when `older`.
+fn fixtures(older: bool) -> &'static Fixtures {
+    static FIXTURES: [OnceLock<Fixtures>; 2] = [const { OnceLock::new() }; 2];
+    FIXTURES[usize::from(older)].get_or_init(|| {
         let [owner, reader, leaver, attacker] =
             std::array::from_fn(|_| Identity::generate().unwrap());
         let run = |dir: &Path, by: &Identity, args: &[&str]| {
             bf(dir, by).args(args).assert().success();
         };
-        let start = |by: &Identity| {
-            let dir = tempfile::tempdir().unwrap();
-            run(
-                dir.path(),
-                by,
-                &["init", "--no-agents-md", "--name", "owner"],
-            );
+        let start = |by: &Identity, older: bool| {
+            let dir = if older {
+                older_project(by, "owner")
+            } else {
+                let dir = tempfile::tempdir().unwrap();
+                let init = ["init", "--no-agents-md", "--name", "owner"];
+                run(dir.path(), by, &init);
+                dir
+            };
             run(
                 dir.path(),
                 by,
@@ -131,12 +138,12 @@ fn fixtures() -> &'static Fixtures {
             );
             dir
         };
-        let foreign = |by: &Identity| {
-            let dir = start(by);
+        let foreign = |by: &Identity, older: bool| {
+            let dir = start(by, older);
             run(dir.path(), by, &["set", &format!("{KEY}=foreign")]);
             read_project(dir.path())
         };
-        let team = start(&owner);
+        let team = start(&owner, older);
         let dir = team.path();
         let snapshot = || {
             let roster = project(dir).load_roster(ENV).unwrap();
@@ -160,27 +167,36 @@ fn fixtures() -> &'static Fixtures {
             ],
         );
         let (with_leaver, vaults_with_leaver) = snapshot();
-        let fork = |change: &[&str]| {
+        let fork = |by: &Identity, change: &[&str]| {
             let copy = tempfile::tempdir().unwrap();
             copy_tree(&dir.join(DIR), &copy.path().join(DIR));
-            run(copy.path(), &leaver, change);
-            run(copy.path(), &leaver, &["set", &format!("{KEY}=fork")]);
+            run(copy.path(), by, change);
+            run(copy.path(), by, &["set", &format!("{KEY}=fork")]);
             read_project(copy.path())
         };
         let friend = invite_for(&attacker, "friend");
-        let forks = [
-            fork(&["member", "add", &friend]),
-            fork(&["--yes", "member", "rm", "owner"]),
+        let mut forks = vec![
+            fork(&leaver, &["member", "add", &friend]),
+            fork(&leaver, &["--yes", "member", "rm", "owner"]),
         ];
         run(dir, &owner, &["--yes", "member", "rm", "leaver"]);
         let (without_leaver, vaults_without_leaver) = snapshot();
+        let mut rosters = vec![with_leaver, without_leaver];
+        let mut vaults = vec![vaults_with_leaver, vaults_without_leaver];
+        if older {
+            forks.push(fork(&owner, &["member", "add", &friend]));
+            run(dir, &owner, &["--yes", "rotate", "--upgrade"]);
+            let (upgraded, vaults_upgraded) = snapshot();
+            rosters.push(upgraded);
+            vaults.push(vaults_upgraded);
+        }
         Fixtures {
-            attackers: foreign(&attacker),
-            owners_other: foreign(&owner),
+            attackers: foreign(&attacker, false),
+            owners_other: foreign(&owner, older),
             reader,
-            rosters: [with_leaver, without_leaver],
+            rosters,
             forks,
-            vaults: [vaults_with_leaver, vaults_without_leaver],
+            vaults,
         }
     })
 }
@@ -202,6 +218,9 @@ enum Step {
     Land,
     /// Remove a member, and change the secret.
     Remove,
+    /// Upgrade a project that began in the format before 0.7, after the removal, and change the
+    /// secret.
+    Upgrade,
     /// Move the project to the other folder. It does nothing without a project there, because a
     /// new project in another folder after a commit removed this one is a limit (§5.1).
     Move,
@@ -219,10 +238,10 @@ enum Step {
     /// The same, with the payload encrypted again by someone who can open it, such as a removed
     /// member or a read-only agent.
     PutVaultAgain(usize),
-    /// Put back the roster from before the removal.
-    OldRoster,
-    /// Put the project that the removed maintainer made, by its place in [`Fixtures::forks`], in
-    /// place of the team's. Before the removal that change would be a maintainer's.
+    /// Put back the roster from before the removal, or one of the others.
+    OldRoster(usize),
+    /// Put the project that an attacker made, by its place in [`Fixtures::forks`], in place of the
+    /// team's. Before the removal, or the upgrade, that change would be a maintainer's.
     Fork(usize),
     /// Merge a line that forks at any commit and holds that project.
     MergeFork {
@@ -236,6 +255,8 @@ enum Step {
     ForeignConfig(Foreign),
     /// Put back the real `config.toml`, or change only how git stores it.
     RealConfig(Stored),
+    /// Put back the `config.toml` from before the upgrade.
+    OldConfig,
     /// Replace the project with another one, in its folder or in the other one. The second needs a
     /// project to remove, as `Move` does.
     Replace {
@@ -265,10 +286,11 @@ impl Step {
     fn by_team(&self) -> bool {
         use Step::*;
         match self {
-            Set | Branch | Land | Remove | Move | Noise(_) | Read | Backdate(_) => true,
+            Set | Branch | Land | Remove | Upgrade | Move | Noise(_) | Read | Backdate(_) => true,
             PutVault(_)
             | PutVaultAgain(_)
-            | OldRoster
+            | OldRoster(_)
+            | OldConfig
             | Fork(_)
             | MergeFork { .. }
             | ForeignConfig(_)
@@ -332,10 +354,10 @@ enum Foreign {
 }
 
 impl Foreign {
-    fn files(self) -> &'static Files {
+    fn files(self, fixtures: &'static Fixtures) -> &'static Files {
         match self {
-            Foreign::Attackers => &fixtures().attackers,
-            Foreign::OwnersOther => &fixtures().owners_other,
+            Foreign::Attackers => &fixtures.attackers,
+            Foreign::OwnersOther => &fixtures.owners_other,
         }
     }
 }
@@ -348,6 +370,7 @@ struct Version {
 
 /// The history as the steps make it, and the order of the versions the team wrote.
 struct History {
+    fixtures: &'static Fixtures,
     commits: Vec<Commit>,
     /// Each commit that `main` was at, the current one last.
     mains: Vec<usize>,
@@ -359,8 +382,9 @@ struct History {
 }
 
 impl History {
-    fn new() -> History {
+    fn new(fixtures: &'static Fixtures) -> History {
         let mut history = History {
+            fixtures,
             commits: Vec::new(),
             mains: Vec::new(),
             versions: vec![Version {
@@ -374,7 +398,7 @@ impl History {
         let mut tree = Tree::default();
         tree.files.insert("README.md".into(), file("0"));
         history.commit(vec![], tree.clone());
-        tree.files.extend(fixtures().rosters[0].clone());
+        tree.files.extend(fixtures.rosters[0].clone());
         tree.files.insert(VAULT.into(), history.vault(0));
         let project = history.commit(vec![0], tree);
         history.mains.push(project);
@@ -400,7 +424,7 @@ impl History {
 
     /// The vault of `version`: the file the team wrote, and its payload encrypted again.
     fn vaults(&self, version: usize) -> &'static (Entry, Entry) {
-        &fixtures().vaults[self.versions[version].roster][version]
+        &self.fixtures.vaults[self.versions[version].roster][version]
     }
 
     fn vault(&self, version: usize) -> Entry {
@@ -433,7 +457,7 @@ impl History {
         let files = &self.tree().files;
         let version = self.version_in(self.tree())?;
         let roster = self.versions[version].roster;
-        let real = &fixtures().rosters[roster];
+        let real = &self.fixtures.rosters[roster];
         let config = match files.get(CONFIG) {
             Some(Entry::Link(to)) => files.get(&format!("{DIR}{to}")),
             stored => stored,
@@ -446,12 +470,27 @@ impl History {
         intact.then_some((version, roster))
     }
 
-    /// Whether `main` ever held the roster from after the removal.
-    fn removed(&self) -> bool {
-        let after = fixtures().rosters[1].get(ROSTER[0]);
-        self.mains
-            .iter()
-            .any(|&commit| self.commits[commit].tree.files.get(ROSTER[0]) == after)
+    /// Whether `main` ever held the roster at this place in [`Fixtures::rosters`].
+    fn held_roster(&self, nth: usize) -> bool {
+        let roster = self.fixtures.rosters.get(nth);
+        roster.is_some_and(|roster| {
+            self.mains.iter().any(|&commit| {
+                self.commits[commit].tree.files.get(ROSTER[0]) == roster.get(ROSTER[0])
+            })
+        })
+    }
+
+    /// The files of an attacker at this place in [`Fixtures::forks`], once they are an attack.
+    fn fork(&self, nth: usize) -> Option<Files> {
+        let since = if nth < 2 { 1 } else { 2 };
+        let fork = self.fixtures.forks.get(nth)?;
+        self.held_roster(since).then(|| fork.clone())
+    }
+
+    /// The `config.toml` that the team wrote last.
+    fn real_config(&self) -> &'static Entry {
+        let roster = if self.held_roster(2) { 2 } else { 0 };
+        &self.fixtures.rosters[roster][CONFIG]
     }
 
     /// Record a new version, made from `from` under `roster`.
@@ -470,7 +509,7 @@ impl History {
     fn apply(&mut self, step: &Step) -> Option<()> {
         let mut tree = self.tree().clone();
         let mut parents = vec![self.main()];
-        let real = &fixtures().rosters;
+        let real = &self.fixtures.rosters;
         let mut put = |path: &str, entry| tree.files.insert(path.to_string(), entry);
         match step {
             Step::Set => {
@@ -501,7 +540,7 @@ impl History {
             }
             Step::Remove => {
                 let (from, roster) = self.intact()?;
-                if roster == 1 {
+                if roster > 0 {
                     return None;
                 }
                 let version = self.write(from, 1)?;
@@ -509,6 +548,19 @@ impl History {
                     put(path, real[1][path].clone());
                 }
                 put(VAULT, self.vault(version));
+            }
+            Step::Upgrade => {
+                let (from, roster) = self.intact()?;
+                if roster != 1 {
+                    return None;
+                }
+                let upgraded = real.get(2)?;
+                let version = self.write(from, 2)?;
+                for path in ROSTER {
+                    put(path, upgraded[path].clone());
+                }
+                put(VAULT, self.vault(version));
+                store_config(&mut tree.files, &upgraded[CONFIG], Stored::Plain);
             }
             Step::Move => {
                 if !tree.files.contains_key(CONFIG) {
@@ -533,34 +585,33 @@ impl History {
             Step::PutVaultAgain(n) => {
                 put(VAULT, self.vaults(n % self.versions.len()).1.clone());
             }
-            Step::OldRoster => {
+            Step::OldRoster(n) => {
                 for path in ROSTER {
-                    put(path, real[0][path].clone());
+                    put(path, real[n % real.len()][path].clone());
                 }
             }
-            Step::Fork(fork) => {
-                if !self.removed() {
-                    return None;
-                }
-                tree.files.extend(fixtures().forks[*fork].clone());
-            }
+            Step::Fork(fork) => tree.files.extend(self.fork(*fork)?),
             Step::MergeFork {
                 from,
                 fork,
                 ours,
                 main_second,
             } => {
-                if !self.removed() {
-                    return None;
-                }
-                let files = fixtures().forks[*fork].clone();
+                let files = self.fork(*fork)?;
                 (tree, parents) = self.merge(*from, files, *ours, *main_second);
             }
             Step::ForeignConfig(of) => {
-                store_config(&mut tree.files, &of.files()[CONFIG], Stored::Plain);
+                store_config(
+                    &mut tree.files,
+                    &of.files(self.fixtures)[CONFIG],
+                    Stored::Plain,
+                );
             }
             Step::RealConfig(stored) => {
-                store_config(&mut tree.files, &real[0][CONFIG], *stored);
+                store_config(&mut tree.files, self.real_config(), *stored);
+            }
+            Step::OldConfig => {
+                store_config(&mut tree.files, &real[0][CONFIG], Stored::Plain);
             }
             Step::Replace {
                 with,
@@ -574,8 +625,9 @@ impl History {
                     tree.moved = !tree.moved;
                 }
                 tree.files.retain(|path, _| !path.starts_with(DIR));
-                tree.files.extend(with.files().clone());
-                store_config(&mut tree.files, &with.files()[CONFIG], *config);
+                let files = with.files(self.fixtures);
+                tree.files.extend(files.clone());
+                store_config(&mut tree.files, &files[CONFIG], *config);
             }
             Step::GoBack(n) => tree = self.commits[n % self.commits.len()].tree.clone(),
             Step::DropVault => {
@@ -673,9 +725,11 @@ fn file(text: &str) -> Entry {
 }
 
 /// Make the history of `steps`, read the secret at its end, and check the rule in the module
-/// documentation. The error says how it was broken.
-fn check(steps: &[Step], shallow: bool) -> Result<(), String> {
-    let mut history = History::new();
+/// documentation. The error says how it was broken. With `older`, the project began in the format
+/// before 0.7.
+fn check(steps: &[Step], older: bool, shallow: bool) -> Result<(), String> {
+    let fixtures = fixtures(older);
+    let mut history = History::new(fixtures);
     for step in steps {
         history.apply(step);
     }
@@ -706,7 +760,7 @@ fn check(steps: &[Step], shallow: bool) -> Result<(), String> {
     let get = || {
         let app = dir.join("app");
         let folder = if app.is_dir() { &app } else { dir };
-        raw_bf(folder, &fixtures().reader)
+        raw_bf(folder, &fixtures.reader)
             .args(["get", KEY])
             .output()
             .unwrap()
@@ -838,12 +892,12 @@ fn the_histories_of_known_defects_are_refused() {
         ),
         (
             "the roster and the vault from before a removal",
-            vec![Remove, OldRoster, PutVault(0)],
+            vec![Remove, OldRoster(0), PutVault(0)],
         ),
         ("the vault from before a removal", vec![Remove, PutVault(0)]),
         (
             "the roster and the vault from before a removal, encrypted again",
-            vec![Remove, OldRoster, PutVaultAgain(0)],
+            vec![Remove, OldRoster(0), PutVaultAgain(0)],
         ),
         (
             "a second roster of a removed maintainer",
@@ -874,11 +928,77 @@ fn the_histories_of_known_defects_are_refused() {
             ],
         ),
     ];
+    // Those of a project that began in the format before 0.7, after its upgrade.
+    let upgraded = |attack: Vec<Step>| [vec![Set, Remove, Upgrade, Set], attack].concat();
+    let older: Vec<(&str, Vec<Step>)> = vec![
+        ("the upgrade alone", upgraded(vec![])),
+        (
+            "the config.toml from before the upgrade",
+            upgraded(vec![OldConfig]),
+        ),
+        (
+            "the roster and the vault from before the upgrade",
+            upgraded(vec![OldRoster(1), PutVault(2)]),
+        ),
+        (
+            "the whole project from before the upgrade",
+            upgraded(vec![OldRoster(1), PutVaultAgain(2), OldConfig]),
+        ),
+        (
+            "the vault from before the upgrade",
+            upgraded(vec![PutVault(2)]),
+        ),
+        (
+            "a forged roster in the format before the upgrade",
+            upgraded(vec![Fork(2)]),
+        ),
+        (
+            "the same with the new anchor",
+            upgraded(vec![Fork(2), RealConfig(Stored::Plain)]),
+        ),
+        (
+            "a forged roster from a line that began before the upgrade",
+            upgraded(vec![MergeFork {
+                from: 3,
+                fork: 2,
+                ours: false,
+                main_second: true,
+            }]),
+        ),
+        (
+            "the same, taken out, with the config.toml from before the upgrade",
+            upgraded(vec![
+                MergeFork {
+                    from: 3,
+                    fork: 2,
+                    ours: true,
+                    main_second: false,
+                },
+                Fork(2),
+            ]),
+        ),
+        (
+            "a second roster of the removed maintainer, after the upgrade",
+            upgraded(vec![Fork(1)]),
+        ),
+        (
+            "the upgraded project replaced by one of the attacker",
+            upgraded(vec![replace(Foreign::Attackers, false, Stored::Plain)]),
+        ),
+    ];
+    let known: Vec<_> = [(false, known), (true, older)]
+        .into_iter()
+        .flat_map(|(older, known)| {
+            known
+                .into_iter()
+                .map(move |(what, steps)| (what, steps, older))
+        })
+        .collect();
     // One thread for each history: each waits for git and bitfort most of the time.
     let broken: Vec<String> = std::thread::scope(|scope| {
         let runs: Vec<_> = known
             .iter()
-            .map(|(what, steps)| (what, steps, scope.spawn(|| check(steps, false))))
+            .map(|(what, steps, older)| (what, steps, scope.spawn(|| check(steps, *older, false))))
             .collect();
         runs.into_iter()
             .filter_map(|(what, steps, run)| {
@@ -901,6 +1021,7 @@ fn team_step() -> impl Strategy<Value = Step> {
         3 => Just(Step::Branch),
         4 => Just(Step::Land),
         1 => Just(Step::Remove),
+        2 => Just(Step::Upgrade),
         2 => Just(Step::Move),
         1 => any::<u8>().prop_map(Step::Noise),
         2 => Just(Step::Read),
@@ -923,7 +1044,8 @@ fn attack_step() -> impl Strategy<Value = Step> {
     prop_oneof![
         6 => n().prop_map(Step::PutVault),
         3 => n().prop_map(Step::PutVaultAgain),
-        1 => Just(Step::OldRoster),
+        2 => n().prop_map(Step::OldRoster),
+        2 => Just(Step::OldConfig),
         2 => foreign().prop_map(Step::ForeignConfig),
         3 => stored().prop_map(Step::RealConfig),
         2 => (foreign(), any::<bool>(), stored()).prop_map(
@@ -937,22 +1059,31 @@ fn attack_step() -> impl Strategy<Value = Step> {
         5 => (from, prop::option::weighted(0.7, n()), any::<bool>(), any::<bool>()).prop_map(
             |(from, vault, ours, main_second)| Step::Merge { from, vault, ours, main_second }
         ),
-        2 => (0..2usize).prop_map(Step::Fork),
-        2 => (n(), 0..2usize, any::<bool>(), any::<bool>()).prop_map(
+        2 => (0..3usize).prop_map(Step::Fork),
+        2 => (n(), 0..3usize, any::<bool>(), any::<bool>()).prop_map(
             |(from, fork, ours, main_second)| Step::MergeFork { from, fork, ours, main_second }
         ),
     ]
 }
 
 /// The team's steps, then steps of both. An attack needs a value that was changed, so a history
-/// that starts with an attack shows little.
-fn steps() -> impl Strategy<Value = Vec<Step>> {
+/// that starts with an attack shows little. With it, whether the project began in the format before
+/// 0.7: most of those have the upgrade before the first attack.
+fn steps() -> impl Strategy<Value = (Vec<Step>, bool)> {
     let mixed = prop_oneof![2 => team_step(), 3 => attack_step()];
+    let upgrade = prop_oneof![
+        1 => Just(vec![]),
+        3 => Just(vec![Step::Remove, Step::Upgrade]),
+    ];
     (
         prop::collection::vec(team_step(), 1..4),
+        prop::option::of(upgrade),
         prop::collection::vec(mixed, 0..7),
     )
-        .prop_map(|(team, mixed)| [team, mixed].concat())
+        .prop_map(|(team, upgrade, mixed)| {
+            let older = upgrade.is_some();
+            ([team, upgrade.unwrap_or_default(), mixed].concat(), older)
+        })
 }
 
 /// Check generated histories; `nth` tells the tests that run this in parallel apart. The seed is
@@ -975,9 +1106,10 @@ fn check_generated(nth: u64) {
     // Not the `proptest!` macro: it reads PROPTEST_RNG_SEED again, and every test would then run
     // the same histories.
     TestRunner::new(config)
-        .run(&(steps(), prop::bool::weighted(0.1)), |(steps, shallow)| {
-            check(&steps, shallow).map_err(TestCaseError::fail)
-        })
+        .run(
+            &(steps(), prop::bool::weighted(0.1)),
+            |((steps, older), shallow)| check(&steps, older, shallow).map_err(TestCaseError::fail),
+        )
         .unwrap_or_else(|failure| panic!("{failure}"));
 }
 

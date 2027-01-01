@@ -17,10 +17,11 @@ use crate::dotenv;
 use crate::error::{Error, Result};
 use crate::git;
 use crate::history::VaultListing;
-use crate::identity::{is_full_anchor, short_anchor, DecryptionKey, Identity};
+use crate::identity::{is_dual_anchor, is_full_anchor, short_anchor, DecryptionKey, Identity};
 use crate::lineage::{follows_one_of, none_before, Line, Link};
 use crate::roster::{Member, Roster};
-use crate::vault::{NamedRoster, Vault, VaultFile};
+use crate::upgrade::{self, Moves, NotMoved};
+use crate::vault::{Drift, NamedRoster, Vault, VaultFile};
 
 /// Whether Git could serve as the anti-rollback witness for a verification, and with what
 /// ceiling. Verification itself never degrades - the chain is read from the working tree -
@@ -133,6 +134,8 @@ pub struct Verified {
     /// The 128-bit trust anchor, from the keys that signed roster version 1. `config.toml` can
     /// still hold its short form.
     pub anchor: String,
+    /// The anchors that `anchor` replaced, where the history shows them.
+    older_anchors: Vec<String>,
     /// The vault's path relative to the git root, for reading its history (see
     /// [`Project::history_rel`]). `None` outside a repository.
     pub(crate) own_vault: Option<String>,
@@ -155,6 +158,16 @@ pub struct Verified {
     on_disk: EnvFiles,
 }
 
+/// What the committed history says of one environment ([`Project::rollback_guard`]).
+struct Witnessed {
+    guard: RollbackGuard,
+    vault_histories: Vec<VaultHistory>,
+    /// The anchor that the roster is verified against: that of `config.toml`, except for an
+    /// environment that an upgrade left behind.
+    anchor: String,
+    older_anchors: Vec<String>,
+}
+
 impl Verified {
     /// Refuse `armored`, read from `vault.enc`, when it is not the file that was there before git
     /// named HEAD: the history that was read says nothing about a later one.
@@ -175,6 +188,17 @@ impl Verified {
         before
             .unwrap_or(&self.roster)
             .member_by_sign_pubkey(self.roster.signed_by.as_deref()?)
+    }
+
+    /// Whether the project has two signatures and so has this environment.
+    pub fn has_two_signatures(&self) -> bool {
+        is_dual_anchor(&self.anchor) && self.roster.has_two_signatures()
+    }
+
+    /// Whether the holder of `anchor`, one over three keys, signed the first roster here that has two
+    /// signatures.
+    fn was_upgraded_by(&self, anchor: &str) -> bool {
+        self.chain.verify_upgrade(&self.roster, anchor).is_ok()
     }
 
     /// What a shallow clone cannot check while a merge is open: whether an unmerged vault at
@@ -504,13 +528,20 @@ fn authors(
         .map(|roster| Ok((roster.digest()?, roster)))
         .collect::<Result<HashMap<_, _>>>()?;
     let signed = |roster: &Roster, named: &NamedRoster| {
-        roster.member_by_sign_pubkey(&named.signer).is_some()
+        roster
+            .member_by_sign_pubkey(&named.signer)
+            .is_some_and(|m| {
+                named.pq_signer.is_none() || named.pq_signer.as_deref() == m.pq_pubkey()
+            })
     };
     Ok(named
         .into_iter()
         .map(|(version, named)| {
             let author = match line.get(&named.digest) {
-                Some(roster) if signed(roster, &named) => {
+                Some(roster)
+                    if signed(roster, &named)
+                        && roster.has_two_signatures() == named.pq_signer.is_some() =>
+                {
                     if signed(&verified.roster, &named) {
                         Author::Member
                     } else {
@@ -597,7 +628,7 @@ fn merge_base(
     let armored = String::from_utf8(blob)
         .map_err(|_| Error::Project(format!("the common ancestor of {rel} is not text")))?;
 
-    match Vault::decrypt(&armored, key, &verified.roster, &verified.chain, env) {
+    match Vault::decrypt_ancestor(&armored, key, &verified.roster, &verified.chain, env) {
         Ok(vault) => Ok(MergeBase::Found(Box::new(vault))),
         // Readable-but-unusable ancestors, and each says something about the past rather than
         // about this merge. `NotARecipient` and `NotAddressed`: written before this identity
@@ -720,6 +751,20 @@ fn signed_name(path: &[u8]) -> Option<(String, &'static str)> {
 /// Whether a roster is one of the project and the environment that `current` names.
 fn of_env(current: &Roster) -> impl Fn(&Committed) -> bool + '_ {
     |roster| roster.project_id() == current.project_id && roster.env() == current.env
+}
+
+/// Those of `files` that a commit in the history of `from` wrote.
+fn in_history_of(
+    repository: &Path,
+    from: &[String],
+    files: &[git::Written],
+) -> Result<Vec<git::Written>> {
+    let reached = git::history_of(repository, from)?;
+    Ok(files
+        .iter()
+        .filter(|(commit, _, _)| reached.contains(commit))
+        .cloned()
+        .collect())
 }
 
 /// The refusal of a `config.toml` that names `current`, where the history names `first`.
@@ -1626,6 +1671,72 @@ impl Project {
             .map_err(|e| self.conflict_or(e, &path, armored.as_bytes()))
     }
 
+    /// The vault of `env` when an upgrade stopped between the roster and the vault: the roster is the
+    /// first one with two signatures, and the vault was written for the one before it
+    /// (docs/SPEC.md §4.6). `None` in every other state, which [`Self::load_vault`] judges.
+    ///
+    /// Refused when the upgrade was started by another person than `identity`, in a shallow clone, and
+    /// when the history holds a vault with two signatures: then the upgrade was finished, and someone
+    /// put this older one back.
+    pub fn load_half_upgraded_vault(
+        &self,
+        env: &str,
+        identity: &Identity,
+        verified: &Verified,
+    ) -> Result<Option<Vault>> {
+        if !verified.roster.has_two_signatures() {
+            return Ok(None);
+        }
+        if !verified.was_upgraded_by(&identity.dual_anchor()) {
+            return Err(Error::Verification(format!(
+                "another person started to upgrade '{env}', and only that person can finish it. If \
+                 they cannot, use a history without that commit: a revert is refused as a downgrade."
+            )));
+        }
+        if verified.guard == RollbackGuard::ShallowRepository {
+            return Err(Error::Verification(format!(
+                "a shallow clone can hide that the upgrade of '{env}' was finished"
+            )));
+        }
+        let Some(before) = verified.chain.rosters.last() else {
+            return Ok(None);
+        };
+        if before.has_two_signatures() {
+            return Ok(None);
+        }
+        let path = self.vault_path(env);
+        let armored = std::fs::read_to_string(&path).map_err(|e| Error::file("read", &path, e))?;
+        verified.refuse_another_vault(env, armored.as_bytes())?;
+        let Ok(vault) = Vault::decrypt(&armored, identity, before, &verified.chain, env) else {
+            return Ok(None);
+        };
+        if vault.drift(before) != Drift::Current {
+            return Ok(None);
+        }
+        let (Some(current), Some(listings)) = (vault.file(), self.vault_listings(verified)?) else {
+            return Ok(Some(vault));
+        };
+        for (history, listing) in verified.vault_histories.iter().zip(&listings) {
+            let paths = &history.paths[0];
+            let mut found = self.histories.compare(
+                &history.repo,
+                paths,
+                listing,
+                &current,
+                identity.as_ref(),
+            )?;
+            found.named.retain(|(_, named)| named.pq_signer.is_some());
+            let counts = authors(verified, found.named)?;
+            if counts.values().any(|author| *author != Author::Foreign) {
+                return Err(Error::VaultOrigin(format!(
+                    "the '{env}' vault was written before the upgrade to two signatures, and the \
+                     history holds one that was written after it. Restore that one."
+                )));
+            }
+        }
+        Ok(Some(vault))
+    }
+
     /// When `vault`, read from this environment's `vault.enc`, repeats a version that a later
     /// commit in HEAD's history replaced, that commit: one that holds the version to restore,
     /// or else the one that removed the file (see [`git::replaced_by`]).
@@ -1873,6 +1984,7 @@ impl Project {
             &verified.roster,
             &verified.chain,
             &config.trust_anchor_fingerprint,
+            &verified.older_anchors,
         )?
         .refuse_competitors(&rosters.all().collect::<Vec<_>>(), true, || {
             git::ancestry(root, &from)
@@ -2495,13 +2607,21 @@ impl Project {
         (current, chain): (&Roster, &Chain),
         (config, pin): (&Config, Option<&AnchorPin>),
         root: Option<(&Path, &str)>,
-        own: &git::RepoState,
-        outers: &[PathBuf],
-    ) -> Result<(RollbackGuard, Vec<VaultHistory>)> {
+        (own, outers): (&git::RepoState, &[PathBuf]),
+        upgrading: bool,
+    ) -> Result<Witnessed> {
+        // A 128-bit pin is compared in full, whatever form `config.toml` has.
+        let configured = pin.map_or(config.trust_anchor_fingerprint.as_str(), AnchorPin::anchor);
+        let nothing_read = |guard| Witnessed {
+            guard,
+            vault_histories: Vec::new(),
+            anchor: configured.to_string(),
+            older_anchors: Vec::new(),
+        };
         let tips = match own {
-            git::RepoState::Outside => return Ok((RollbackGuard::NoRepository, Vec::new())),
+            git::RepoState::Outside => return Ok(nothing_read(RollbackGuard::NoRepository)),
             // What the repository lacks is the commit: `status` said to run `git init` in one.
-            git::RepoState::NoCommits => return Ok((RollbackGuard::Uncommitted, Vec::new())),
+            git::RepoState::NoCommits => return Ok(nothing_read(RollbackGuard::Uncommitted)),
             git::RepoState::Full { tips, .. } | git::RepoState::Shallow { tips, .. } => tips,
         };
         // Confirmed inside a repo, so a missing root is anomalous: an error, never a pass, which
@@ -2539,7 +2659,22 @@ impl Project {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let line = Line::new(current, chain, &config.trust_anchor_fingerprint)?;
+        let current_project = ProjectKey::of(config);
+        let mut older = BTreeSet::new();
+        if is_dual_anchor(&current_project.anchor) {
+            for (((repository, _), head), files) in repositories.iter().zip(&heads).zip(&files) {
+                if let Some(head) = head {
+                    older.extend(self.older_anchors(&current_project, repository, head, files)?);
+                }
+            }
+        }
+        let older: Vec<String> = older.into_iter().collect();
+        // An upgrade that is run again finds environments that did not move yet.
+        let unmoved = older
+            .first()
+            .filter(|_| upgrading && !current.has_two_signatures());
+        let anchor = unmoved.map_or(configured, String::as_str);
+        let line = Line::new(current, chain, anchor, &older)?;
         // Judged only where the history is full: past a cut, either roster can have come first.
         let mut later = HashSet::new();
         for (at, (((repository, from), head), rosters)) in
@@ -2554,10 +2689,6 @@ impl Project {
             }
         }
 
-        let authorized: HashSet<&str> = current
-            .maintainers()
-            .map(|m| m.sign_pubkey.as_str())
-            .collect();
         let all = || committed.iter().flat_map(CommittedRosters::all);
         let by_digest: HashMap<&str, &Committed> = all()
             .map(|link| (link.digest.as_str(), &link.roster))
@@ -2566,9 +2697,10 @@ impl Project {
         let mut newest = None;
         for link in committed.iter().flat_map(|rosters| &rosters.keys) {
             // One at or below `highest` cannot change the result, so its signature is not
-            // checked.
+            // checked. One in the verified line counts whoever signed it: a member there can have no
+            // post-quantum key in `current` (docs/SPEC.md §4.6).
             if link.roster.version() > highest
-                && link.roster.is_signed_by_any(&authorized)?
+                && (line.holds(link) || current.maintainers().any(|m| link.roster.is_signed_by(m)))
                 && !follows_one_of(&link.digest, &later, &by_digest)
             {
                 highest = link.roster.version();
@@ -2585,22 +2717,41 @@ impl Project {
         // Decided before a cut history is reported, as the ceiling is, so a shallow submodule put
         // in place of the project folder cannot hide what the repository around it shows. A pin
         // that names the project says which one is right, so the history is not asked for the first.
-        let current_project = ProjectKey::of(config);
         let pinned = pin.is_some_and(AnchorPin::names_the_project);
-        for (((repository, _), head), files) in repositories.iter().zip(&heads).zip(&files) {
+        for (at, (((repository, _), head), files)) in
+            repositories.iter().zip(&heads).zip(&files).enumerate()
+        {
             if let Some(head) = head {
-                self.refuse_another_project(&current_project, pinned, repository, head, files)?;
+                // An open merge of the repository that holds the project, and of no outer one.
+                let merging = tips.merging.iter().filter(|_| at == 0);
+                let from: Vec<String> = [head].into_iter().chain(merging).cloned().collect();
+                match self.refuse_another_project(
+                    &current_project,
+                    pinned,
+                    repository,
+                    &from,
+                    files,
+                ) {
+                    Err(Error::NotMoved { .. }) if upgrading => {}
+                    judged => judged?,
+                }
             }
         }
         if let Some(link) = newest {
             line.refuse_a_newer_schema(link)?;
         }
+        let witnessed = |guard, vault_histories| Witnessed {
+            guard,
+            vault_histories,
+            anchor: anchor.to_string(),
+            older_anchors: older.clone(),
+        };
         // Past a shallow history's cut a newer roster can hide, so a ceiling that does not refuse
         // is not enforced. This is decided after every repository is read, so a shallow submodule
         // in place of the project folder (`shallow = true` in `.gitmodules`) cannot hide the
         // history above it that refuses the downgrade.
         if heads.contains(&None) && highest <= current.roster_version {
-            return Ok((RollbackGuard::ShallowRepository, Vec::new()));
+            return Ok(witnessed(RollbackGuard::ShallowRepository, Vec::new()));
         }
         // The vault's own path first, in the repository that holds the project; a repository
         // whose history is cut is not read for the vault.
@@ -2628,9 +2779,12 @@ impl Project {
         // ceiling of 0 accepts every version, which is the check being off rather than the
         // check passing. Report that instead of claiming enforcement (invariant 3).
         if highest == 0 {
-            return Ok((RollbackGuard::Uncommitted, vault_histories));
+            return Ok(witnessed(RollbackGuard::Uncommitted, vault_histories));
         }
-        Ok((RollbackGuard::Enforced { highest }, vault_histories))
+        Ok(witnessed(
+            RollbackGuard::Enforced { highest },
+            vault_histories,
+        ))
     }
 
     /// Refuse while `config.toml` names another project (`current`), by its trust anchor or its
@@ -2655,6 +2809,9 @@ impl Project {
     /// only when it is one of [`Self::first_anchors`]. Anyone who can push can commit any other value
     /// here, and it would refuse the real project for good.
     ///
+    /// An anchor over two keys is replaced by one over three when the history shows that every
+    /// environment moved ([`crate::upgrade`]). `from` is HEAD, then what an open merge brings in.
+    ///
     /// The vaults that a replacement committed still count as newer ones after it is taken out
     /// ([`Self::vault_replaced_by`]), so the real vault is refused until `rotate`. Which project a
     /// commit's vault belongs to cannot be read without a key: its `config.toml` is unsigned, and
@@ -2664,30 +2821,33 @@ impl Project {
         current: &ProjectKey,
         pinned: bool,
         repository: &Path,
-        head: &str,
+        from: &[String],
         files: &[git::Written],
     ) -> Result<()> {
-        // Such a pin decides, except that it does not let the short form come back.
+        let head = &from[0];
+        let projects = self.committed_projects(repository, files)?;
+        let upgraded = |(p, _): &(ProjectKey, _)| {
+            is_dual_anchor(&p.anchor) && p.project_id == current.project_id
+        };
+        // Also with a pin: it can be the one from before the upgrade.
+        if !is_dual_anchor(&current.anchor) && projects.iter().any(upgraded) {
+            self.refuse_an_upgraded_anchor(current, repository, head, files)?;
+        }
+        // Such a pin decides, except that it does not let an older form come back.
         if pinned && is_full_anchor(&current.anchor) {
             return Ok(());
         }
-        let projects = self.committed_projects(repository, files)?;
         if projects.iter().any(|(p, _)| p.widens(current)) {
             // `files` can come from the default branch and from an open merge too. A branch made
             // before the 128-bit form was committed keeps the short one until it has that commit.
-            let from = [head.to_string()];
-            let reached = git::history_of(repository, &from)?;
-            let files: Vec<git::Written> = files
-                .iter()
-                .filter(|(commit, _, _)| reached.contains(commit))
-                .cloned()
-                .collect();
-            let first = self.first_anchors(repository, &from, &files, current)?;
+            let from = std::slice::from_ref(head);
+            let files = in_history_of(repository, from, files)?;
+            let first = self.first_anchors(repository, from, &files, current)?;
             let counts = self
                 .committed_projects(repository, &files)?
                 .into_iter()
                 .find(|(p, _)| p.widens(current) && first.contains(&p.anchor));
-            if let Some((project, commit)) = counts {
+            if let Some((project, commits)) = counts {
                 return Err(if is_full_anchor(&current.anchor) {
                     another_project(&project, current)
                 } else {
@@ -2696,7 +2856,7 @@ impl Project {
                          older, and this history holds the 128-bit form. Take the lines \
                          `schema_version` and `trust_anchor_fingerprint` of config.toml from \
                          commit {}.",
-                        git::short(commit)
+                        git::short(commits.last().expect("a commit wrote it"))
                     ))
                 });
             }
@@ -2704,7 +2864,98 @@ impl Project {
         if pinned || projects.iter().all(|(p, _)| p.agrees_with(current)) {
             return Ok(());
         }
+        let firsts = self.first_projects(repository, head, files)?;
+        let Some(first) = firsts.iter().find(|first| !first.agrees_with(current)) else {
+            return Ok(());
+        };
+        let replaces = is_dual_anchor(&current.anchor)
+            && !is_dual_anchor(&first.anchor)
+            && first.project_id == current.project_id;
+        if !replaces {
+            return Err(another_project(first, current));
+        }
+        self.refuse_an_unfinished_move(current, first, repository, from, files)
+    }
 
+    /// Refuse the older anchor of `current` when a commit in the history of `head` shows that the
+    /// project moved to one over three keys.
+    fn refuse_an_upgraded_anchor(
+        &self,
+        current: &ProjectKey,
+        repository: &Path,
+        head: &String,
+        files: &[git::Written],
+    ) -> Result<()> {
+        let from = std::slice::from_ref(head);
+        let files = in_history_of(repository, from, files)?;
+        let configs = self.anchors_written(repository, &files, current)?;
+        // The default branch can hold the upgrade, and this branch not have it yet.
+        if !configs.iter().any(|(anchor, _)| is_dual_anchor(anchor)) {
+            return Ok(());
+        }
+        let rosters = self.rosters_of(repository, &files, current)?;
+        let moves = Moves::new(rosters.all(), configs, || git::ancestry(repository, from));
+        let Some((commit, _)) = moves.replaced(&current.anchor)? else {
+            return Ok(());
+        };
+        Err(Error::Verification(format!(
+            "config.toml has the trust anchor from before this project had two signatures, and \
+             commit {} in this history upgraded it. Someone who can push can put back the older \
+             format. Take the lines `schema_version` and `trust_anchor_fingerprint` of config.toml \
+             from that commit. If the anchor there is refused too, someone upgraded a branch that \
+             holds only a part of the project: the way out is a history without that commit.",
+            git::short(&commit)
+        )))
+    }
+
+    /// Refuse the anchor over three keys of `current` unless the history of `from` and the tree show
+    /// that every environment of `first`, the project before the upgrade, moved to it.
+    fn refuse_an_unfinished_move(
+        &self,
+        current: &ProjectKey,
+        first: &ProjectKey,
+        repository: &Path,
+        from: &[String],
+        files: &[git::Written],
+    ) -> Result<()> {
+        let tree = self.rosters_on_disk(current)?;
+        let judge = |files: &[git::Written]| {
+            let rosters = self.rosters_of(repository, files, current)?;
+            let configs = self.anchors_written(repository, files, current)?;
+            let configs = configs
+                .into_iter()
+                .chain([(current.anchor.clone(), upgrade::TREE)]);
+            Moves::new(rosters.all().chain(&tree), configs, || {
+                self.ancestry_with_tree(repository, from)
+            })
+            .accepts(&current.anchor, &first.anchor)
+        };
+        // The default branch is in `files` too. Nothing there proves less, but an environment that
+        // only that branch holds does not stop this one.
+        let mut judged = judge(files)?;
+        if judged.is_err() {
+            judged = judge(&in_history_of(repository, from, files)?)?;
+        }
+        judged.map_err(|why| match why {
+            NotMoved::Nothing => another_project(first, current),
+            NotMoved::Environment { env, commit } => Error::NotMoved { env, commit },
+            NotMoved::Another => Error::Verification(
+                "this history holds two upgrades of the project to two signatures, by two people, \
+                 and the one that config.toml has the trust anchor of did not come first. If the \
+                 other one is not on the remote yet, take the branch without it. If a merge joined \
+                 the two, the way out is a history without the merge."
+                    .into(),
+            ),
+        })
+    }
+
+    /// The projects that the `config.toml` of this one named first in the history of `head`.
+    fn first_projects(
+        &self,
+        repository: &Path,
+        head: &str,
+        files: &[git::Written],
+    ) -> Result<BTreeSet<ProjectKey>> {
         // The path built from the project's, then every other, of which some can be the same file
         // as git spells it.
         let config_path = self.config_path();
@@ -2726,32 +2977,103 @@ impl Project {
                     )
             })
             .collect();
-        let firsts = self
-            .histories
-            .first_projects(repository, head, paths, own)?;
-        match firsts.iter().find(|first| !first.agrees_with(current)) {
-            Some(first) => Err(another_project(first, current)),
-            None => Ok(()),
-        }
+        self.histories.first_projects(repository, head, paths, own)
     }
 
-    /// The project that each `config.toml` among `files` names, with a commit that wrote the file.
+    /// The anchors over two keys that the project of `current` had first, whose anchor covers three.
+    fn older_anchors(
+        &self,
+        current: &ProjectKey,
+        repository: &Path,
+        head: &str,
+        files: &[git::Written],
+    ) -> Result<Vec<String>> {
+        let older =
+            |p: &ProjectKey| p.project_id == current.project_id && !is_dual_anchor(&p.anchor);
+        let projects = self.committed_projects(repository, files)?;
+        if !projects.iter().any(|(p, _)| older(p)) {
+            return Ok(Vec::new());
+        }
+        let first = self.first_projects(repository, head, files)?;
+        Ok(first.into_iter().filter(older).map(|p| p.anchor).collect())
+    }
+
+    /// The history of `from`, with the files in the tree as the commit after it.
+    fn ancestry_with_tree(&self, repository: &Path, from: &[String]) -> Result<Vec<git::Parents>> {
+        let mut ancestry = vec![(upgrade::TREE.to_string(), from.to_vec())];
+        ancestry.extend(git::ancestry(repository, from)?);
+        Ok(ancestry)
+    }
+
+    /// The rosters of the project of `current` in `files`, in every environment.
+    fn rosters_of<'a>(
+        &self,
+        repository: &Path,
+        files: &'a [git::Written],
+        current: &ProjectKey,
+    ) -> Result<CommittedRosters<'a>> {
+        self.committed_rosters(repository, files, None, |roster| {
+            roster.project_id() == current.project_id
+        })
+    }
+
+    /// Those that the files in the work tree hold. A file that does not parse is left to the
+    /// verification of its environment.
+    fn rosters_on_disk(&self, current: &ProjectKey) -> Result<Vec<Link<'static>>> {
+        let mut rosters = Vec::new();
+        for env in self.environments_on_disk()? {
+            let own = self.load_roster(&env).ok();
+            let chain = self.load_chain(&env).ok();
+            rosters.extend(
+                own.into_iter()
+                    .chain(chain.into_iter().flat_map(|c| c.rosters)),
+            );
+        }
+        rosters
+            .into_iter()
+            .filter(|roster| roster.project_id == current.project_id)
+            .map(|roster| {
+                let at = BTreeMap::from([(upgrade::TREE, &b""[..])]);
+                Link::new(Committed::Known(roster), at)
+            })
+            .collect()
+    }
+
+    /// Each trust anchor that a `config.toml` of the project of `current` among `files` holds, with
+    /// every commit that wrote it.
+    fn anchors_written<'a>(
+        &self,
+        repository: &Path,
+        files: &'a [git::Written],
+        current: &ProjectKey,
+    ) -> Result<Vec<(String, &'a str)>> {
+        let mut written = Vec::new();
+        for (project, commits) in self.committed_projects(repository, files)? {
+            if project.project_id == current.project_id {
+                let anchor = |commit: &'a String| (project.anchor.clone(), commit.as_str());
+                written.extend(commits.into_iter().map(anchor));
+            }
+        }
+        Ok(written)
+    }
+
+    /// The project that each `config.toml` among `files` names, with every commit that wrote the
+    /// file. There is one at least.
     fn committed_projects<'a>(
         &self,
         repository: &Path,
         files: &'a [git::Written],
-    ) -> Result<Vec<(ProjectKey, &'a String)>> {
-        let commits: BTreeMap<&String, &String> = files
-            .iter()
-            .filter(|(_, path, _)| config_name(path))
-            .map(|(commit, _, id)| (id, commit))
-            .collect();
+    ) -> Result<Vec<(ProjectKey, Vec<&'a String>)>> {
+        let mut commits: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
+        for (commit, _, id) in files.iter().filter(|(_, path, _)| config_name(path)) {
+            commits.entry(id).or_default().push(commit);
+        }
         let ids: Vec<String> = commits.keys().map(|id| id.to_string()).collect();
         let blobs = self.histories.blobs(repository, &ids)?;
         Ok(blobs
             .iter()
             .zip(commits.into_values())
-            .filter_map(|(bytes, commit)| Some((ProjectKey::from_committed(bytes)?, commit)))
+            .filter_map(|(bytes, commits)| Some((ProjectKey::from_committed(bytes)?, commits)))
             .collect())
     }
 
@@ -2768,9 +3090,7 @@ impl Project {
         current: &ProjectKey,
     ) -> Result<BTreeSet<String>> {
         let short = short_anchor(&current.anchor);
-        let rosters = self.committed_rosters(repository, files, None, |roster| {
-            roster.project_id() == current.project_id
-        })?;
+        let rosters = self.rosters_of(repository, files, current)?;
         let mut held: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
         for link in rosters.all() {
             // The members of a roster of a newer schema are not known, so it shows no anchor.
@@ -3230,6 +3550,48 @@ impl Project {
         self.verify_roster_in(&RepoView::default(), env)
     }
 
+    /// [`Self::verify_roster`] for the command that upgrades the project to two signatures: an
+    /// environment that did not move with an earlier upgrade is verified against the anchor that the
+    /// upgrade replaced, and does not refuse the others (docs/SPEC.md §4.6).
+    pub fn verify_for_upgrade(&self, env: &str) -> Result<Verified> {
+        let verified = self.verify_unsaved(&RepoView::default(), env, true, true);
+        self.histories.flush();
+        verified
+    }
+
+    /// The environments that the older anchor of the project began, that are in the history of HEAD
+    /// and not in the tree, and that did not move to `anchor`: each with a commit that holds it. Until
+    /// they move, a `config.toml` with `anchor` is refused without a pin (docs/SPEC.md §4.6).
+    pub fn environments_left_behind(&self, anchor: &str) -> Result<Vec<(String, String)>> {
+        let git::RepoState::Full { root, tips } = self.repo_state()? else {
+            return Ok(Vec::new());
+        };
+        let config = ProjectKey::of(&self.load_config()?);
+        let from: Vec<String> = [&tips.head]
+            .into_iter()
+            .chain(&tips.merging)
+            .cloned()
+            .collect();
+        let files = self
+            .committed_signed_files(&[(root.clone(), from.clone())])?
+            .remove(0);
+        let older = if is_dual_anchor(&config.anchor) {
+            self.older_anchors(&config, &root, &tips.head, &files)?
+        } else {
+            vec![config.anchor.clone()]
+        };
+        let rosters = self.rosters_of(&root, &files, &config)?;
+        let tree = self.rosters_on_disk(&config)?;
+        let moves = Moves::new(rosters.all().chain(&tree), [], || {
+            self.ancestry_with_tree(&root, &from)
+        });
+        let mut left = BTreeMap::new();
+        for older in &older {
+            left.extend(moves.left_behind(anchor, older)?);
+        }
+        Ok(left.into_iter().collect())
+    }
+
     /// A view for a command that verifies each of `envs`, taken before the first of them.
     pub fn view(&self, envs: &[String]) -> RepoView {
         let files = envs
@@ -3270,15 +3632,23 @@ impl Project {
     /// stands, also when a change of the files between two questions to git caused it.
     fn verify(&self, view: &RepoView, env: &str, with_vault: bool) -> Result<Verified> {
         let reused = view.index.get().is_some();
-        let mut verified = self.verify_unsaved(view, env, with_vault);
+        let mut verified = self.verify_unsaved(view, env, with_vault, false);
         if matches!(&verified, Err(e) if reused || matches!(e, Error::ChangedOnDisk { .. })) {
-            verified = self.verify_unsaved(&RepoView::default(), env, with_vault);
+            verified = self.verify_unsaved(&RepoView::default(), env, with_vault, false);
         }
         self.histories.flush();
         verified
     }
 
-    fn verify_unsaved(&self, view: &RepoView, env: &str, with_vault: bool) -> Result<Verified> {
+    /// With `upgrading`, for the one command that finishes an upgrade: an environment that did not
+    /// move is verified against the older anchor, and does not refuse the others.
+    fn verify_unsaved(
+        &self,
+        view: &RepoView,
+        env: &str,
+        with_vault: bool,
+        upgrading: bool,
+    ) -> Result<Verified> {
         let root = self.git_root()?;
         self.refuse_redirected_paths(env, root.as_deref())?;
         // From before git names HEAD: a change of the files after this shows in the digests, and
@@ -3348,7 +3718,7 @@ impl Project {
             )),
             _ => None,
         };
-        let (guard, vault_histories) = std::thread::scope(|scope| {
+        let witnessed = std::thread::scope(|scope| {
             if let Some((root, head, paths)) = &vault_walk {
                 scope.spawn(move || {
                     let _ = self.histories.vault_history(root, head, paths);
@@ -3359,10 +3729,16 @@ impl Project {
                 (&roster, &chain),
                 (&config, pin.as_ref()),
                 root.as_deref().zip(own_vault.as_deref()),
-                own,
-                &outers,
+                (own, &outers),
+                upgrading,
             )
         })?;
+        let Witnessed {
+            guard,
+            vault_histories,
+            anchor,
+            older_anchors,
+        } = witnessed;
         let unmerged_elsewhere = |counts: &dyn Fn(&Vec<u8>) -> bool| {
             let own = own_vault.as_deref().map(str::as_bytes);
             let mut unmerged = index.iter().filter(|entry| entry.stage != 0);
@@ -3380,19 +3756,15 @@ impl Project {
             .iter()
             .find(|history| Some(&history.repo) == root.as_ref())
             .and_then(|history| unmerged_elsewhere(&|path| history.paths.contains(path)));
-        // A 128-bit pin is compared in full, whatever form `config.toml` has.
-        let anchor = pin
-            .as_ref()
-            .map_or(config.trust_anchor_fingerprint.as_str(), AnchorPin::anchor);
-        chain.verify(&roster, anchor, guard.ceiling(), &config.project_id, env)?;
+        chain.verify(&roster, &anchor, guard.ceiling(), &config.project_id, env)?;
         // The signature was checked above, so only the short form asks for the keys again.
-        let anchor = if is_full_anchor(anchor) {
-            anchor.to_string()
+        let anchor = if is_full_anchor(&anchor) {
+            anchor
         } else {
             chain
                 .roster_at(1)
                 .unwrap_or(&roster)
-                .signed_anchors(anchor)
+                .signed_anchors(&anchor)
                 .into_iter()
                 .next()
                 .ok_or_else(|| Error::Verification("version 1 has no trust anchor".into()))?
@@ -3403,6 +3775,7 @@ impl Project {
             guard,
             anchor_pinned: pin.is_some(),
             anchor,
+            older_anchors,
             own_vault,
             vault_sides,
             unmerged_elsewhere,
@@ -3744,6 +4117,7 @@ mod tests {
             name: name.into(),
             enc_pubkey: id.enc_pubkey(),
             sign_pubkey: id.sign_pubkey(),
+            pq_pubkey: None,
             role,
             kind: Some(Kind::PERSON),
             added_by: name.into(),
@@ -6614,7 +6988,7 @@ mod tests {
         project.save_roster("development", &roster).unwrap();
         assert!(matches!(
             project.load_roster("development"),
-            Err(Error::UnsupportedSchema("roster", 3, 2))
+            Err(Error::UnsupportedSchema("roster", 4, 3))
         ));
     }
 
@@ -7119,6 +7493,7 @@ mod tests {
         let mut chain = Chain::new();
         chain.append(before).unwrap();
         let verified = Verified {
+            older_anchors: Vec::new(),
             roster: now,
             chain,
             guard: RollbackGuard::NoRepository,
@@ -7144,6 +7519,7 @@ mod tests {
             let named = NamedRoster {
                 digest: digest.clone(),
                 signer: signer.sign_pubkey(),
+                pq_signer: None,
             };
             let found = authors(&verified, vec![([1; 32], named)]).unwrap();
             assert_eq!(found[&[1; 32]], author);
@@ -7167,6 +7543,7 @@ mod tests {
         let mut now = before.clone();
         now.members.push(member(&bob, "bob", Role::Member));
         let verified = Verified {
+            older_anchors: Vec::new(),
             roster: now,
             chain: Chain::new(),
             guard: RollbackGuard::NoRepository,

@@ -84,8 +84,8 @@ fn a_minted_identity_can_read_the_vault_once_a_maintainer_adds_it() {
             enc = Some(v.to_string());
         } else if let Some(v) = line.strip_prefix("BITFORT_SIGN_IDENTITY=") {
             sign = Some(v.to_string());
-        } else if let Some(v) = line.strip_prefix("# bfinvite2:") {
-            invite = Some(format!("bfinvite2:{v}"));
+        } else if let Some(v) = line.strip_prefix("# bfinvite3:") {
+            invite = Some(format!("bfinvite3:{v}"));
         }
     }
     assert_pair_reads_the_vault(&f, &enc.unwrap(), &sign.unwrap(), &invite.unwrap());
@@ -108,8 +108,8 @@ fn the_printed_block_is_a_valid_identity_file() {
     let printed = String::from_utf8(minted.stdout).unwrap();
     let invite = printed
         .lines()
-        .find_map(|l| l.strip_prefix("# bfinvite2:"))
-        .map(|v| format!("bfinvite2:{v}"))
+        .find_map(|l| l.strip_prefix("# bfinvite3:"))
+        .map(|v| format!("bfinvite3:{v}"))
         .unwrap();
     bf(f.dir.path(), &f.id)
         .args(["member", "add", &invite])
@@ -312,7 +312,7 @@ fn json_force_prints_the_object_on_a_terminal() {
         .unwrap()
         .starts_with("AGE-SECRET-KEY-"));
     assert!(!v["BITFORT_SIGN_IDENTITY"].as_str().unwrap().is_empty());
-    assert!(v["invite"].as_str().unwrap().starts_with("bfinvite2:"));
+    assert!(v["invite"].as_str().unwrap().starts_with("bfinvite3:"));
 }
 
 /// The printed pair is the only copy of the minted key, so a write that fails must fail the

@@ -47,7 +47,7 @@ the SOPS/age model with a signed team roster and a runtime injector, packaged as
 |---|---|---|
 | Reading `vault.enc` from the repo or Git history | Yes | Ciphertext; only listed recipients' private keys decrypt it. |
 | Copying `vault.enc` now and decrypting it later with a quantum computer ("harvest now, decrypt later") | Yes | Every clone, fork and CI runner keeps a copy, so the vault is encrypted to hybrid post-quantum keys: ML-KEM-768 plus X25519 (§3). The file stays safe while either half holds. |
-| Forging a roster or vault signature with a future quantum computer | No (not yet) | Signatures are Ed25519. A forgery needs a quantum computer at the time of the attack, not a copy kept from today, so post-quantum signatures can follow before one exists. |
+| Forging an Ed25519 signature on a roster or a vault, with a quantum computer or with a better attack on the curve | Yes, in a project of the present format | NIST deprecated Ed25519 on 2026-12-30. Every roster and every vault has two signatures, Ed25519 and SLH-DSA-SHA2-128s, which rests on SHA-256 alone, and a reader requires both (§4.3, §4.4). The trust anchor covers the keys of both (§5.1). A project made before 0.7 has Ed25519 only until a maintainer upgrades it, and what the older rosters say is only as good as Ed25519 was then (§4.6). Someone who forges Ed25519 and can push can still stop the commands of a project (§4.6). |
 | AI tool / grep scraping a plaintext `.env` at rest | Yes | No plaintext file exists in the tree, and `status` names a `.env*` file in the project root that still holds a vault value (§6). |
 | Attacker with repo write access adds their own public key to the roster to be encrypted-to on next update | **Yes (v1 core feature)** | Roster is signed by a maintainer; unverified roster changes are rejected before any encryption. See §5. |
 | Removed developer decrypting **future** secrets | Yes | `bitfort rotate` re-encrypts without them. |
@@ -72,15 +72,44 @@ the SOPS/age model with a signed team roster and a runtime injector, packaged as
 
 ## 3. Identity and keys
 
-A BitFort **identity** consists of two keypairs, both generated locally on first use:
+A BitFort **identity** consists of two secrets, both generated locally on first use, and the three
+keypairs that they give:
 
 1. **Encryption key** - hybrid post-quantum: ML-KEM-768 plus X25519 (X-Wing), used as an `age`
    `pq` recipient/identity. Encrypts/decrypts the vault. The public key is `age1pq1...`
    (1,959 characters); the secret key is `AGE-SECRET-KEY-PQ-1...` (77 characters, a 32-byte
    seed).
 2. **Signing key** - Ed25519, used to sign roster changes and vault payloads (a KEM cannot sign).
+   The secret is a 32-byte seed.
+3. **Post-quantum signing key** - SLH-DSA-SHA2-128s (FIPS 205), which signs the same payloads. It is
+   derived from the Ed25519 seed and never stored. The public key is 32 bytes and a signature is
+   7,856 bytes.
 
-Public halves of both keys are published into the roster (`.bitfort/keys.json`) and are safe to
+**How the third key is derived.** HKDF-SHA-256 with the 32-byte Ed25519 seed as input, no salt and
+the info `bitfort-slh-dsa-sha2-128s-v1` gives 48 bytes: `SK.seed`, `SK.prf` and `PK.seed` of FIPS 205,
+16 bytes each, in this order. So an identity from an older build has the key already, and the
+keyring entry, `BITFORT_SIGN_IDENTITY` and an identity file keep their form. Whoever breaks the curve
+gets the scalar, which is a part of the SHA-512 of the seed, and not the seed, so not this key.
+Whoever steals the seed has both signing keys, as with the keyring entry before.
+
+The 48 bytes are in a buffer that is wiped, and `slh-dsa` is built with its `zeroize` feature, without
+which its key is not wiped on drop. Only a command that signs, or that shows the public key, derives
+the key. `check-heap-wipe.sh` looks for the raw bytes of `SK.seed` and `SK.prf` too (invariant 6).
+
+**One function signs any other payload.** `bitfort-core` has a public function that signs with both
+keys of a 32-byte seed, and one that verifies. It takes a label and a payload, never signing bytes:
+both signatures are over `bitfort-payload-v1\n`, the length of the label as 8 bytes, big-endian, the
+label, and the payload. So nothing it signs can be a roster or a vault, whose signing bytes start
+with another tag. The binary does not call it, and it knows nothing of tokens or licenses.
+
+Why SLH-DSA and not ML-DSA-65: it rests on SHA-256 alone, as the digests, the chain and the anchor do.
+Its public key is small, and the roster repeats every member's key in every version. The cost is time:
+one signature takes about 90 ms on an arm64 machine with SHA-256 instructions, and several times that
+without them. Only a command that signs pays it. Ed25519 stays as the other signature: older builds
+read it in their history checks (§4.6), and it covers a defect in the SLH-DSA code, which nobody has
+audited.
+
+Public halves of all three keys are published into the roster (`.bitfort/keys.json`) and are safe to
 commit.
 
 Rationale for using the audited `age` crate rather than raw KEM primitives: `age` implements the
@@ -111,10 +140,13 @@ Private keys are loaded from one of two sources, resolved in this order:
    Keyring storage: service `bitfort`, a single account `identity` holding both the
    encryption and signing keys as one entry - so unlocking the identity is one keyring access
    (one macOS authorization prompt), not one per secret. The identity's *key
-   fingerprint* - `bfk1:` and 128 bits of a SHA-256 over both public keys - names it in CLI output,
-   not in the keyring. No check uses it. A person can compare it, so it covers the signing key too:
-   whoever changes an invite on its way can replace one key and keep the other. A label in the hash
-   keeps its digits different from those of the **trust anchor** (§5.1), which hashes the same keys.
+   fingerprint* - `bfk2:` and 128 bits of a SHA-256 over the three public keys - names it in CLI
+   output, not in the keyring. No check uses it. A person can compare it, so it covers the signing
+   keys too: whoever changes an invite on its way can replace one key and keep the others. A label in
+   the hash keeps its digits different from those of the **trust anchor** (§5.1), which hashes the
+   same keys. A member whose post-quantum key the roster does not hold shows the older form, `bfk1:`
+   over the other two keys. `keygen` and `identity new` print both forms and say which one a roster
+   without the post-quantum key shows, so a person can compare the older one too.
 
 Notes:
 - `BITFORT_IDENTITY` without `BITFORT_SIGN_IDENTITY` is a **read-only identity**, from the
@@ -127,6 +159,8 @@ Notes:
   `BITFORT_SIGN_IDENTITY` without `BITFORT_IDENTITY` is an error, and does not fall through to
   the identity file or the keyring. A keyring entry always holds both keys; an entry with one is
   damaged.
+- A member whose post-quantum key is not in the roster (§4.3) reads and cannot write, whatever keys
+  they hold. The refusal says to send the invite that `keygen` prints to a maintainer (§5.2).
 - A runner that only reads gets `BITFORT_IDENTITY` alone. A runner that writes gets both, and
   still must not mutate the roster; that is enforced by giving it a plain member seat.
 - An empty variable counts as unset. A CI platform gives a job that may not read its secrets an
@@ -187,11 +221,11 @@ is encrypted to everyone.
 
 ### 4.2 `config.toml`
 ```toml
-schema_version           = 2
+schema_version           = 3
 project_id               = "b3f1c2..."   # random, stable per repo
 default_env              = "development"
 environments             = ["development", "production"]
-trust_anchor_fingerprint = "bf2:9c2a…"   # see §5.1; pins the root of trust out of the roster file
+trust_anchor_fingerprint = "bf3:9c2a…"   # see §5.1; pins the root of trust out of the roster file
 ```
 
 Every name in `environments`, and `default_env`, must be a safe single path component (letters,
@@ -214,7 +248,7 @@ with.
 ### 4.3 `keys.json` (signed roster, per environment)
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "project_id": "b3f1c2...",
   "env": "development",
   "roster_version": 7,
@@ -226,6 +260,7 @@ with.
       "name": "alice",
       "enc_pubkey":  "age1pq1qxy...",
       "sign_pubkey": "ed25519:MCowBQ...",
+      "pq_pubkey":   "slh-dsa-sha2-128s:q83v...",
       "role": "maintainer",
       "kind": "person",
       "added_by": "alice",
@@ -237,6 +272,11 @@ with.
       "signer": "alice",
       "sign_pubkey": "ed25519:MCowBQ...",
       "signature": "base64(ed25519 sig over the signing bytes; see below)"
+    },
+    {
+      "signer": "alice",
+      "sign_pubkey": "slh-dsa-sha2-128s:q83v...",
+      "signature": "base64(slh-dsa sig over the same signing bytes)"
     }
   ]
 }
@@ -250,6 +290,27 @@ roster_version, prev_digest, signed_at, signed_by, members}` (the object without
 prefixed with a domain-separation tag `"bitfort-roster-v1\n"` before signing. `signatures` is never
 part of the signed bytes. `prev_digest` is always serialized, as `null` at version 1: signing bytes
 whose shape depends on a value are not deterministic.
+
+**Two signatures, and both must verify.** `signatures` of a roster of schema 3 holds exactly two
+entries: the Ed25519 one, then the SLH-DSA one, each in standard base64, by the two keys of one member.
+Both sign the signing bytes above. The SLH-DSA signature is the pure form of FIPS 205 with the context
+string `bitfort-pq-v1`, and is deterministic, so test vectors can pin it. One entry, a third one,
+another order or one signature that does not verify is a refusal. The schema version is in the signed
+bytes, so a file cannot drop a signature by a claim to be older.
+
+**The key for the second signature comes from the roster, never from the entry.** `signed_by` names the
+Ed25519 key. The member with that key in the roster before gives the `pq_pubkey` that must verify, and
+the `sign_pubkey` of the second entry must be the same text. The first roster of schema 3 in an
+environment has no such roster before it: §5.1 says whose key counts there.
+
+**`pq_pubkey` is a key or `null`.** Every member of schema 3 has the field. `null` says that the roster
+does not have the key: the member was in the roster before the upgrade (§4.6), joined with an invite of
+an older build, or has no signing key at all (§7.2). Such a member is a recipient of the vault and
+signs nothing. A roster or a vault that such a member signed with Ed25519 alone is refused, so a
+forged Ed25519 signature in the name of a member is worth nothing. At least one maintainer must have
+the key, or no one could sign the next roster. No command can remove the last one: the signer has the
+key and cannot remove themselves (§5.4).
+A key has one encoding, and two members may not have the same one.
 
 **`kind` says what holds the key.** It is a field of its own, next to `role`: `role` decides what a
 member may sign, and `kind` decides nothing (§7.2). A member of any kind can have either role.
@@ -276,7 +337,7 @@ this version removes included, can sign the same bytes and take the place of the
 every check passes. The name to show is the one that this key has in the roster before it, or at
 version 1 in the roster itself.
 
-Every roster of schema 2 has these two fields, and every member in it has `kind`, `unknown`
+Every roster from schema 2 on has these two fields, and every member in it has `kind`, `unknown`
 included, so whether a field is present never depends on its value. A roster of schema 1 has none of
 the three, and its signing bytes are what they were. The schema version is signed, so it decides
 which of the two shapes applies. Any of the three in schema 1, where the signature would not cover
@@ -304,11 +365,13 @@ without the relative entries. A relative entry, such as `node_modules/.bin`, `.`
 is a folder of whatever repository the command runs in; one that holds the program gets a warning.
 
 **Validity rules:**
-- A roster is **structurally valid** if at least one signature verifies (over the signing bytes)
-  against a `sign_pubkey` belonging to a member whose `role == "maintainer"` **in the previous
-  valid roster** (`roster_version - 1`), which is read from `chain.json`. This chains trust from
+- A roster is **structurally valid** if its signer is a member whose `role == "maintainer"` **in the
+  previous valid roster** (`roster_version - 1`), which is read from `chain.json`, and the signature
+  verifies over the signing bytes: both signatures from schema 3 on, with the two keys that the
+  previous roster gives that member, and the Ed25519 one before. This chains trust from
   the init anchor forward and stops an attacker forging the maintainer set. (Bootstrapping:
-  `roster_version` 1 is self-signed by the initializer, whose fingerprint is the trust anchor -
+  `roster_version` 1 is self-signed by the initializer, whose fingerprint is the trust anchor. In an
+  upgraded project the anchor is that of the person who signed the first roster of schema 3 -
   see §5.1.)
 - **`prev_digest` pins the predecessor by content**: the SHA-256 of v(N-1)'s signing bytes.
   Adjacency by version alone would let a repo-write attacker substitute a different,
@@ -456,14 +519,17 @@ conflicts as text; see §4.5) encrypted to every `enc_pubkey` in the roster of t
 environment. Plaintext payload before encryption is JCS-canonical JSON:
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "project_id": "b3f1c2...",
   "env": "development",
   "roster_version": 7,
   "roster_digest": "hex(SHA-256(signing bytes of roster v7))",
   "vars": { "DATABASE_URL": "postgres://...", "API_KEY": "..." },
   "written_at": "2026-09-05T00:00:00Z",
-  "signature": { "signer": "alice", "sign_pubkey": "ed25519:MCowBQ...", "signature": "base64(...)" }
+  "signatures": [
+    { "signer": "alice", "sign_pubkey": "ed25519:MCowBQ...", "signature": "base64(...)" },
+    { "signer": "alice", "sign_pubkey": "slh-dsa-sha2-128s:q83v...", "signature": "base64(...)" }
+  ]
 }
 ```
 `age` produces one recipient stanza per key; adding/removing a member changes only the stanzas,
@@ -477,12 +543,18 @@ build starts. Sign-then-encrypt closes it, and putting the signature in the payl
 sibling file means a vault without one is not representable.
 
 - **Signing bytes**: JCS of `{schema_version, project_id, env, roster_version, roster_digest, vars,
-  written_at}` (the object without `signature`), prefixed with the domain tag
-  `"bitfort-vault-v1\n"`. A payload of schema 1 has no `roster_digest`, in the object or in the
-  signing bytes; §4.6 says where one is still read.
-- **Every read verifies**, and refuses: the signature must verify, its `sign_pubkey` must belong
-  to a member of the roster the payload was **written for**, and `env` and `project_id` must
-  match the environment the file was loaded from. `signature.signer` is a display name outside
+  written_at}` (the object without `signatures`), prefixed with the domain tag
+  `"bitfort-vault-v1\n"`. `signatures` has the form and the rules of the roster's (§4.3). A payload
+  of schema 1 or 2 has one Ed25519 signature, in the field `signature`, and one of schema 1 has no
+  `roster_digest`, in the object or in the signing bytes; §4.6 says where one is still read.
+- **The schema follows the roster.** A vault written for a roster of schema 3 has schema 3, and one
+  written for an older roster has schema 2, or schema 1 where §4.6 still reads it. Any other pair is
+  refused, by `rotate` too, so an Ed25519 signature alone never gives a value to a reader of an
+  upgraded environment, with or without git. Only `rotate --upgrade` reads a vault of schema 2 beside
+  a roster of schema 3, to finish its own work, and `resolve`, as a common ancestor only (§4.6).
+- **Every read verifies**, and refuses: both signatures must verify, the keys must be those of one
+  member of the roster the payload was **written for**, and `env` and `project_id` must
+  match the environment the file was loaded from. `signer` is a display name outside
   the signed bytes, so callers resolve the author from the roster, never from that field.
 - **Which roster that is** follows `roster_version`: `keys.json` when the payload names it,
   otherwise the link `chain.json` holds for the version it names. Checking every vault against
@@ -523,7 +595,8 @@ sibling file means a vault without one is not representable.
   history.
 - `roster_version` names the roster the payload was written for, and the two directions of drift
   are not treated alike:
-  - **Vault behind `keys.json`** is refused everywhere except `bitfort rotate`. Two states look
+  - **Vault behind `keys.json`** is refused everywhere except `bitfort rotate`, and at the first roster
+    of schema 3 except `bitfort rotate --upgrade` (§4.6). Two states look
     like this. An old payload stays validly signed for ever, so restoring the file from before a
     `member rm` would hand back exactly what that member knew; and it is what a crash inside a
     membership change leaves, because the roster is published before the vault (§5.2). `rotate`
@@ -651,8 +724,10 @@ sibling file means a vault without one is not representable.
 - **An older payload encrypted again is refused by a read that opens the vault.** Any holder of a
   decryption key can make such a file, a read-only agent included (§7.2), and no commit holds it.
   So a read that opens the vault also opens the committed versions with the same key, and takes
-  versions that hold the same signed payload (the same signed bytes, signing key and 64 signature
-  bytes) as one version, which the replay rules above then judge. The read has no early end:
+  versions that hold the same signed payload (the same signed bytes, signing key and signature
+  bytes) as one version, which the replay rules above then judge. In schema 3 the key and the
+  signature are the SLH-DSA ones alone: whoever forges Ed25519 can sign the same payload again, and
+  with those bytes in the comparison the old payload would read as a new one. The read has no early end:
   whoever commits the replayed file chooses what is committed before it, so a vault of an older
   roster does not stop it. Nor is a version skipped for the number of keys it is encrypted to: a
   payload names only the version of its roster, and two branches can each sign a roster of one
@@ -779,7 +854,8 @@ the usual sense. The v1 stance:
   maintainer can leave the others out of theirs, and the line from it can be longer or shorter than
   the team's. So every path that verifies a roster compares each roster of its line, from v1 to the
   one in `keys.json`, with every other one in history that a maintainer of the same predecessor
-  signed (at v1, the trust anchor), in any committed `keys.json` or `chain.json` of the environment:
+  signed (at v1, the holder of an anchor that this project has had: the present one, or the older
+  one that it replaced, §4.6), in any committed `keys.json` or `chain.json` of the environment:
   - The one in the line came first when each commit that holds the other has an ancestor that holds
     it. Then the other changes nothing, and no roster that follows it raises the ceiling (§4.3).
   - The other came first: the line is refused, and the message names the commit that holds the first
@@ -836,7 +912,8 @@ Each file carries a `schema_version`. A build refuses a file with a higher one t
 change to an on-disk format follows these rules:
 
 1. **A new build reads the previous format**, so a project keeps working after the upgrade.
-2. **The next write saves the new format.** Nothing converts a file without a write.
+2. **The next write saves the new format.** Nothing converts a file without a write. Schema 3 of the
+   roster is the exception: one command writes it (below).
 3. **Where the previous format is weaker, the new build refuses it once the history holds the new
    one.** Without this rule, whoever can push could put the previous format back, and the new one
    would protect nothing.
@@ -859,7 +936,7 @@ other roster of the project and environment does:
   chooses the maintainers of the roster they sign, so the signature of a maintainer of the verified
   roster alone is not enough to see the team's;
 - as a competitor at version 1, when its `prev_digest` is `null` and the anchor holder signed it: the
-  signing key is that of the maintainer in the verified version 1 whose two keys give the trust
+  signing key is that of the maintainer in the verified version 1 whose keys give the trust
   anchor. The order of the commits decides here too. Without this, an anchor holder who was removed
   from an environment could replace all of it.
 
@@ -888,6 +965,8 @@ another way to make older builds refuse.
 - The signing bytes: RFC 8785 over every field but `signatures`, after the same domain tag.
 - At least one entry of `signatures` in the present shape, with Ed25519 and the present form of
   `sign_pubkey`. Rule 5 reads each entry alone and passes over one that it cannot read.
+- From schema 3 on, also one entry with SLH-DSA in the present form. Once the verified line has schema
+  3, a roster of an unknown schema counts only with both signatures (below).
 - SHA-256 over the signing bytes as the digest.
 
 **The vault, schema 2 (0.4.0).** Schema 1 has no `roster_digest` (§4.4), so it is weaker, and rule 3
@@ -1019,6 +1098,214 @@ Where this does not protect:
   key, and that one is public. The way out is to take that commit out of the history and force-push.
   `git revert` does not help.
 
+**Two signatures: roster 3, vault 3 and `config.toml` 3 (0.7.0).** The older schemas have Ed25519 only,
+so they are weaker, and rule 3 applies. The three change together, in one act of one person:
+`bitfort rotate --upgrade`.
+
+*Why not the next write.* Version 1 of an existing project has no post-quantum key, so nothing in it
+can vouch for one. If any maintainer could sign the first roster of schema 3 while the anchor named
+the signer of version 1, the new anchor would prove nothing: whoever forges Ed25519 copies the three
+public keys of the anchor holder, signs the older rosters again, and signs the first one of schema 3
+with a post-quantum key of their own under the name of another maintainer. So the anchor names the
+person who signs the first roster of schema 3 (§5.1), that person is the same one in every environment,
+and a `set` by somebody else cannot decide who it is.
+
+*What the command does.*
+
+1. It verifies every environment, on disk or in `config.toml`, and opens each vault. Before it writes
+   anything, it refuses:
+   - in a shallow clone, where it cannot see a removed environment; the message names `git fetch
+     --unshallow`;
+   - when an environment does not verify, except in the two states below that it repairs;
+   - when a vault has schema 1 or is behind its roster; the message names `rotate`, and the half-done
+     state below is the exception;
+   - when the person who runs it is not a maintainer of every environment;
+   - when two environments have different two-key anchors at version 1.
+
+   Outside a repository, and before the first commit, it says that there is no history to check. It
+   does not need the holder of the old anchor, who can have left.
+2. It shows the members of each environment, with name, role and fingerprint, and who wrote each
+   vault last, and asks. Off a terminal it needs `--yes`, which answers this question only. It signs
+   all of this with the new key, so this is the moment to find a member or a vault that the team did
+   not make. When the history holds an environment of the older anchor that the tree does not have
+   (below), the question names it and the commit to restore it from, and says what follows without
+   it: every clone and every CI job, this clone too, then needs the `BITFORT_ANCHOR` pin that the
+   command prints, with the project id. For such an environment, and for one that came with a merge
+   (below), the command asks for its name on a terminal, and refuses without one, with `--yes` too.
+3. In each environment it signs the next roster in schema 3, with its own `pq_pubkey` and `null` for
+   every other member, and writes the vault for it in schema 3.
+4. It writes `config.toml` last, with schema 3 and the `bf3:` anchor, and prints the anchor, because a
+   person has to publish it and change each `BITFORT_ANCHOR`.
+
+*When it stops half way*, `config.toml` still has the older anchor and the environments verify in
+either format. The same person runs it again. It passes over an environment that is done: all three
+public keys of the signer of the first roster of schema 3 are those of the person who runs it. The
+Ed25519 key alone is not enough, or it would pass over one that a forger signed. Where the crash came
+between the roster and the vault, it writes the vault: `keys.json` is at version K, the first of schema
+3, this person signed it, and the vault verifies for version K-1. It refuses that repair when the
+history holds a vault of schema 3 that counts, and in a shallow clone, because it cannot see one
+there. Outside a repository, and before the first commit, it repairs after the same question: no older
+copy exists to restore. No other command does it: a forger can sign a vault of schema 2 for a roster
+before K.
+
+Until it is finished, `status` and each command that writes say so, and say not to commit. When
+somebody commits a half upgrade and cannot finish it, because they left or are not a maintainer
+everywhere, no command repairs it: a revert is a downgrade. The way out is a history without that
+commit.
+
+*When the anchor has moved.* Two rules use the history, and they ask for different things.
+
+The **`bf3:` anchor is accepted** only when the history of HEAD shows the whole move, in a commit C:
+
+- `config.toml` in C holds the `bf3:` anchor and the same project id.
+- C holds every environment of the older anchor that the history of HEAD holds, except one whose every
+  commit comes after C. An environment of the older anchor is one with a roster version 1 that the
+  holder of that anchor signed for this project, with no competitor before it that the same holder
+  signed. So a name that was used twice (§4.5) counts once, with its first version 1. A version 1 that
+  the holder of the `bf3:` anchor signed hides no environment: nothing vouches for that person yet, and
+  they could sign one early for a name that the team gives to an environment later.
+- An environment that moved in an ancestor of C, under the same `bf3:` anchor, counts as moved in C,
+  also when C does not hold it any more.
+- In C, each of these has a line that starts from that version 1. Its first roster of schema 3, at a
+  version K above 1, was signed by the holder of the `bf3:` anchor, and no competitor came before it
+  (§4.5).
+- Each roster between the two has the signature of a maintainer of the roster before it. A digest does
+  not cover the signatures, so anyone can commit a copy of a real roster that nobody signed: each
+  question here counts only the commits of copies that have the signatures it asks for. A roster whose
+  `env` cannot be the name of an environment counts for nothing.
+
+The **older form is refused** as soon as one commit C holds the `bf3:` anchor and shows this move
+for every environment of the older anchor in the history of C itself. There must be at least one.
+All of this is judged in the history of C alone: in it, no competitor of the first roster of schema
+3 came before that roster, and none has no order with it. Nothing that is committed or merged after
+C is read for this rule, so once it refuses the older form, it always does. With one rule for both,
+a merge that undoes the move would make the older format valid again: one forged Ed25519 signature
+on a branch from before C, and `run` gives out the values of the forger.
+
+**A `BITFORT_ANCHOR` pin with the `bf3:` anchor and the project id takes the place of the first rule**,
+which environments must have moved. Every environment in the tree must still verify from that anchor.
+This is the way for a project that cannot restore an environment, because nobody is left who is a
+maintainer in it, or because somebody pushed it to stop the upgrade. A name that is left behind stays
+refused: its version 1 competes (§4.5).
+
+The files in the tree count as a commit after HEAD, so the upgrade works before it is committed. Any
+other `bf3:` value in the history counts for nothing, and as the present value it is another project.
+Every reader checks this, not only the command that writes, for these reasons:
+
+- A roster version 1 of schema 3 shows no move. Anyone can sign one for a name that is not in use, and
+  with a value that counts they could refuse the real project for good.
+- A maintainer of one environment is not one of the others. If the move of one environment were
+  enough, they could make themselves the anchor holder of all (§4.1).
+- The whole history counts, and not only the commits before C. Otherwise that maintainer removes the
+  other environment in the commit before, or starts a branch from before it existed and merges it.
+
+So a team that removed an environment folder restores it before the upgrade, and can remove it after.
+The restored vault repeats a version that the removal replaced (§4.4), so a maintainer runs `rotate` in
+that environment first, which needs its name in `config.toml`. The question prints these steps.
+
+An environment that a branch added in the older format, merged after the upgrade, stops every
+command, because git cannot tell that branch from the attack. The refusal names the environment and
+the commit, and says first: if your team did not make this environment, do not upgrade it, and use a
+history without the merge, or the pin. `verify` in the pull request fails in the same way. The way
+out is not to merge it: the holder of the `bf3:` anchor runs `env add` on the upgraded branch. Where
+it is merged and not pushed, reset the merge. Where it is pushed, a `git revert` does not help,
+because the history still holds the environment. Three things do:
+
+- `rotate --upgrade`, when the team made the environment and the holder of the `bf3:` anchor is a
+  maintainer of the merged environment. The project does not verify in this state, so step 1 makes
+  an exception: the anchor in `config.toml` is that of all three keys of the person who runs it, the
+  environments that moved verify from it, and the others from the older anchor. The commit after it
+  is a new C. The question says which environment came with a merge: a forger can write the public
+  keys of the holder into a roster of their own.
+- The pin above, in every clone and every CI job, after the folder of that environment is removed.
+- A history without the merge.
+
+When two commits show moves to two `bf3:` anchors, the first one counts, by the order of the commits,
+and with no order both are refused, as with two rosters (§4.5).
+
+`env add` after the move needs only a version 1 of schema 3 that the holder of the `bf3:` anchor signed,
+also when somebody else began the project: the move is read from the history, and not from the new
+environment.
+
+*Every other command keeps the format it finds.* In a project that is not upgraded, `member`
+commands sign schema 2 and `set` writes a vault of schema 2, so members on 0.6 and on 0.7 can work
+side by side until the upgrade. `env add` goes by the schema of `config.toml`. Each command that
+writes there says that the project is not upgraded, `status` gives the upgrade as its next step, and
+`verify` prints a warning, with `"post_quantum_signatures": false` in `--json`. `verify --strict`
+still passes: the files are what the team signed.
+
+*After it*, the other members read, and cannot write until the roster has their post-quantum key
+(§5.2). Until a second maintainer has theirs in it, the loss of the key of the person who upgraded stops
+every write and every member change for good, a `member rm` too. In the older format any other
+maintainer could continue. So add the key of a second maintainer first.
+
+*What is refused.*
+
+- A roster of a lower schema than the one before it, as before.
+- A `bf3:` anchor in `config.toml` beside an environment with no roster of schema 3, or whose first
+  one another person signed.
+- A `config.toml` with an older form, by the second rule above, whatever a later merge brought in.
+- A `config.toml` with another `bf3:` anchor than the one whose move counts. For both, the way
+  out is to take the lines from the commit that the message names. When the anchor of that commit is not
+  accepted, the way out is a history without the commit.
+- A `BITFORT_ANCHOR` pin of the form `bf1:` or `bf2:` beside a `bf3:` anchor. The message does not
+  give the new value. The `bf3:` value does not exist before the upgrade, so CI cannot change first:
+  its pin changes when the upgrade is merged, and until then one of the two sides fails. The variable
+  does not take two values: a team can forget the older one, which would then accept what the upgrade
+  refuses.
+- A vault of schema 2 beside a roster of schema 3, except in the repair above.
+
+*Which rosters count in the history checks after it.* Once the verified line has schema 3, a roster of
+any schema counts toward the highest version (§4.3), as the next roster and as a competitor above
+version K only with both signatures, checked with the two keys that the roster which decides gives the
+signer. A signer with `null` there signs nothing. Else one forged Ed25519 signature on a roster v999,
+of an older schema or of one that the build does not know, would refuse the project for good.
+
+At version K a roster of any schema is a competitor when a maintainer of version K-1 signed it with the
+Ed25519 key. Version K-1 has no post-quantum key to ask for more. Two people who upgrade on two
+branches make this case, and so does a member change that somebody on 0.6 committed at the same time on
+another branch: it must not vanish without a word. So
+whoever forges Ed25519 and can push can stop the commands with a merge that joins two lines, as a
+removed maintainer can. They cannot make a command accept another roster.
+
+At version 1, two rosters compete when each was signed by the holder of an anchor that the project has
+had: the `bf3:` one, or the older one that it replaced, of which the first 64 bits are compared. With
+the present anchor alone, the person who upgraded, once removed from an environment that somebody else
+began, could replace all of it with a version 1 of their own.
+
+Where this does not protect:
+
+- Before the upgrade, a forged roster or vault is accepted as before, a forged upgrade included. The
+  first upgrade in the history counts. So upgrade early, and compare the anchor that `verify` prints in
+  a fresh clone with the one that the person who upgraded published.
+- With no git history and no pin, a reader cannot see whether every environment moved, or that another
+  anchor came before.
+- After the move, whoever can push can stop the commands with a merge, when a branch exists with an
+  environment of the older anchor that did not move: an old pull request is enough. The holder of the
+  older anchor, or whoever forges their Ed25519 signature, can make such a branch. This gives them no
+  value and no anchor.
+- A maintainer of one environment, or a removed one, can stop the commands with a branch from before
+  the other environments existed: they move theirs there, and the older form is refused once it is
+  merged. This too gives them no value and no anchor.
+- A project that was upgraded without one of its older environments does not show the whole move, so
+  only the pin refuses the older form there.
+- The upgrade signs what the older rosters and vaults hold. A member whom a forged signature put there
+  earlier stays, unless the person who upgrades sees the entry.
+- With no pin, in a shallow clone or outside a repository, whoever can push can put back the whole
+  project in the older format, forged ones included. The older anchor in `config.toml` is then the only
+  sign.
+
+What 0.6 does: it refuses a `config.toml`, a roster and a vault of schema 3 with the advice to upgrade
+bitfort, and by rule 5 it refuses older files put back after a roster of schema 3, because it reads the
+Ed25519 entry and passes over the other. So a team installs 0.7 everywhere, CI included, and then one
+person upgrades the project.
+
+`resolve` reads a common ancestor of an older schema as it reads one now. A forged ancestor can decide
+which side of a value wins, and gives no value of its own.
+
+The invite changes with it: `bfinvite3:` holds `pq_pubkey`, and the older two do not. A build of 0.7
+reads all three and writes the third. 0.6 refuses it.
+
 ---
 
 ## 5. Trust model (roster signing)
@@ -1030,19 +1317,31 @@ update. BitFort signs the roster.
 ### 5.1 Bootstrapping and anchor pinning
 - `bitfort init` generates the initializer's identity, writes `roster_version` 1 with the
   initializer as the sole `maintainer`, self-signs it, and records the initializer's **anchor
-  fingerprint** in `config.toml` as `trust_anchor_fingerprint`. The anchor hashes **both** public
-  keys of the identity (`hash(enc_pubkey | sign_pubkey)`), not just one. Binding the signing key is
-  essential: `enc_pubkey` is public and committed to Git, so an anchor over the encryption key
-  alone could be forged by a repo-write attacker who copies it and pairs their own signing key
-  (they still cannot produce a valid v1 signature, but only because the anchor pins the signing
-  key). The anchor is `bf2:` and the first 128 bits of the SHA-256 digest; 0.4 and older wrote 64
-  (§4.6). v1 verification requires a maintainer whose two-key anchor matches this pinned value.
+  fingerprint** in `config.toml` as `trust_anchor_fingerprint`. The anchor hashes **all three**
+  public keys of the identity (`hash("bitfort-anchor-v3\n" enc_pubkey | sign_pubkey | pq_pubkey)`),
+  not just one. Binding the signing keys is essential: `enc_pubkey` is public and committed to Git,
+  so an anchor over the encryption key alone could be forged by a repo-write attacker who copies it
+  and pairs their own signing key (they still cannot produce a valid v1 signature, but only because
+  the anchor pins the signing key). An anchor without the post-quantum key would fall with Ed25519
+  in the same way. The anchor is `bf3:` and the first 128 bits of the SHA-256 digest. Older builds
+  hashed two keys: `bf2:` with 128 bits, and `bf1:` with 64 (§4.6).
+- **The anchor names who signed the first roster of schema 3.** In a project that 0.7 made this is
+  version 1. In an upgraded one it is a later version, K. Its signer must be a maintainer in it, with
+  the pinned anchor, and also a maintainer in version K-1, with the same encryption key and Ed25519
+  key. Both signatures must verify, with the `pq_pubkey` that this roster itself gives the signer: the
+  anchor pins that key. The move of the anchor counts only when every environment made it, or with the
+  pin below (§4.6). Its
+  `prev_digest` is under both signatures and pins every roster before it,
+  by SHA-256, so those need no anchor of their own. They still verify as a chain, and version 1 of an
+  older schema must be signed by one of its maintainers, whose two-key anchor is what the history
+  check below compares with a first `config.toml` of an older form. While `config.toml` has an older
+  form, version 1 must match it, as in 0.6.
 - The fundamental TOFU gap: a **fresh clone** has no prior state, so it trusts whatever roster v1
   is present - an attacker who rewrote history could ship their own self-signed v1. Signatures
   cannot close this; only out-of-band pinning can. v1 therefore requires the anchor fingerprint to
   be verifiable outside the roster file:
-  - `trust_anchor_fingerprint` in `config.toml` is the pinned value; `verify` checks that roster
-    v1's self-signature matches it.
+  - `trust_anchor_fingerprint` in `config.toml` is the pinned value; `verify` checks that the
+    signer of the first roster of schema 3 matches it.
   - `bitfort verify` **prints the anchor fingerprint** so a new contributor can compare it against
     a value published out-of-band (README badge, pinned Slack message, and ideally a signed Git
     tag `bitfort-anchor` on the init commit). Alongside the hex, the anchor is rendered as a
@@ -1060,8 +1359,10 @@ update. BitFort signs the roster.
   `trust_anchor_fingerprint` or `project_id` is not the first one committed in HEAD's history. The
   project id counts because the anchor names an identity, not a project: all of one person's
   projects have the same one.
-  - The two forms of one anchor name the same project, and the 128-bit form counts once the history
-    holds it (§4.6).
+  - The two forms of one two-key anchor name the same project, and the 128-bit form counts once the
+    history holds it (§4.6). A `bf3:` anchor names the same project as an older one only when the
+    history, with the tree as its last commit, shows the whole move from one to the other, or when
+    the pin below names it with the project id (§4.6).
   - *First*, not *any earlier one*: otherwise a replacement that was merged and then reverted would
     refuse the real project for good. A commit that removes the file does not end its history. Two
     lines of history that each began a project and were then merged have two first ones, and git
@@ -1088,19 +1389,20 @@ update. BitFort signs the roster.
   pin that does not match, is empty or is malformed is a refusal; empty is one because a CI platform
   gives an empty string for a variable that does not exist. `verify` reports whether it is set, and
   `--strict` does not require it. A pin that matches is also the way out for a project that was
-  started again, but only when it names the project id: the anchor alone would also accept a later
+  started again, and for one whose move the history does not show in full (§4.6), but only when it
+  names the project id: the anchor alone would also accept a later
   swap for another project of the same identity. `run` does not remove it from the child: it is public.
 - Each environment has its own roster but shares the **same** `trust_anchor_fingerprint`; a new
-  environment's roster v1 must be signed by an anchor-rooted maintainer.
+  environment's roster v1 must be signed by the holder of the anchor.
 
 ### 5.2 Adding a member
-1. New dev runs `bitfort keygen`, which prints an invite blob containing their `enc_pubkey` +
-   `sign_pubkey`, a name and a `kind` (§4.3), and sends it to a maintainer. The `kind` comes from
-   where the key is kept: `person` for one in the OS keyring, and `service` for one that `identity
-   new` prints or that `keygen` finds in a variable or an identity file (§3.1). `--kind` on either
-   command replaces it: whoever makes the key knows what it is for, and a person who works on a
-   machine with no keyring would else be proposed as a `service`. The opposite default would hide a
-   CI key among the people.
+1. New dev runs `bitfort keygen`, which prints an invite blob containing their `enc_pubkey`,
+   `sign_pubkey` and `pq_pubkey`, a name and a `kind` (§4.3), and sends it to a maintainer. The
+   `kind` comes from where the key is kept: `person` for one in the OS keyring, and `service` for
+   one that `identity new` prints or that `keygen` finds in a variable or an identity file (§3.1).
+   `--kind` on either command replaces it: whoever makes the key knows what it is for, and a person
+   who works on a machine with no keyring would else be proposed as a `service`. The opposite
+   default would hide a CI key among the people.
 2. A maintainer runs `bitfort member add <invite>`, which appends the member, bumps
    `roster_version`, re-signs, and re-encrypts `vault.enc` to include the new recipient. Nothing
    signs the invite, so its `kind` is a proposal, as its name is: the command prints the kind it
@@ -1111,6 +1413,25 @@ update. BitFort signs the roster.
    invite has the form of §4.3. An invite with another form, or a `bfinvite2:` with no kind, is
    malformed, also with `--kind`, and the message does not quote the value.
 3. The change lands via normal PR. Reviewers see a signed roster bump.
+
+**The post-quantum key of a member who is there already.** After an upgrade (§4.6) the roster has `null`
+for every member but one, and only the member can derive their key. The member runs `keygen` again, or
+runs it in the CI job that holds the two secrets: the invite is public, so it may be in a log. A
+maintainer runs `member add` with that invite. When its encryption key and its Ed25519 key are both
+those of a member with `null`, the command signs the next roster with that one field changed, and
+re-encrypts the vault. Name, role, kind and the other fields stay, and `--name`, `--kind` and
+`--maintainer` are refused there. When the member has another post-quantum key already, or only one of
+the other two keys matches, it is refused.
+
+Nothing signs the invite, so whoever changes it on its way can put in a key of their own. They would
+still have to forge Ed25519 to use it, and then they sign as that member. So the command shows the
+`bfk2:` fingerprint, which the member sees in the output of `keygen`, says to compare the two, and asks.
+Off a terminal it needs `--yes`. A signature in the invite by the two old keys
+would not help: it proves nothing against someone who forges one of them. For the same reason a member
+cannot commit the key for the next maintainer write to pick up.
+
+An invite of an older build gives a new member with `null`, and so does any invite in a project that is
+not upgraded. The command says so.
 
 The two commands that sign the first roster of an environment have no invite. `init` signs the kind
 that `keygen` would propose for the same key, or the one that `--kind` gives: a person who works on a
@@ -1139,7 +1460,8 @@ After the check, a crash between the renames leaves one of two states:
 - A crash after the chain leaves a redundant tail holding the roster still in `keys.json`, which
   chain verification ignores.
 - A crash after the roster leaves a vault written for the previous version - `Drift::Behind`
-  (§4.4). Every read refuses it and names `bitfort rotate`, which re-encrypts and re-signs
+  (§4.4). Every read refuses it and names `bitfort rotate`, or `bitfort rotate --upgrade` when the
+  roster is the first one of schema 3 (§4.6). The command re-encrypts and re-signs
   against the roster on disk and so completes the change in either direction. This holds even
   when the departing member was the last to write the vault, because the payload is
   authenticated against the roster it names rather than against the new one (§4.4); `rotate`
@@ -1245,24 +1567,25 @@ Binary: `bitfort`. All commands operate on the `.bitfort/` dir found by walking 
 | `bitfort hook install` | Write a git pre-commit hook that runs `bitfort scan --staged`. Never edits a hook it did not write; where one exists, or `core.hooksPath` is set, it prints the line to add. |
 | `bitfort env add <name>` | Create a new environment (own roster + vault), rooted at the same trust anchor. Anchor-holder only. |
 | `bitfort env list` | List environments and per-env roster/verification status. As in `list --all`, an environment with files on disk that the unsigned `config.toml` does not list is shown and marked. |
-| `bitfort member add <invite>\|- [--maintainer] [--name <n>] [--kind person\|agent\|service]` / `bitfort member add --agent <name> [--read-write] [--force]` | (maintainer) Add recipient to the target env, bump+sign roster, re-encrypt. The invite proposes the member's `kind` (§4.3), and `--kind` replaces it. With `--agent`, mint the recipient's identity, add it as a plain member of kind `agent` (`--kind` is refused there), and print its `BITFORT_IDENTITY`, which reads only; `--read-write` also prints its `BITFORT_SIGN_IDENTITY` (§7.2). Works on a roster that is not committed yet, because its predecessor is in `chain.json`; until `.bitfort` is committed, git cannot witness the version, so the command warns and `verify --strict` fails (§4.3). A display name must be printable ASCII (U+0020 to U+007E) of at most 64 characters, so it cannot forge a row in `member list` nor impersonate another member with an invisible character. |
+| `bitfort member add <invite>\|- [--maintainer] [--name <n>] [--kind person\|agent\|service]` / `bitfort member add --agent <name> [--read-write] [--force]` | (maintainer) Add recipient to the target env, bump+sign roster, re-encrypt. The invite proposes the member's `kind` (§4.3), and `--kind` replaces it. An invite of a member whose post-quantum key the roster does not have adds that key, after a question (§5.2). With `--agent`, mint the recipient's identity, add it as a plain member of kind `agent` (`--kind` is refused there), and print its `BITFORT_IDENTITY`, which reads only; `--read-write` also prints its `BITFORT_SIGN_IDENTITY` (§7.2). Works on a roster that is not committed yet, because its predecessor is in `chain.json`; until `.bitfort` is committed, git cannot witness the version, so the command warns and `verify --strict` fails (§4.3). A display name must be printable ASCII (U+0020 to U+007E) of at most 64 characters, so it cannot forge a row in `member list` nor impersonate another member with an invisible character. |
 | `bitfort member rm <name>` | (maintainer) Remove recipient, bump+sign roster, re-encrypt (see rotate). Refuses the last maintainer. Confirms first (skip with `-y`). Then names each other environment where that member can still have access (§8). |
 | `bitfort member mark <kind> <name>...` | (maintainer) Say what holds the key of each member named: `person`, `agent` or `service`. Bump+sign roster, re-encrypt (§5.4). |
 | `bitfort member list` | Show the target env's verified roster, with the role and the `kind` of each member. `--json` has `kind` too, and `signed_at` and the name for `signed_by` of the roster, both null for one of schema 1. A piped line is `fingerprint  role  kind  name`; the name comes last because it can hold spaces. Refuses a roster that does not verify (§5.5). |
-| `bitfort rotate` | Re-encrypt vault to current roster with fresh ciphertext; advises rotating the upstream values via `bitfort set`. |
+| `bitfort rotate [--upgrade]` | Re-encrypt vault to current roster with fresh ciphertext; advises rotating the upstream values via `bitfort set`. With `--upgrade` (maintainer of every environment), sign every environment in the format with two signatures and write the new trust anchor (§4.6); confirms first (skip with `-y`), and `--env` is refused with it. |
 | `bitfort resolve [--ours\|--theirs]` | After a merge/rebase conflict, merge both vault sides and re-encrypt cleanly; a key changed on both sides needs `--ours`/`--theirs`, or an answer for each such key on a terminal (see §4.5). |
 | `bitfort completions <shell>` | Print a shell completion script (bash/zsh/fish/…) to stdout. |
 | `bitfort man` | Print the man page in roff to stdout. |
 
 Global flags: `--env <name>` (selects environment; default `config.default_env`), `--dir <path>`,
 `--json` (JSON output on `status`, `list`, `verify`, `anchor`, `member list`, `env list` and
-`identity new`, `member add --agent` and `scan`; other commands keep their text output, no command asks
-a question under it, and the terminal guards on `export`, `identity new` and `member add --agent`
-still refuse a terminal), `-y`/`--yes` (skip the confirmation on
-destructive commands - `unset`, `member rm`, overwriting `set` - and on the key file that
-`import --from dotenvx` decrypts with; required off an interactive terminal), `-q`/`--quiet` (drop decorative output, keeping facts/data/errors).
-Almost every command is environment-scoped; `--env` selects which roster+vault under
-`environments/` it acts on.
+`identity new`, `member add --agent` and `scan`; other commands keep their text output, no command
+asks a question under it, and the terminal guards on `export`, `identity new` and `member add
+--agent` still refuse a terminal), `-y`/`--yes` (skip the confirmation on destructive commands -
+`unset`, `member rm`, overwriting `set` -, on `rotate --upgrade`, on a `member add` that adds a key
+to a present member, and on the key file that `import --from dotenvx` decrypts with; required off an
+interactive terminal), `-q`/`--quiet` (drop decorative output, keeping facts/data/errors). Almost
+every command is environment-scoped; `--env` selects which roster+vault under `environments/` it
+acts on.
 
 **Who may answer a prompt.** A question is asked only when **both** stdin and stdout are
 terminals. With stdout on a terminal and stdin on a pipe the piped bytes would answer every
@@ -1572,8 +1895,9 @@ step:
 3. It prints `BITFORT_IDENTITY` to stdout: an identity file with a comment that names the agent,
    its environment, that the key reads only, and the `member rm` command that revokes it, or
    under `--json` one object with `BITFORT_IDENTITY`, `name`, `env`, `roster_version` and
-   `"read_only": true`. The signing key is never printed and is dropped with the identity, so no
-   one can write a vault as the agent. `--read-write` prints `BITFORT_SIGN_IDENTITY` too (and
+   `"read_only": true`. The signing key is never printed and is dropped with the identity, and the
+   roster has `null` as the agent's `pq_pubkey` (§4.3), so no one can write a vault as the agent.
+   `--read-write` puts the post-quantum key into the roster and prints `BITFORT_SIGN_IDENTITY` too (and
    `"read_only": false`). The guard of `identity new` applies and runs before the key exists:
    stdout on a terminal is refused without `--force`. Status lines and a warning go to stderr.
 
@@ -1714,7 +2038,7 @@ Verify latest compatible versions at implementation time (do not pin from memory
 |---|---|
 | Language | Rust (workspace: `bitfort-core` lib, `bitfort` bin = **no webview dep**; see §9.1) |
 | Encryption | `age` `pq` recipients (ML-KEM-768 + X25519 hybrid, `mlkem768x25519` stanzas) + ChaCha20-Poly1305, **ASCII-armored** output (§4.4); built without the `legacy` features (§3) |
-| Signing | Ed25519 (`ed25519-dalek`) for the roster and the vault payload |
+| Signing | Ed25519 (`ed25519-dalek`) and SLH-DSA-SHA2-128s (`slh-dsa`, an exact version with the `zeroize` feature, because the key derivation uses a function that the crate does not document; a test vector pins the result) for the roster and the vault payload; `hkdf` for the derived key (§3) |
 | Canonical signing bytes | RFC 8785 JCS (e.g. `serde_jcs`), domain-separated (§4.3) - not ad-hoc key sorting |
 | Git history checks | shell out to `git log`/`git cat-file` (or `gix`) for anti-rollback + collision detection (§4.3, §4.5) |
 | Key storage | `keyring` (keyring-rs) on dev machines; `BITFORT_IDENTITY` env / file for headless & CI (§3.1) |
@@ -1733,8 +2057,10 @@ Resolved in v0.2:
 - ~~Multiple environments vs single vault~~ -> **multiple**, each a separate roster+vault for
   least privilege (§4.1).
 - ~~Where the trust anchor is pinned~~ -> **`trust_anchor_fingerprint` in `config.toml`**, verified
-  against roster v1 and published out-of-band + optional signed Git tag (§5.1).
-- ~~Invite exchange format~~ -> **copy/paste invite blob** (`keygen`/`member add`), `bfinvite2:` since 0.6.0 (§4.6).
+  against the first roster of the present format and published out-of-band + optional signed Git tag
+  (§5.1).
+- ~~Invite exchange format~~ -> **copy/paste invite blob** (`keygen`/`member add`), `bfinvite3:`
+  since 0.7.0 (§4.6).
 
 Still open:
 1. Custom Git **merge driver** for vaults: v1 ships `bitfort resolve` (manual); the `.gitattributes`

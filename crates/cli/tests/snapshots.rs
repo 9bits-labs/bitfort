@@ -11,6 +11,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::common::{self, bf, git, git_commit_all, invite_for, json_ok, on_terminal, raw_bf};
+use crate::upgrade::older_project;
 use bitfort_core::Identity;
 use tempfile::TempDir;
 
@@ -81,7 +82,11 @@ fn settings() -> insta::Settings {
         r#""signature": "[A-Za-z0-9+/]{86}==""#,
         r#""signature": "[signature]""#,
     );
-    s.add_filter(r"bfinvite2:[A-Za-z0-9_=-]+", "[invite]");
+    s.add_filter(
+        r#""signature": "[A-Za-z0-9+/]{100}[A-Za-z0-9+/]*=""#,
+        r#""signature": "[post-quantum signature]""#,
+    );
+    s.add_filter(r"bfinvite3:[A-Za-z0-9+/=]+", "[invite]");
     s.add_filter(r"\b[0-9a-f]{64}\b", "[digest]");
     // Not after a colon: an anchor and a key fingerprint have as many digits as a project id.
     s.add_filter(r"(^|[^:\w])[0-9a-f]{32}\b", "${1}[project id]");
@@ -224,6 +229,44 @@ fn write_commands_on_a_terminal() {
         seen.push('\n');
     }
     settings().bind(|| insta::assert_snapshot!("write_commands_terminal", seen));
+}
+
+/// The upgrade of a project from before 0.7: what the commands say before it, the upgrade, and the
+/// post-quantum key of a member who was there already.
+#[test]
+fn an_upgrade_to_two_signatures() {
+    let dir = older_project(&ada(), "ada");
+    let (ada, bob, d) = (ada(), bob(), dir.path());
+    bf(d, &ada)
+        .args(["member", "add", &invite_for(&bob, "bob")])
+        .assert()
+        .success();
+    git_commit_all(d, "a project of 0.6");
+    let invite = invite_for(&bob, "bob");
+    let mut before = String::new();
+    for args in [&["verify"][..], &["--json", "verify"], &["status"]] {
+        before += &piped(d, &ada, args);
+    }
+    let upgrade = piped(d, &ada, &["rotate", "--upgrade"]);
+    let on_a_terminal = terminal(d, &ada, &["--yes", "rotate", "--upgrade"]);
+    git_commit_all(d, "upgrade");
+    let mut after = String::new();
+    for (id, args) in [
+        (&ada, &["--yes", "rotate", "--upgrade"][..]),
+        (&bob, &["set", "API_KEY=k1"]),
+        (&bob, &["keygen"]),
+        (&ada, &["member", "add", &invite]),
+        (&ada, &["--yes", "member", "add", &invite]),
+        (&ada, &["member", "list"]),
+    ] {
+        after += &piped(d, id, args);
+    }
+    settings().bind(|| {
+        insta::assert_snapshot!("upgrade_before", before);
+        insta::assert_snapshot!("upgrade_without_yes", upgrade);
+        insta::assert_snapshot!("upgrade_terminal", on_a_terminal);
+        insta::assert_snapshot!("upgrade_after", after);
+    });
 }
 
 /// `member rm` with one environment, then with others that hold the member, hold the name with

@@ -1,18 +1,18 @@
 //! A BitFort identity: a post-quantum encryption keypair (an `age::pq` recipient/identity,
-//! hybrid ML-KEM-768 + X25519) plus an Ed25519 signing keypair used to sign roster changes.
-//! See docs/SPEC.md §3.
+//! hybrid ML-KEM-768 + X25519) plus two signing keypairs from one seed, Ed25519 and SLH-DSA
+//! ([`crate::dual`]). See docs/SPEC.md §3.
 //!
-//! Both private keys zeroize on drop (`age::pq::Identity` wraps an X-Wing decapsulation key
-//! that wipes its seed, and `ed25519_dalek::SigningKey` zeroizes under its default `zeroize`
-//! feature). The secret *export* accessors return [`Zeroizing<String>`] so callers don't leave
+//! The private keys zeroize on drop (`age::pq::Identity` wraps an X-Wing decapsulation key
+//! that wipes its seed, and both signing keys zeroize under the `zeroize` features of their
+//! crates). The secret *export* accessors return [`Zeroizing<String>`] so callers don't leave
 //! bare copies of key material in freed heap memory.
 
 use age::secrecy::ExposeSecret;
 use base64::{DecodeError, DecodeSliceError, Engine};
-use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::dual::SigningKey;
 use crate::error::{Error, Result};
 use crate::keystore::{ENV_ENC, ENV_SIGN};
 
@@ -90,7 +90,7 @@ impl Identity {
 
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).map_err(|e| Error::Random(e.to_string()))?;
-        let sign = SigningKey::from_bytes(&seed);
+        let sign = SigningKey::from_seed(&seed);
         seed.zeroize();
 
         Ok(Self { enc, sign })
@@ -112,7 +112,7 @@ impl Identity {
         match B64.decode_slice(sign.trim(), seed.as_mut_slice()) {
             Ok(32) => Ok(Self {
                 enc,
-                sign: SigningKey::from_bytes(&seed),
+                sign: SigningKey::from_seed(&seed),
             }),
             Ok(_) | Err(DecodeSliceError::OutputSliceTooSmall) => Err(Error::InvalidKey(format!(
                 "{ENV_SIGN} must decode to 32 bytes"
@@ -145,24 +145,44 @@ impl Identity {
 
     /// Public signing key as `ed25519:<base64>` (goes in the roster).
     pub fn sign_pubkey(&self) -> String {
-        format!(
-            "{SIGN_PUBKEY_PREFIX}{}",
-            B64.encode(self.sign.verifying_key().to_bytes())
-        )
+        self.sign.ed25519_pubkey()
+    }
+
+    /// Public post-quantum signing key as `slh-dsa-sha2-128s:<base64>`.
+    pub fn pq_pubkey(&self) -> String {
+        self.sign.pq_pubkey()
     }
 
     /// The key fingerprint, e.g. `bfk1:9c2a1f...`, for display (docs/SPEC.md §3.1). This is NOT
     /// the trust anchor; use [`Identity::anchor`] for that.
     pub fn fingerprint(&self) -> String {
-        fingerprint_of(&self.enc_pubkey(), &self.sign_pubkey())
+        fingerprint_of(&self.enc_pubkey(), &self.sign_pubkey(), None)
     }
 
-    /// The trust-anchor fingerprint, binding BOTH public keys of the identity
+    /// The trust anchor of a project from before 0.7, binding the two older public keys
     /// (docs/SPEC.md §5.1). Binding the signing key is what makes the anchor
     /// unforgeable: a valid v1 signature requires the matching signing *private* key,
     /// which a repo-write attacker copying public keys does not have.
     pub fn anchor(&self) -> String {
-        anchor_of(&self.enc_pubkey(), &self.sign_pubkey())
+        anchor_of(&self.enc_pubkey(), &self.sign_pubkey(), None)
+    }
+
+    /// The key fingerprint over all three public keys, as a roster that has them all shows it.
+    pub fn dual_fingerprint(&self) -> String {
+        fingerprint_of(
+            &self.enc_pubkey(),
+            &self.sign_pubkey(),
+            Some(&self.pq_pubkey()),
+        )
+    }
+
+    /// The trust anchor over all three public keys, which a project of the present format has.
+    pub fn dual_anchor(&self) -> String {
+        anchor_of(
+            &self.enc_pubkey(),
+            &self.sign_pubkey(),
+            Some(&self.pq_pubkey()),
+        )
     }
 
     /// Secret encryption key string (`AGE-SECRET-KEY-PQ-1...`). Persist only to the keyring.
@@ -172,15 +192,17 @@ impl Identity {
 
     /// Secret signing key as base64. Persist only to the keyring.
     pub fn sign_secret(&self) -> Zeroizing<String> {
-        let mut raw = self.sign.to_bytes();
-        let encoded = Zeroizing::new(B64.encode(raw));
-        raw.zeroize();
-        encoded
+        Zeroizing::new(B64.encode(self.sign.seed().as_slice()))
     }
 
     /// Sign a message with the Ed25519 signing key.
     pub fn sign(&self, msg: &[u8]) -> ed25519_dalek::Signature {
-        self.sign.sign(msg)
+        self.sign.sign_ed25519(msg)
+    }
+
+    /// The SLH-DSA signature of `msg`, in base64.
+    pub fn sign_pq(&self, msg: &[u8]) -> String {
+        self.sign.sign_pq(msg)
     }
 
     /// Keep the decryption half and drop the signing key, which zeroizes on drop: what is left
@@ -190,36 +212,56 @@ impl Identity {
     }
 }
 
-/// Compute the key fingerprint of a member's encryption and signing public keys. The label keeps
-/// its digits apart from those of the trust anchor, which hashes the same two keys.
-pub fn fingerprint_of(enc_pubkey: &str, sign_pubkey: &str) -> String {
-    let digest = Sha256::digest(format!("bitfort-member-key-v1\n{enc_pubkey}|{sign_pubkey}"));
-    format!("bfk1:{}", hex::encode(&digest[..16]))
+/// Compute the key fingerprint of a member's public keys: `bfk2:` over all three, or `bfk1:` over two
+/// where the roster does not have the post-quantum key. The label keeps its digits apart from those
+/// of the trust anchor, which hashes the same keys.
+pub fn fingerprint_of(enc_pubkey: &str, sign_pubkey: &str, pq_pubkey: Option<&str>) -> String {
+    let (prefix, keys) = match pq_pubkey {
+        Some(pq) => (
+            "bfk2:",
+            format!("bitfort-member-key-v2\n{enc_pubkey}|{sign_pubkey}|{pq}"),
+        ),
+        None => (
+            "bfk1:",
+            format!("bitfort-member-key-v1\n{enc_pubkey}|{sign_pubkey}"),
+        ),
+    };
+    format!("{prefix}{}", hex::encode(&Sha256::digest(keys)[..16]))
 }
 
-/// The prefix of a trust anchor: 128 bits of the digest, as 32 hex digits.
+/// The prefix of a trust anchor over all three public keys: 128 bits of the digest, as 32 hex
+/// digits.
+const DUAL_ANCHOR_PREFIX: &str = "bf3:";
+/// The prefix of one over the encryption key and the Ed25519 key, in the same form.
 const ANCHOR_PREFIX: &str = "bf2:";
 /// The prefix of the anchor's short form, which holds the first 64 bits of the same digest. A
 /// `config.toml` of schema 1 has this form (docs/SPEC.md §4.6).
 const SHORT_ANCHOR_PREFIX: &str = "bf1:";
 
-/// Compute the trust anchor over an identity's encryption and signing public keys.
-/// The separator prevents concatenation ambiguity between the two fields.
-pub fn anchor_of(enc_pubkey: &str, sign_pubkey: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(enc_pubkey.as_bytes());
-    hasher.update(b"|");
-    hasher.update(sign_pubkey.as_bytes());
-    format!("{ANCHOR_PREFIX}{}", hex::encode(&hasher.finalize()[..16]))
+/// Compute the trust anchor over an identity's public keys: `bf3:` over all three, or `bf2:` over two
+/// where the roster does not have the post-quantum key.
+/// The separator prevents concatenation ambiguity between the fields.
+pub fn anchor_of(enc_pubkey: &str, sign_pubkey: &str, pq_pubkey: Option<&str>) -> String {
+    let (prefix, keys) = match pq_pubkey {
+        Some(pq) => (
+            DUAL_ANCHOR_PREFIX,
+            format!("bitfort-anchor-v3\n{enc_pubkey}|{sign_pubkey}|{pq}"),
+        ),
+        None => (ANCHOR_PREFIX, format!("{enc_pubkey}|{sign_pubkey}")),
+    };
+    format!("{prefix}{}", hex::encode(&Sha256::digest(keys)[..16]))
 }
 
-/// The digest bytes of `anchor`: 16, or 8 for the short form. `None` when it is neither form as
-/// bitfort writes it.
+/// The digest bytes of `anchor`: 16, or 8 for the short form. `None` when it has no form that
+/// bitfort writes.
 pub(crate) fn anchor_bytes(anchor: &str) -> Option<Vec<u8>> {
-    let (digits, length) = match anchor.strip_prefix(ANCHOR_PREFIX) {
-        Some(digits) => (digits, 32),
-        None => (anchor.strip_prefix(SHORT_ANCHOR_PREFIX)?, 16),
-    };
+    let (digits, length) = [
+        (DUAL_ANCHOR_PREFIX, 32),
+        (ANCHOR_PREFIX, 32),
+        (SHORT_ANCHOR_PREFIX, 16),
+    ]
+    .into_iter()
+    .find_map(|(prefix, length)| Some((anchor.strip_prefix(prefix)?, length)))?;
     let lowercase = !digits.contains(|c: char| c.is_ascii_uppercase());
     (digits.len() == length && lowercase).then(|| hex::decode(digits).ok())?
 }
@@ -229,9 +271,14 @@ pub fn is_full_anchor(anchor: &str) -> bool {
     anchor_bytes(anchor).is_some_and(|bytes| bytes.len() == 16)
 }
 
-/// The short form of `anchor`, which is any other text itself.
+/// Whether `anchor` covers the post-quantum key too.
+pub fn is_dual_anchor(anchor: &str) -> bool {
+    anchor.starts_with(DUAL_ANCHOR_PREFIX) && is_full_anchor(anchor)
+}
+
+/// The short form of `anchor`, which is any other text itself. An anchor over three keys has none.
 pub(crate) fn short_anchor(anchor: &str) -> String {
-    match anchor_bytes(anchor) {
+    match anchor_bytes(anchor).filter(|_| !is_dual_anchor(anchor)) {
         Some(bytes) => format!("{SHORT_ANCHOR_PREFIX}{}", hex::encode(&bytes[..8])),
         None => anchor.to_string(),
     }
@@ -277,8 +324,8 @@ mod tests {
         let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
         let own = a.fingerprint();
         assert_eq!(own.len(), "bfk1:".len() + 32);
-        assert_ne!(own, fingerprint_of(&a.enc_pubkey(), &b.sign_pubkey()));
-        assert_ne!(own, fingerprint_of(&b.enc_pubkey(), &a.sign_pubkey()));
+        assert_ne!(own, fingerprint_of(&a.enc_pubkey(), &b.sign_pubkey(), None));
+        assert_ne!(own, fingerprint_of(&b.enc_pubkey(), &a.sign_pubkey(), None));
         assert_ne!(own["bfk1:".len()..], a.anchor()["bf2:".len()..]);
     }
 
@@ -304,9 +351,35 @@ mod tests {
         // Swapping in a different signing key must change the anchor, even with the
         // same encryption key (the core of security finding #1).
         assert_ne!(
-            anchor_of(&a.enc_pubkey(), &a.sign_pubkey()),
-            anchor_of(&a.enc_pubkey(), &b.sign_pubkey())
+            anchor_of(&a.enc_pubkey(), &a.sign_pubkey(), None),
+            anchor_of(&a.enc_pubkey(), &b.sign_pubkey(), None)
         );
+    }
+
+    /// Someone who forges Ed25519 can sign with the public keys of another person and a post-quantum
+    /// key of their own, so both forms change with that key.
+    #[test]
+    fn the_anchor_and_the_fingerprint_over_three_keys_bind_each_one() {
+        let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let keys = |id: &Identity| [id.enc_pubkey(), id.sign_pubkey(), id.pq_pubkey()];
+        let (own, other) = (keys(&a), keys(&b));
+        for (of, prefix) in [
+            (anchor_of as fn(&str, &str, Option<&str>) -> String, "bf3:"),
+            (fingerprint_of, "bfk2:"),
+        ] {
+            let genuine = of(&own[0], &own[1], Some(&own[2]));
+            assert!(genuine.starts_with(prefix));
+            assert_eq!(genuine.len(), prefix.len() + 32);
+            for at in 0..3 {
+                let mut mixed = own.clone();
+                mixed[at].clone_from(&other[at]);
+                assert_ne!(of(&mixed[0], &mixed[1], Some(&mixed[2])), genuine);
+            }
+        }
+        // No short form of the three-key anchor exists, and it is no form of the other one.
+        let anchor = anchor_of(&own[0], &own[1], Some(&own[2]));
+        assert_eq!(short_anchor(&anchor), anchor);
+        assert!(!anchors_agree(&anchor, &a.anchor()));
     }
 
     #[test]
@@ -325,6 +398,7 @@ mod tests {
 
         assert_eq!(id.enc_pubkey(), restored.enc_pubkey());
         assert_eq!(id.sign_pubkey(), restored.sign_pubkey());
+        assert_eq!(id.pq_pubkey(), restored.pq_pubkey());
         assert_eq!(id.anchor(), restored.anchor());
     }
 
@@ -335,7 +409,7 @@ mod tests {
         let msg = b"bitfort-roster-v1\npayload";
 
         let sig = restored.sign(msg);
-        let vk = id.sign.verifying_key();
+        let vk = crate::roster::verifying_key(&id.sign_pubkey()).unwrap();
         assert!(vk.verify_strict(msg, &sig).is_ok());
     }
 

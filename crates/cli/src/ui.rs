@@ -477,6 +477,13 @@ impl Ui {
         }
     }
 
+    /// Whether the answer to `question` is `name`, which is not empty. There is no default, so Enter
+    /// and the end of the input say no. The caller checks [`Ui::can_prompt`].
+    pub fn confirm_typed(&self, question: &str, name: &str) -> std::io::Result<bool> {
+        let (_, answer) = self.ask(Level::Warn, question, "[Enter stops]")?;
+        Ok(answer.trim() == name)
+    }
+
     /// Ask a yes/no `question` that comes right before a secret, with the echo off: someone can
     /// paste the secret here by mistake. `None`: the answer had more than one line, and all of it
     /// is discarded. The caller checks [`Ui::can_prompt`].

@@ -9,6 +9,7 @@ pub mod clock;
 mod committed;
 pub mod config;
 pub mod dotenv;
+pub mod dual;
 pub mod error;
 pub mod git;
 mod history;
@@ -21,6 +22,7 @@ pub mod resolve;
 pub mod roster;
 pub mod scan;
 pub mod search_path;
+mod upgrade;
 pub mod vault;
 pub mod wordlist;
 
@@ -28,7 +30,8 @@ pub use chain::Chain;
 pub use config::Config;
 pub use error::{Error, Result};
 pub use identity::{
-    anchor_of, anchors_agree, fingerprint_of, is_full_anchor, DecryptionKey, Identity,
+    anchor_of, anchors_agree, fingerprint_of, is_dual_anchor, is_full_anchor, DecryptionKey,
+    Identity,
 };
 pub use invite::Invite;
 pub use project::Project;

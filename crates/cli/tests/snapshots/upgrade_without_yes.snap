@@ -1,0 +1,14 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort rotate --upgrade
+--- stdout
+'development'
+  ada (person)  maintainer  bfk1:369f6f8d3cbc4c18c76afccacc9660a9
+  bob (service)  member  bfk1:194ebdc19e1d6e9d9a4bc109bd72b355
+  vault signed by ada (person) · [minute]
+--- stderr
+x Sign all of this with your key, and become the holder of the trust anchor?
+  refusing without confirmation on a non-interactive stream
+  > try  bitfort rotate --upgrade --yes
+--- exit 1

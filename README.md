@@ -26,12 +26,12 @@ its own directory under `.bitfort/environments/`, holding a signed roster of pub
 (`keys.json`), the chain that proves how that roster got there (`chain.json`), and the encrypted
 vault (`vault.enc`). All of it is meant to be committed. Every clone keeps a copy of the vault, so
 it is encrypted with [age](https://age-encryption.org) to hybrid post-quantum keys (ML-KEM-768
-plus X25519). Rosters and vaults are signed with Ed25519, which is not post-quantum. A teammate
-joins by sending an invite blob:
+plus X25519). Rosters and vaults carry two signatures, Ed25519 and SLH-DSA-SHA2-128s, which is
+post-quantum, and both must verify. A teammate joins by sending an invite blob:
 
 ```bash
 bitfort keygen                    # on their machine: print an invite
-bitfort member add bfinvite2:...  # a maintainer adds them and re-encrypts
+bitfort member add bfinvite3:...  # a maintainer adds them and re-encrypts
 bitfort verify                    # anyone: the roster verifies against the pinned anchor
 ```
 
@@ -60,7 +60,7 @@ GitHub Actions with a build attestation. The macOS binaries are signed with the 
 Developer ID and notarized by Apple. Download one and check the attestation before you run it:
 
 ```bash
-TAG=v0.6.2                                   # the release you want
+TAG=v0.7.0                                   # the release you want
 ARCHIVE=bitfort-aarch64-apple-darwin.tar.xz  # or bitfort-x86_64-apple-darwin.tar.xz,
                                              # bitfort-x86_64-unknown-linux-musl.tar.xz,
                                              # bitfort-aarch64-unknown-linux-musl.tar.xz

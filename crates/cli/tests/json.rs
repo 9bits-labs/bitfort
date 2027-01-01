@@ -20,7 +20,7 @@ fn status_json_reports_every_posture_fact() {
     let v = json_ok(bf(f.dir.path(), &f.id).args(["status", "--json"]).assert());
 
     assert_eq!(v["environment"], "development");
-    assert!(v["anchor"].as_str().unwrap().starts_with("bf2:"));
+    assert!(v["anchor"].as_str().unwrap().starts_with("bf3:"));
     assert_eq!(v["roster"]["verified"], true);
     assert_eq!(v["roster"]["roster_version"], 1);
     assert_eq!(v["vault"]["unlocked"], true);
@@ -71,7 +71,7 @@ fn verify_json_carries_the_verified_roster() {
     assert_eq!(v["rollback_enforced"], false);
     assert_eq!(v["strict"], false);
     assert_eq!(v["exit_code"], 0);
-    assert!(v["anchor"].as_str().unwrap().starts_with("bf2:"));
+    assert!(v["anchor"].as_str().unwrap().starts_with("bf3:"));
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn member_list_json_marks_the_local_identity() {
     assert!(members[0]["fingerprint"]
         .as_str()
         .unwrap()
-        .starts_with("bfk1:"));
+        .starts_with("bfk2:"));
 }
 
 #[test]

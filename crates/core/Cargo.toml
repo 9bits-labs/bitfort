@@ -17,6 +17,8 @@ base64 = "0.22.1"
 ed25519-dalek = "2.2.0"
 getrandom = "0.4.3"
 hex = "0.4.3"
+# Already in the binary through `age`.
+hkdf = "0.12.4"
 # Substring search for `scan`. Already in the binary through `age` and `serde_json`.
 memchr = "2.8.2"
 # `v1` pulls the platform-native store for each desktop OS - macOS Keychain, Windows
@@ -29,6 +31,9 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_jcs = "0.2.0"
 serde_json = "1.0.150"
 sha2 = "0.10"
+# An exact version: `dual` makes the key with `slh_keygen_internal`, which the crate leaves out of its
+# documentation. `zeroize` is not a default feature, and without it the key is not wiped on drop.
+slh-dsa = { version = "=0.2.0", features = ["zeroize"] }
 thiserror = "2.0.18"
 toml = "1.1.2"
 zeroize = "1.9.0"

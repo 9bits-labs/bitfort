@@ -59,6 +59,11 @@ priority = 99
 filter = 'test(=tamper_matrix::every_command_refuses_every_tamper_it_reads)'
 priority = 60
 
+# Slower than most, and the only ones that catch many mutants in the rules for the anchor.
+[[profile.mutants.overrides]]
+filter = 'test(/^upgrade::/)'
+priority = 55
+
 # Most mutants are in this crate, and its unit tests are fast.
 [[profile.mutants.overrides]]
 filter = 'package(bitfort-core)'

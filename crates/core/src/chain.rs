@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::identity::is_dual_anchor;
 use crate::roster::Roster;
 
 /// Current `chain.json` schema.
@@ -79,6 +80,19 @@ impl Chain {
         self.rosters
             .get(index)
             .filter(|r| r.roster_version == version)
+    }
+
+    /// Verify the first roster in this line that has two signatures against `anchor`, one over three
+    /// keys. `current` is the present roster, and the line is verified.
+    pub(crate) fn verify_upgrade(&self, current: &Roster, anchor: &str) -> Result<()> {
+        let mut previous = None;
+        for roster in self.rosters.iter().chain([current]) {
+            if roster.has_two_signatures() {
+                return roster.verify(previous, anchor, 0, &roster.env);
+            }
+            previous = Some(roster);
+        }
+        Err(Error::Verification("no roster has two signatures".into()))
     }
 
     /// Record `roster` as a predecessor. Callers pass the roster being superseded, so the
@@ -156,8 +170,18 @@ impl Chain {
                     "chain.json entry v{expected_version} belongs to a different project"
                 )));
             }
+            // An anchor over three keys names who signed the first roster of schema 3, which pins
+            // version 1 by its digest, so any maintainer of version 1 can have signed that one. Whether
+            // the person may take the place of that anchor holder is for the history to say
+            // (docs/SPEC.md §4.6).
+            let own_anchor = (expected_version == 1
+                && is_dual_anchor(anchor_fingerprint)
+                && !link.has_two_signatures())
+            .then(|| link.signer_anchor())
+            .flatten();
+            let anchor = own_anchor.as_deref().unwrap_or(anchor_fingerprint);
             // Intermediate links carry no rollback constraint of their own.
-            link.verify_with(previous, anchor_fingerprint, 0, expected_env, &mut parsed)?;
+            link.verify_with(previous, anchor, 0, expected_env, &mut parsed)?;
             previous = Some(link);
         }
 
@@ -165,6 +189,13 @@ impl Chain {
             return Err(Error::Verification(
                 "roster belongs to a different project than config.toml pins".into(),
             ));
+        }
+        if is_dual_anchor(anchor_fingerprint) && !current.has_two_signatures() {
+            return Err(Error::Verification(format!(
+                "config.toml has the trust anchor of a project with two signatures, and the roster \
+                 of '{expected_env}' has one. The environment was added or put back in the format \
+                 from before `bitfort rotate --upgrade`."
+            )));
         }
         current.verify_with(
             previous,
@@ -187,6 +218,7 @@ mod tests {
             name: name.to_string(),
             enc_pubkey: id.enc_pubkey(),
             sign_pubkey: id.sign_pubkey(),
+            pq_pubkey: None,
             role,
             kind: Some(Kind::PERSON),
             added_by: "test".to_string(),

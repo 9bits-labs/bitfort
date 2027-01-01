@@ -1,0 +1,35 @@
+---
+source: crates/cli/tests/snapshots.rs
+---
+$ bitfort verify
+--- stdout
+environment:  development
+trust anchor: bf2:b2ef9d3c874d8377b59a8637c9d498cf
+anchor words: real language execute attend subway rookie stool express daughter exchange change own
+(compare the anchor against the value published out-of-band, e.g. the README)
+anchor pin:   not set - set BITFORT_ANCHOR to the published anchor, so CI compares it
+OK: roster v2 verified, 2 member(s).
+vault: 0 secret(s) · signed by ada (person) for roster v2 on [time]
+--- stderr
+warning: this project has no post-quantum signatures - when every member and CI job has bitfort 0.7, one maintainer of all environments runs `bitfort rotate --upgrade`
+--- exit 0
+$ bitfort --json verify
+--- stdout
+{"anchor":"bf2:b2ef9d3c874d8377b59a8637c9d498cf","anchor_pinned":false,"anchor_words":"real language execute attend subway rookie stool express daughter exchange change own","environment":"development","exit_code":0,"member_count":2,"post_quantum_signatures":false,"rollback_enforced":true,"roster_version":2,"strict":false,"vault":{"roster_version":2,"secrets":0,"unlocked":true,"written_at":"[time]","written_by":"ada","written_by_kind":"person"},"verified":true}
+--- stderr
+--- exit 0
+$ bitfort status
+--- stdout
+BitFort · development
+    anchor      bf2:b2ef9d3c874d8377b59a8637c9d498cf
+    words       real language execute attend subway rookie
+                stool express daughter exchange change own
+  + roster      v2 verified · 2 member(s)
+  + vault       0 secret(s) · signed by ada (person) for roster v2 on [time]
+  + rollback    enforced against committed history
+  + .env        gitignored
+  + plaintext   no .env file in the project root
+
+> this project has no post-quantum signatures - when every member and CI job has bitfort 0.7, one maintainer of all environments runs `bitfort rotate --upgrade`
+--- stderr
+--- exit 0

@@ -163,6 +163,7 @@ fn member_add_with_a_malformed_key_leaves_the_roster_unchanged() {
         name: "bad".into(),
         enc_pubkey: "age1this-is-not-a-valid-key".into(),
         sign_pubkey: mallory.sign_pubkey(),
+        pq_pubkey: None,
         kind: Some(Kind::PERSON),
     };
     bf(f.dir.path(), &f.id)
@@ -580,6 +581,7 @@ fn rogue_self_added_maintainer_is_rejected() {
         name: "mallory".into(),
         enc_pubkey: mallory.enc_pubkey(),
         sign_pubkey: mallory.sign_pubkey(),
+        pq_pubkey: Some(Some(mallory.pq_pubkey())),
         role: Role::Maintainer,
         kind: Some(Kind::PERSON),
         added_by: "mallory".into(),
@@ -746,6 +748,7 @@ fn member_add_rejects_a_duplicate_encryption_key() {
         name: "bob-ci".into(),
         enc_pubkey: bob.enc_pubkey(),
         sign_pubkey: second_key.sign_pubkey(),
+        pq_pubkey: None,
         kind: Some(Kind::PERSON),
     }
     .encode()
@@ -822,6 +825,7 @@ fn member_add_refuses_an_encryption_key_written_another_way() {
         name: "bob-ci".into(),
         enc_pubkey: bob.enc_pubkey().to_uppercase(),
         sign_pubkey: second_key.sign_pubkey(),
+        pq_pubkey: None,
         kind: Some(Kind::PERSON),
     }
     .encode()
@@ -849,6 +853,7 @@ fn member_add_refuses_an_x25519_key_from_the_release_candidate() {
         name: "old".into(),
         enc_pubkey: "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5cu47z".into(),
         sign_pubkey: Identity::generate().unwrap().sign_pubkey(),
+        pq_pubkey: None,
         kind: Some(Kind::PERSON),
     }
     .encode()
@@ -881,6 +886,7 @@ fn member_add_refuses_a_signing_key_that_can_never_sign() {
             name: "weak".into(),
             enc_pubkey: Identity::generate().unwrap().enc_pubkey(),
             sign_pubkey: sign_pubkey.into(),
+            pq_pubkey: None,
             kind: Some(Kind::PERSON),
         }
         .encode()
@@ -908,6 +914,7 @@ fn member_add_rejects_a_malformed_invite_before_writing_anything() {
         name: "bad".into(),
         enc_pubkey: "age1this-is-not-a-valid-key".into(),
         sign_pubkey: mallory.sign_pubkey(),
+        pq_pubkey: None,
         kind: Some(Kind::PERSON),
     }
     .encode()

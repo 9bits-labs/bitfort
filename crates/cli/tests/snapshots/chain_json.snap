@@ -5,7 +5,7 @@ source: crates/cli/tests/snapshots.rs
   "schema_version": 1,
   "rosters": [
     {
-      "schema_version": 2,
+      "schema_version": 3,
       "project_id": "[project id]",
       "env": "development",
       "roster_version": 1,
@@ -17,6 +17,7 @@ source: crates/cli/tests/snapshots.rs
           "name": "ada",
           "enc_pubkey": "[ada enc_pubkey]",
           "sign_pubkey": "ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI=",
+          "pq_pubkey": "slh-dsa-sha2-128s:4cWVWMXuhrPhWamVkI+aSeS0lZSftFZ5Bj+G4qKyiLg=",
           "role": "maintainer",
           "kind": "service",
           "added_by": "ada",
@@ -28,6 +29,11 @@ source: crates/cli/tests/snapshots.rs
           "signer": "ada",
           "sign_pubkey": "ed25519:jGku5Qk3/X47h46w0HOUYZWWMQfYLuQUBNd8yMkxAYI=",
           "signature": "[signature]"
+        },
+        {
+          "signer": "ada",
+          "sign_pubkey": "slh-dsa-sha2-128s:4cWVWMXuhrPhWamVkI+aSeS0lZSftFZ5Bj+G4qKyiLg=",
+          "signature": "[post-quantum signature]"
         }
       ]
     }

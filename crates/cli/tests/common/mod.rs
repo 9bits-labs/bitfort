@@ -303,6 +303,7 @@ pub fn member(identity: &Identity, name: &str, role: Role) -> Member {
         name: name.into(),
         enc_pubkey: identity.enc_pubkey(),
         sign_pubkey: identity.sign_pubkey(),
+        pq_pubkey: Some(Some(identity.pq_pubkey())),
         role,
         kind: Some(Kind::PERSON),
         added_by: name.into(),
@@ -317,6 +318,9 @@ pub fn roster_plus(dir: &Path, env: &str, identity: &Identity, name: &str, role:
     let mut added = member(identity, name, role);
     if roster.schema_version == 1 {
         added.kind = None;
+    }
+    if roster.schema_version < 3 {
+        added.pq_pubkey = None;
     }
     roster.members.push(added);
     roster

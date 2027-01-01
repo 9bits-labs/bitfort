@@ -45,25 +45,29 @@ fn base64(bytes: &[u8]) -> String {
     text
 }
 
-/// `roster` with one signature, by `by`. Every string and number in it is one that `serde_json`
+/// `roster` with both signatures of `by`. Every string and number in it is one that `serde_json`
 /// writes as RFC 8785 does, and its objects are sorted.
 fn signed(mut roster: Value, by: &Identity) -> Value {
     roster.as_object_mut().unwrap().remove("signatures");
     let bytes = format!("bitfort-roster-v1\n{roster}");
-    roster["signatures"] = json!([{
-        "signer": "nobody checks this",
-        "sign_pubkey": by.sign_pubkey(),
-        "signature": base64(&by.sign(bytes.as_bytes()).to_bytes()),
-    }]);
+    let entry = |key: String, signature: String| json!({ "signer": "nobody checks this", "sign_pubkey": key, "signature": signature });
+    let mut signatures = vec![entry(
+        by.sign_pubkey(),
+        base64(&by.sign(bytes.as_bytes()).to_bytes()),
+    )];
+    if roster["schema_version"].as_u64() >= Some(3) {
+        signatures.push(entry(by.pq_pubkey(), by.sign_pq(bytes.as_bytes())));
+    }
+    roster["signatures"] = signatures.into();
     roster
 }
 
 /// The next roster after the one in `dir` as a later build could write it, signed by `by`.
-fn newer(dir: &Path, by: &Identity) -> Value {
+pub fn newer(dir: &Path, by: &Identity) -> Value {
     let current = opened(dir).load_roster(ENV).unwrap();
     signed(
         json!({
-            "schema_version": 3,
+            "schema_version": 4,
             "project_id": current.project_id,
             "env": ENV,
             "roster_version": current.roster_version + 1,
@@ -75,7 +79,7 @@ fn newer(dir: &Path, by: &Identity) -> Value {
 }
 
 /// Make `next` the roster of the project in `dir`, as a later build would.
-fn supersede(dir: &Path, next: &Value) {
+pub fn supersede(dir: &Path, next: &Value) {
     let mut chain = read(dir, "chain.json");
     let current = read(dir, "keys.json");
     chain["rosters"].as_array_mut().unwrap().push(current);
@@ -173,7 +177,7 @@ fn an_older_roster_put_back_over_one_of_an_unknown_schema_is_refused() {
         }
         git_commit_all(dir, "a later build");
         let commit = head(dir);
-        let why = "unsupported roster schema v3";
+        let why = "unsupported roster schema v4";
         refused(dir, &[&["get", "API_KEY"]], why);
 
         put(before.path(), dir);
@@ -241,7 +245,7 @@ fn a_fork_of_a_removed_maintainer_is_refused_against_an_unknown_schema() {
             .stderr(
                 predicate::str::contains("came first in this history")
                     .and(predicate::str::contains("'alice' signed it"))
-                    .and(predicate::str::contains("schema v3")),
+                    .and(predicate::str::contains("schema v4")),
             );
     }
 }

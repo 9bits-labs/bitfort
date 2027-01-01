@@ -19,7 +19,7 @@ you are in. It warns when such an entry holds the program that your shell would 
 | Environment | A named set of secrets, such as `development` or `production`. Each environment has its own roster and vault. |
 | Vault | The encrypted file, `vault.enc`, that holds the secrets of one environment. Only the members of that environment can open it. |
 | Identity | Your own pair of private keys. One opens vaults, and the other signs changes. bitfort keeps them in your operating system's keyring. A machine with no keyring, such as a CI runner, gets them from `BITFORT_IDENTITY` and `BITFORT_SIGN_IDENTITY`. |
-| Invite | A line that starts with `bfinvite2:` and holds the public half of an identity. You send it to a maintainer, who adds you with `member add`. |
+| Invite | A line that starts with `bfinvite3:` and holds the public half of an identity. You send it to a maintainer, who adds you with `member add`. |
 | Roster | The signed list of the members of one environment, `keys.json`. Each change to it gets the next version number, the roster version. |
 | Member | An identity on a roster. A member can open the vault of that environment. |
 | Maintainer | A member who can also add and remove members. A maintainer signs each change to the roster. |
@@ -86,11 +86,12 @@ The invite also says what holds the key. It says `person` when the key is in you
 `service` when the key comes from `BITFORT_IDENTITY` or an identity file. If that is wrong, give
 `--kind person`, `--kind agent` or `--kind service`. The maintainer can change it too.
 
-`keygen` also prints your key fingerprint: `bfk1:` and 32 hex digits that stand for both of your
-public keys. A maintainer who added you can compare it with the one that `member list` prints for you.
-A different one means that the invite changed on its way.
+`keygen` also prints your key fingerprint: `bfk2:` and 32 hex digits that stand for your three public
+keys. A maintainer who added you can compare it with the one that `member list` prints for you. A
+different one means that the invite changed on its way. The line `before 0.7` has the form that starts
+with `bfk1:`. `member list` prints that one for a member whose post-quantum key is not in the roster.
 
-An invite has about 2,750 characters. `--invite` prints the invite and nothing else on standard
+An invite has about 2,850 characters. `--invite` prints the invite and nothing else on standard
 output, so you can send it through a pipe and copy all of it:
 
 ```bash
@@ -419,6 +420,10 @@ they are not a wallet seed phrase.
 
 `--share` prints a short text block to paste into a README or a message.
 
+The anchor starts with `bf3:` and stands for the three public keys of its holder. In a project that
+bitfort 0.6 or older started, it starts with `bf2:` and stands for two of them, until a maintainer runs
+`bitfort rotate --upgrade`. See [Upgrade from 0.6 to 0.7](/docs/ci#upgrade-from-06-to-07).
+
 A project that bitfort 0.4 or older started has an anchor of 64 bits: `bf1:` and 16 hex digits, or
 six words. `bitfort rotate` and `bitfort env add` replace it with the 128-bit one, which starts with
 `bf2:`, and print it. See [Upgrade from 0.4 to 0.5](/docs/ci#upgrade-from-04-to-05).
@@ -431,19 +436,20 @@ prints whether the pin is set, and `verify --json` has it as `anchor_pinned`. `-
 need a pin.
 
 ```bash
-export BITFORT_ANCHOR=bf2:0123456789abcdef0123456789abcdef
+export BITFORT_ANCHOR=bf3:0123456789abcdef0123456789abcdef
 ```
 
 One identity has the same anchor in every project it starts. To pin one project, add `/` and the
 `project_id` from `config.toml`:
-`bf2:0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdef`. Use this form when you can.
+`bf3:0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdef`. Use this form when you can.
 
 The form with the project id also accepts a project that your team started again: when it matches the
 new project, the check against the first committed anchor accepts the change. A pin with the anchor
 alone does not accept it.
 
 A pin with a 64-bit anchor, `bf1:`, is refused once the project has the 128-bit one. A pin with the
-128-bit anchor works before that too.
+128-bit anchor works before that too. A pin that starts with `bf1:` or `bf2:` is refused once the
+project has the `bf3:` anchor, and a `bf3:` pin is refused before that.
 
 An empty value is an error, so a CI variable that does not exist cannot turn the check off. The
 value is not a secret, and `run` leaves it in the environment of the command. See
@@ -465,6 +471,14 @@ the invite suggests.
 `--kind <KIND>` replaces the kind that the invite suggests: `person`, `agent` or `service`. Nothing
 signs an invite, so check the kind that `member add` prints. An invite from bitfort 0.5 or older does
 not say a kind. Without `--kind`, that member is `unknown`, and `member mark` changes it later.
+
+**The post-quantum key of a member who is there already.** After `rotate --upgrade`, a member who joined
+earlier can read and cannot write, because the roster does not have their post-quantum key. The member
+runs `bitfort keygen` and sends you the invite again. `member add` with that invite adds the key to
+their entry and changes nothing else about them, so it refuses `--name`, `--kind` and `--maintainer`.
+It shows the `bfk2:` fingerprint and asks. Compare it with the one that `keygen` shows to the member,
+because nothing signs an invite. Without a terminal, give `--yes`. An invite from bitfort 0.6 or older
+does not have the key, and `member add` says so.
 
 `--agent <NAME>` needs no invite. It creates an identity for an AI agent and adds it to the
 environment as a member of the kind `agent` who is not a maintainer. Then it prints the `BITFORT_IDENTITY` that the
@@ -518,7 +532,7 @@ bitfort --env production member rm sam
 After the removal, bitfort checks the roster of each other environment in the files you have checked
 out. It changes nothing there, and it prints:
 
-- each environment where a member has the same encryption key or signing key, with the command that
+- each environment where a member has one of the same keys, with the command that
   removes that member there. The name can be a different one.
 - each environment where a member has the same name with another key. This can be the same person,
   for example with a second computer, or somebody else, so check before you remove them. An agent
@@ -559,8 +573,9 @@ fingerprint of each one. When the output is not a terminal, each line has the fi
 the kind and the name, in this order. `--json` also gives the time at which the roster was signed and
 the member who signed it, as `signed_at` and `signed_by`. Both are `null` for a roster that bitfort
 0.5 or older signed. The clock of the signer gives the time, and bitfort does not check it. The
-fingerprint stands for both public keys of the member. It is not the trust anchor, also for the member
-who ran `init`. If the roster does not verify,
+fingerprint stands for the public keys of the member: `bfk2:` for all three, and `bfk1:` when the
+roster does not have the post-quantum key. It is not the trust anchor, also for the member who ran
+`init`. If the roster does not verify,
 `member list` stops with an error and lists nobody. Anyone can edit `keys.json` without a key,
 and only the signatures show who wrote it.
 
@@ -588,12 +603,40 @@ one in `config.toml` and prints it. That one time, it first checks the roster of
 and stops if one does not verify. Publish the new anchor, and set `BITFORT_ANCHOR` to it in CI. See
 [Upgrade from 0.4 to 0.5](/docs/ci#upgrade-from-04-to-05).
 
+#### Upgrade a project to two signatures
+
+`--upgrade` changes a project that bitfort 0.6 or older started, so that each roster and each vault
+has a post-quantum signature next to the Ed25519 one. Run it once for the whole project, in a full
+clone, after every member and every CI job has bitfort 0.7. Version 0.6 cannot open the project after
+it. [Upgrade from 0.6 to 0.7](/docs/ci#upgrade-from-06-to-07) gives all the steps.
+
+You must be a maintainer of every environment. The command changes all of them, so it refuses `--env`.
+It prints the members of each environment, with the role and the fingerprint, and who wrote each vault
+last. It signs all of this with your key, so look for a member or a vault that your team did not make.
+Then it asks, and `--yes` answers. After that:
+
+- The trust anchor names you, also when another person ran `init`. Publish the new one.
+- `BITFORT_ANCHOR` with the old anchor is refused.
+- The other members can read and cannot write, until you add their post-quantum key with
+  [`member add`](#bitfort-member-add-invite). Add a second maintainer first. If you lose your key
+  before that, nobody can change the project.
+
+If the command stops half way, run it again. Another person cannot finish it. Do not commit before it
+is done.
+
+The command asks you to type the name of an environment in two cases, and `--yes` does not answer
+there. In the first, the Git history holds an environment that your files do not have. If your team
+made it, restore it with the steps that are printed, and start again. In the second, a merge brought
+in an environment of the older format after the upgrade. If your team did not make that one, do not
+upgrade it.
+
 ## Environments
 
 ### `bitfort env add <NAME>`
 
 Create an environment with its own roster and vault, under the same trust anchor as the other
-environments. Only the trust-anchor holder, the identity that ran `init`, can create one. In a
+environments. Only the trust-anchor holder can create one: the identity that ran `init`, or the one
+that ran `rotate --upgrade`. In a
 project with a 64-bit trust anchor, `env add` saves the 128-bit one, as `rotate` does.
 
 ### `bitfort env list`

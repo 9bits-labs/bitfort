@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Invariant 6: no secret stays in freed heap memory. Runs the real `bitfort` binary through each
-# command that handles a secret, and fails if a block it frees still holds a vault value or an
-# age private key (`AGE-SECRET-KEY-PQ-1`).
+# command that handles a secret, and fails if a block it frees still holds a vault value, an age
+# private key (`AGE-SECRET-KEY-PQ-1`), or the bytes of a signing key: the Ed25519 seed, or the secret
+# half of the post-quantum key that `bitfort` derives from it.
 #
 # macOS only: `check-heap-wipe.c` interposes `free` and `realloc` through DYLD_INSERT_LIBRARIES,
 # and is built with clang (Xcode command line tools). The keyring is never touched: the identity
@@ -30,8 +31,7 @@ clang -dynamiclib -O1 -o "$lib" "$root/scripts/check-heap-wipe.c"
 hex() { printf %s "$1" | xxd -p | tr -d '\n'; }
 ours=heapwipe-ours-5e21c0
 theirs=heapwipe-theirs-77ab94
-labels=(ours key theirs)
-markers="$(hex "$ours"),$(hex AGE-SECRET-KEY-PQ-1),$(hex "$theirs")"
+labels=(ours key theirs seed pq)
 
 failed=0
 # watch <label> <expected exit status> <stdin> <bitfort args...>
@@ -70,6 +70,15 @@ set -a
 . "$work/id.key"
 set +a
 unset BITFORT_IDENTITY_FILE
+# The seed, and the first 32 of the bytes that HKDF-SHA-256 gives for it (docs/SPEC.md §4.2).
+signing=$(python3 -I - <<'EOF'
+import base64, hashlib, hmac, os
+seed = base64.b64decode(os.environ["BITFORT_SIGN_IDENTITY"])
+prk = hmac.digest(bytes(32), seed, hashlib.sha256)
+print(seed.hex() + "," + hmac.digest(prk, b"bitfort-slh-dsa-sha2-128s-v1\x01", hashlib.sha256).hex())
+EOF
+)
+markers="$(hex "$ours"),$(hex AGE-SECRET-KEY-PQ-1),$(hex "$theirs"),$signing"
 mkdir "$work/project"
 cd "$work/project"
 
@@ -130,12 +139,25 @@ rm .env
 
 # A second member, so that both membership commands re-encrypt the vault.
 invite=$("$bin" identity new --force --name second 2>/dev/null |
-  sed -n 's/^# \(bfinvite2:.*\)/\1/p')
+  sed -n 's/^# \(bfinvite3:.*\)/\1/p')
 watch "member add" 0 "" member add --yes "$invite"
 watch "member mark" 0 "" member mark person second
 watch "member rm" 0 "" member rm --yes second
 watch "member add --agent" 0 "" member add --agent bot
 watch "member add --agent --read-write" 0 "" member add --agent writer --read-write
+
+# A project in the format from before 0.7, which only the test suite can make.
+mkdir "$work/older"
+(cd "$root" && OLDER_PROJECT=$work/older cargo test -q -p bitfort --test suite -- \
+  --ignored --exact upgrade::write_a_project_in_the_older_format >/dev/null)
+cd "$work/older"
+g init -q
+bf set --yes "A=$ours"
+g add -A
+g commit -qm older
+watch "rotate --upgrade" 0 "" rotate --upgrade --yes
+grep -q '"slh-dsa-sha2-128s:' .bitfort/environments/*/keys.json
+cd "$work/project"
 
 # A conflict on A: main holds $ours, a branch holds $theirs.
 bf set --yes A=base

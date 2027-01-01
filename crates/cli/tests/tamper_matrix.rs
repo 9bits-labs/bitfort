@@ -133,6 +133,7 @@ fn cases(invite: &str) -> Vec<Case> {
             &["import", "migrate/.env.import"],
         ),
         case("rotate", RosterAndVault, Refuse, &["rotate"]),
+        case("rotate", RosterAndVault, Refuse, &["rotate", "--upgrade"]),
         case(
             "member add",
             RosterAndVault,
@@ -199,6 +200,57 @@ fn tampers() -> Vec<Tamper> {
                     let first = if sig.starts_with('A') { 'B' } else { 'A' };
                     r["signatures"][0]["signature"] = json!(format!("{first}{}", &sig[1..]));
                 })
+            },
+        },
+        Tamper {
+            // What someone who can forge Ed25519 alone would leave.
+            name: "keys.json post-quantum signature altered",
+            hits: Roster,
+            apply: |dir, _| {
+                edit_json(&project(dir).roster_path(ENV), |r| {
+                    let sig = r["signatures"][1]["signature"].as_str().unwrap();
+                    let first = if sig.starts_with('A') { 'B' } else { 'A' };
+                    r["signatures"][1]["signature"] = json!(format!("{first}{}", &sig[1..]));
+                })
+            },
+        },
+        Tamper {
+            name: "keys.json post-quantum signature removed",
+            hits: Roster,
+            apply: |dir, _| {
+                edit_json(&project(dir).roster_path(ENV), |r| {
+                    assert_eq!(r["signatures"].as_array_mut().unwrap().len(), 2);
+                    r["signatures"].as_array_mut().unwrap().pop();
+                })
+            },
+        },
+        Tamper {
+            name: "keys.json post-quantum key of a member replaced",
+            hits: Roster,
+            apply: |dir, _| {
+                edit_json(&project(dir).roster_path(ENV), |r| {
+                    let key = Identity::generate().unwrap().pq_pubkey();
+                    r["members"][1]["pq_pubkey"] = json!(key);
+                })
+            },
+        },
+        Tamper {
+            // The format from before 0.7, with a good Ed25519 signature: the vault and the chain
+            // stay as they are.
+            name: "keys.json written again with one signature",
+            hits: Roster,
+            apply: |dir, maintainer| {
+                let project = project(dir);
+                let mut roster = project.load_roster(ENV).unwrap();
+                roster.schema_version = 2;
+                for member in &mut roster.members {
+                    member.pq_pubkey = None;
+                }
+                roster.signatures.clear();
+                let owner = roster.members[0].name.clone();
+                roster.sign(maintainer, &owner).unwrap();
+                assert_eq!(roster.signatures.len(), 1);
+                project.save_roster(ENV, &roster).unwrap();
             },
         },
         Tamper {
@@ -408,7 +460,7 @@ fn tampers() -> Vec<Tamper> {
             apply: |dir, _| {
                 let project = project(dir);
                 let mut config = project.load_config().unwrap();
-                config.trust_anchor_fingerprint = Identity::generate().unwrap().anchor();
+                config.trust_anchor_fingerprint = Identity::generate().unwrap().dual_anchor();
                 project.save_config(&config).unwrap();
             },
         },

@@ -770,7 +770,7 @@ fn help_opens_with_the_package_description() {
 #[test]
 fn anchor_shows_hex_and_two_rows_of_six_words() {
     let f = init_project();
-    let anchor = f.id.anchor();
+    let anchor = f.id.dual_anchor();
     let words = bitfort_core::wordlist::anchor_words(&anchor).unwrap();
     let words: Vec<&str> = words.split(' ').collect();
     assert_eq!(words.len(), 12);
@@ -799,7 +799,7 @@ fn anchor_shows_hex_and_two_rows_of_six_words() {
 #[test]
 fn anchor_json_carries_words() {
     let f = init_project();
-    let words = bitfort_core::wordlist::anchor_words(&f.id.anchor()).unwrap();
+    let words = bitfort_core::wordlist::anchor_words(&f.id.dual_anchor()).unwrap();
     bf(f.dir.path(), &f.id)
         .args(["--json", "anchor"])
         .assert()
@@ -953,7 +953,7 @@ fn completions_and_man_generate() {
 fn verify_prints_the_anchor_words() {
     // verify is the primary "compare the anchor" command, so the word phrase must appear.
     let f = init_project();
-    let words = bitfort_core::wordlist::anchor_words(&f.id.anchor()).unwrap();
+    let words = bitfort_core::wordlist::anchor_words(&f.id.dual_anchor()).unwrap();
     bf(f.dir.path(), &f.id)
         .arg("verify")
         .assert()

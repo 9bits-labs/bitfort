@@ -53,10 +53,10 @@ member, not as a maintainer, so its signing key cannot sign a roster change.
    `keygen` is not the command for this. It is idempotent, so on a machine that already holds
    an identity it reuses that one, and it never shows a secret.
 
-2. A maintainer adds it, using the `bfinvite2:` blob from that file, then commits:
+2. A maintainer adds it, using the `bfinvite3:` blob from that file, then commits:
 
    ```bash
-   bitfort member add bfinvite2:... --name ci
+   bitfort member add bfinvite3:... --name ci
    ```
 
    The roster marks this member as a `service`, and `bitfort member list` shows it.
@@ -75,7 +75,7 @@ jobs:
     env:
       # The trust anchor that `bitfort anchor` prints, then `/` and the `project_id`
       # from `.bitfort/config.toml`. Use your own values.
-      BITFORT_ANCHOR: bf2:0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdef
+      BITFORT_ANCHOR: bf3:0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdef
     steps:
       - uses: actions/checkout@v7
         with:
@@ -86,7 +86,7 @@ jobs:
       - name: Install bitfort
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v0.6.2
+          TAG: v0.7.0
           ARCHIVE: bitfort-x86_64-unknown-linux-musl.tar.xz
         run: |
           cd "$RUNNER_TEMP"
@@ -141,6 +141,76 @@ checksum comes from the same release as the archive.
 > `actions/checkout` defaults to `fetch-depth: 1`. In a shallow clone the roster still verifies
 > from `chain.json`, but BitFort cannot see the full history, so it cannot rule out an older
 > roster or an older vault. BitFort reports that, and `verify --strict` fails.
+
+## Upgrade from 0.6 to 0.7
+
+Version 0.7.0 signs each roster and each vault twice, with Ed25519 and with SLH-DSA-SHA2-128s, which is
+post-quantum. A project that 0.6 or older started stays in the older format until one person upgrades
+it:
+
+- 0.7.0 reads and writes a project of 0.6, so the two versions can work side by side at first.
+- `bitfort rotate --upgrade` changes all environments to the new format, once.
+- 0.6.2 and older cannot open the project after that. A job that still installs 0.6 then fails with
+  `unsupported config schema v3`.
+- The trust anchor changes. It then starts with `bf3:` and names the person who ran the upgrade.
+
+Upgrade soon. Before it, one forged Ed25519 signature is enough to pass every check.
+
+> [!WARNING]
+> A `BITFORT_ANCHOR` pin accepts one anchor only. The new one does not exist before the upgrade, and the
+> old one is refused after it. Change the pin as step 5 shows, or CI fails between the two.
+
+Do the upgrade in this order:
+
+1. Install 0.7.0 on every machine, and set `TAG` to that version in every workflow. Commit this first.
+2. Choose the person who upgrades. They must be a maintainer of every environment. `bitfort env list`
+   shows the environments, and `bitfort --env <env> member list` shows the members of one. If nobody is
+   a maintainer of all, a maintainer of the missing one adds the person.
+3. Merge or close each open branch that adds an environment or changes the members. After the upgrade, a
+   merge of such a branch stops every command.
+4. In a full clone of the main branch, that person runs:
+
+   ```bash
+   bitfort --env <env> verify --strict   # for each environment
+   bitfort rotate --upgrade
+   ```
+
+   The command prints every member and who wrote each vault last. Compare the names, the roles and the
+   fingerprints with the ones your team expects before you answer, because your key signs all of them.
+
+   If your team removed an environment earlier, the command names it and prints how to restore it:
+   take its folder from the commit, add its name to `environments` in `config.toml`, run
+   `bitfort --env <env> rotate`, and start again. You can remove it after the upgrade.
+5. Change the pin. Use the `bf3:` anchor that the command printed, then `/` and the `project_id`.
+
+   - **The pin is in the workflow file.** Write the new value there, and commit it together with
+     `.bitfort`.
+   - **The pin is in a CI variable.** The commit and the variable cannot change at the same time. First
+     remove the `BITFORT_ANCHOR` line from the workflow and merge that. An empty variable is not enough,
+     because `bitfort` stops on an empty pin. Then merge the upgrade. Then set the variable to the new
+     value, and add the line again. Keep `fetch-depth: 0` in every job between these steps, because the
+     Git history is then the only check of the anchor.
+6. Commit all of `.bitfort` in one commit and merge it. Publish the new anchor in place of the old one.
+7. Each other member, each writing CI job included, sends an invite again. Until then they can read and
+   cannot write:
+
+   ```bash
+   bitfort keygen --invite              # the member
+   bitfort --env <env> member add ...   # you, in each environment they are in
+   ```
+
+   `member add` shows a fingerprint that starts with `bfk2:`. Compare it with the one that
+   `bitfort keygen` shows to the member. Add a second maintainer first: if you lose your key before
+   that, nobody can change the project. A job that only reads needs nothing. An agent or a job without
+   `BITFORT_SIGN_IDENTITY` cannot make this invite and does not need it.
+
+A branch that was made before the upgrade keeps working with the older format until you merge or rebase
+it. To bring a value from it, change the value again on the main branch.
+
+If a merge brought in an environment of the older format, see
+[The project was upgraded and an environment was not](/docs/troubleshooting#the-project-was-upgraded-and-an-environment-was-not).
+
+A project on 0.5 or older first follows the sections below, with 0.7.0 in place of the version there.
 
 ## Upgrade from 0.5 to 0.6
 

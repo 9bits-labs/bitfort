@@ -4,7 +4,7 @@ The changes to the `bitfort` binary in each release. A release candidate (`-rc.N
 build that comes before a stable release. The release workflow copies the section for a version
 into that version's GitHub release notes.
 
-## 0.7.0 - 2027-01-08
+## 0.7.0 - 2027-01-01
 
 - **Every roster and every vault has a second signature that is post-quantum.** It is
   SLH-DSA-SHA2-128s (FIPS 205), next to the Ed25519 one, and both must verify. NIST deprecated Ed25519

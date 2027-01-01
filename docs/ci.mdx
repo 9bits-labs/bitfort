@@ -149,6 +149,9 @@ post-quantum. A project that 0.6 or older started stays in the older format unti
 it:
 
 - 0.7.0 reads and writes a project of 0.6, so the two versions can work side by side at first.
+  One exception: an invite from 0.7.0 starts with `bfinvite3:`, and `member add` of 0.6.2 refuses it
+  with ``invite must start with `bfinvite2:` or `bfinvite1:` ``. Add that member with 0.7.0. 0.6.2 then
+  reads the roster as before.
 - `bitfort rotate --upgrade` changes all environments to the new format, once.
 - 0.6.2 and older cannot open the project after that. A job that still installs 0.6 then fails with
   `unsupported config schema v3`.

@@ -114,17 +114,33 @@ jobs:
           retention-days: 14
 
   # Users run a release build: no debug assertions and no overflow checks. Code that depends on
-  # either one behaves differently there, and every other job builds the dev profile.
+  # either one behaves differently there, and every other job builds the dev profile. The Linux
+  # archives are static musl builds for x86_64 and arm64 (dist-workspace.toml), and every other
+  # Linux job builds for glibc on x86_64, so this job runs the whole CLI suite for each of the two
+  # archive targets, on a runner of the same architecture. The archives are built with the dist
+  # profile, which adds thin LTO to this one.
   release-e2e:
-    name: e2e release
-    runs-on: ubuntu-latest
+    name: e2e release (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # rust-cache keys a cache by job and runner, not by target.
+          key: ${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: "cargo test --release -p bitfort --test suite e2e::"
+      - run: cargo test --release --target "$TARGET" -p bitfort --test suite

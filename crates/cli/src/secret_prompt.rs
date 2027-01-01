@@ -86,9 +86,10 @@ fn is_line_end(byte: &u8) -> bool {
 /// Whether more input comes within `gap` milliseconds.
 fn waiting(fd: RawFd, gap: libc::c_int) -> io::Result<bool> {
     // `select`, not `poll`: on macOS `poll` does not work on `/dev/tty`.
+    // `as _`: the field types differ by platform, and libc deprecates their names on musl.
     let mut wait = libc::timeval {
-        tv_sec: (gap / 1000) as libc::time_t,
-        tv_usec: (gap % 1000 * 1000) as libc::suseconds_t,
+        tv_sec: (gap / 1000) as _,
+        tv_usec: (gap % 1000 * 1000) as _,
     };
     let ready = unsafe {
         let mut fds: libc::fd_set = std::mem::zeroed();

@@ -35,7 +35,7 @@ jobs:
         with:
           persist-credentials: false
       # The repository pins no toolchain, so CI builds with the current stable, as a contributor does.
-      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --target x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # mutants.yml reads this cache too.
@@ -45,6 +45,10 @@ jobs:
             fuzz -> target
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # The Linux archives are musl builds for x86_64 and arm64 (dist-workspace.toml), where libc
+      # has other types and deprecations than on glibc. A check links nothing, so it needs no musl
+      # C toolchain.
+      - run: cargo clippy --workspace --all-targets --all-features --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl -- -D warnings
       # The fuzz targets (fuzz/README.md) are a workspace of their own, which the steps above do
       # not see. These two keep them compiling as bitfort-core changes; running them needs
       # nightly and is not done here.

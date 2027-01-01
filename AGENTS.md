@@ -56,7 +56,8 @@ fails if a freed heap block still holds one (invariant 6). Normal tests cannot s
 the output is the same either way. It needs clang (Xcode command line tools); on Linux, skip it
 and say so in the report. A new command that handles secrets gets a `watch` line in the script.
 
-**CI.** `.github/workflows/ci.yml` runs step 1 on Linux, and `cargo test` plus
+**CI.** `.github/workflows/ci.yml` runs step 1 on Linux, with clippy also for the two musl targets
+of the release archives, and `cargo test` plus
 `check-heap-wipe.sh` on macOS, for each pull request and each push to `main`. Both jobs also run
 `check-keyring.sh`, the OS keyring path that every other test avoids; its header says where it
 is safe to run. Two more ci.yml jobs gate nothing in the ruleset: `coverage report` (a table in
